@@ -1,0 +1,17 @@
+{
+  "schema_version": "1.0",
+  "managed_by": "novium-upm",
+  "workspace": "C:\\Users\\uchih\\Novium software stack",
+  "include_dirs": [
+    "C:\\Users\\uchih\\Novium software stack\\Novium Runtime\\include",
+    "C:\\Users\\uchih\\Novium software stack\\Novium Emulator\\include"
+  ],
+  "library_dirs": [
+    "C:\\Users\\uchih\\Novium software stack\\Novium Runtime\\build",
+    "C:\\Users\\uchih\\Novium software stack\\Novium Emulator\\build"
+  ],
+  "libraries": [
+    "novium_runtime",
+    "aism_emulator"
+  ]
+}

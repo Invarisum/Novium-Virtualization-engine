@@ -1,0 +1,47 @@
+# Rust build output
+/target/
+**/target/
+*.rlib
+*.rmeta
+*.d
+*.pdb
+*.ilk
+*.exp
+*.lib
+*.obj
+*.o
+
+# Native / plugin build artifacts
+*.dll
+*.so
+*.dylib
+*.a
+/build/
+/build-dbg/
+CMakeFiles/
+CMakeCache.txt
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+
+# Editor / OS caches (project config folders are kept)
+.DS_Store
+Thumbs.db
+*.swp
+*.tmp
+*~
+.idea/
+*.code-workspace
+
+# Logs and local environment
+*.log
+.env
+.env.*
+!.env.example
+
+# Test / scratch output
+nve-tiny-*.gguf

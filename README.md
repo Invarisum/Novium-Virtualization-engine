@@ -1,0 +1,175 @@
+# Novium Virtualization Engine (NVE)
+
+Heterogeneous virtualization fabric that pools **x86 / ARM / RISC-V / GPU / NPU / Custom ASIC**
+hardware into one virtual device mesh, then **dynamically slices AI workloads** across it —
+e.g. LLM **prefill → GPU cluster**, **decode/token-gen → edge NPU** — with **zero application rewrites**.
+
+## Tech stack
+
+| Layer | Tech |
+|---|---|
+| Orchestration / control plane | **Rust** (`crates/`) — device mesh, scheduler, memory-bandwidth QoS |
+| Hot-path DMA / PCIe / kernels | **C++17** (`cxx/`, `include/`) — pinned buffers, zero-copy rings, shim callable via FFI |
+| Kernel memory mgmt | `novium-virt-kernel` — huge-pages, NUMA pinning, IOMMU/DMA-buf abstraction (Linux `hugetlbfs`/`dma-buf`, Windows locked-pages fallback) |
+| DMA transfers | `novium-virt-dma` + `cxx/nve_dma.cc` — async descriptor rings, bandwidth governor |
+| Fabric / scale-out | `novium-virt-rdma` — RDMA verbs abstraction w/ TCP fallback so it runs everywhere today, verbs on IB/RoCE hosts |
+| PCIe drivers | `novium-virt-kernel::pcie` — BAR enumeration, MSI-X affinity, link-speed query (lspci/sysfs on Linux, stub on Windows) |
+| KV-cache engine | `novium-virt-kvcache` — vLLM-style paged attention block pool, copy-on-write sharing, per-layer block tables, zero-copy migration |
+
+## Layout
+
+```
+Novium Virtualization engine/
+  Cargo.toml                  # workspace
+  include/novium_virt.h       # stable C ABI shared by C++/Rust/Python
+  cxx/nve_dma.cc              # C++ DMA ring + bandwidth shaper (FFI)
+  cxx/nve_kvcache.cc          # C++ KV-cache block pool FFI shim
+  cxx/CMakeLists.txt
+  crates/novium-virt-core/    # DeviceMesh, MemoryFabric (bandwidth QoS), Workload IR
+  crates/novium-virt-dma/     # DMA engine (safe Rust over C++ ring)
+  crates/novium-virt-rdma/    # RDMA/TCP transport + NCCL-style collectives
+  crates/novium-virt-kernel/  # kernel mem mgmt + PCIe driver abstraction
+  crates/novium-virt-kvcache/ # paged KV-cache: CoW sharing, prefix cache, Q8_0 mode
+  crates/novium-virt-kernels/ # AVX2/AVX-512 quant GEMM, FlashAttention, fused norm/RoPE/SiLU
+  crates/novium-virt-gpu/     # CUDA/ROCm/Metal/oneAPI backend registry
+  crates/novium-virt-execution/ # layer partitioning + CPU tensor-parallel shards
+  crates/novium-virt-llm/     # GGUF loader, BPE tokenizer, transformer, batching, tiering
+  crates/novium-virt-serve/   # OpenAI-compatible HTTP API + SSE streaming
+  crates/novium-virt-runtime/ # auto-slicer: prefill vs decode routing, no-rewrite API
+  crates/novium-virt-cli/     # `nve` CLI: mesh, generate, serve
+  python/novium_virt/         # Python bindings (ctypes over C ABI)
+  examples/                   # prefill_on_gpu_decode_on_npu, llm_slice_toml
+```
+
+## Quick start
+
+```powershell
+cd "C:\Users\uchih\Novium software stack\Novium Virtualization engine"
+cargo run -p novium-virt-cli -- mesh
+cargo run -p novium-virt-cli -- run
+python python/demo_slice.py
+
+# tests (MinGW dlltool is required on this Windows toolchain)
+$env:PATH = "C:\msys64\ucrt64\bin;$env:PATH"
+cargo test --workspace
+```
+
+## LLM inference and OpenAI-compatible serving
+
+The `novium-virt-llm` crate is a working GGUF inference engine; `novium-virt-serve`
+exposes it over HTTP. Features:
+
+- GGUF v2/v3 with all standard quant formats dequantized (Q4/Q5/Q8/K-quants/IQ),
+  f16/bf16 support, multi-architecture metadata (llama, mistral, qwen2/3, gemma,
+  phi, mixtral, starcoder2).
+- Real BPE tokenizer from GGUF metadata (merges, scores, byte fallback, specials).
+- Full transformer forward (RMSNorm, RoPE, GQA paged attention, SwiGLU) with
+  **real prefill** and KV-cache filling; batched decode with AVX2-accelerated
+  GEMMs via `novium-virt-kernels`.
+- Sampling: temperature, top-k, top-p, min-p, typical-p, repetition/frequency/
+  presence penalties, bad words, seed, logprobs, stop strings.
+- Continuous batching scheduler with chunked prefill, streaming SSE and
+  prefix-cache-aware LRU KV eviction.
+
+```powershell
+# one-shot generation
+cargo run -p novium-virt-cli -- generate --model model.gguf --prompt "Hello" --max-tokens 64
+
+# OpenAI-compatible API on :8080 (chat/completions, completions, models, health, metrics)
+cargo run -p novium-virt-cli -- serve --model model.gguf --addr 127.0.0.1:8080 --max-batch 32
+
+curl http://127.0.0.1:8080/v1/chat/completions -H "Content-Type: application/json" `
+  -d '{"model":"model.gguf","messages":[{"role":"user","content":"Hello"}],"max_tokens":32}'
+```
+
+## Virtual accelerator (Novium Emulator) — runtime toggle
+
+The Novium Emulator can be registered in the mesh as a virtual accelerator
+(`novium-emu0`, `CustomAsic`). When the toggle is on, **all emulation** — every
+phase of every workload — is dispatched to the emulator through its C ABI
+(`aism_*`), and slices carry real cycle counts (`emu_cycles`) instead of the
+purely analytical model. Toggle off restores the normal mesh.
+
+```powershell
+# on/off per run
+nve run --virtual-accelerator          # or --no-virtual-accelerator
+nve mesh --virtual-accelerator         # mesh lists novium-emu0
+
+# env-var switch
+$env:NVE_VIRTUAL_ACCELERATOR = "1"
+$env:NVE_EMU_LIB = "<stack>\Novium Emulator\build-dbg\libaism_emulator.dll"
+nve run
+
+# programmatic (Rust)
+rt.set_virtual_accelerator(true)?;     // Runtime API, instant, no rebuild
+rt.set_virtual_accelerator(false)?;    // removes novium-emu0, restores mesh
+```
+
+`NVE_EMU_LIB` points at a shared library exporting the aism_* C ABI
+(both `build\libaism_emulator.dll` and `build-dbg\libaism_emulator.dll` now do;
+the emulator repo ships `aism_exports.def` because MinGW ignores
+WINDOWS_EXPORT_ALL_SYMBOLS there). The DLL needs MinGW runtime DLLs on
+`PATH` (e.g. `C:\msys64\ucrt64\bin`). Hot path notes:
+the bridge creates the emulator with a 64 KB footprint (not the 64 MB
+defaults) and prefers the emulator's `aism_reset_light` over the 128 MB
+`aism_reset` when available, so toggling the accelerator costs ~2-3 ms per
+run on top of the normal mesh.
+
+Python: `plan(wl, virtual_accelerator=True)` or `NVE_VIRTUAL_ACCELERATOR=1`.
+
+## Inference status
+
+Shipped: GGUF v2/v3 + all quant dequantizers, real BPE tokenizer, multi-arch
+config metadata, full transformer prefill/decode, paged KV with prefix cache,
+continuous batching with chunked prefill and streaming, full sampler,
+OpenAI-compatible HTTP API, metrics, and an end-to-end synthetic-GGUF test.
+
+### Tiered layer serving (AirLLM-style)
+
+`--tiered` keeps only the GGUF header in RAM; tensor bytes are fetched from SSD
+on demand, LRU-cached in system RAM under `--ram-cache-mb`, and the next layer is
+prefetched while the current one runs. Weight caches are dropped at every layer
+boundary, so a model much larger than VRAM/RAM can be served layer-by-layer.
+
+```powershell
+cargo run -p novium-virt-cli -- generate --model big.gguf --tiered --ram-cache-mb 2048 --prompt "Hi"
+cargo run -p novium-virt-cli -- serve --model big.gguf --tiered --ram-cache-mb 4096
+```
+
+### Performance & scale
+
+- **Fast decode**: fused dequantize-and-accumulate matvec (Q4/Q5/Q8/K,
+  F16/BF16, MXFP4/NVFP4/F8_E4M3) with AVX2+FMA — no full-tensor f32 expansion.
+- **Fast prefill**: tiled FlashAttention with online softmax, plus fused
+  RMSNorm / RoPE / SiLU-mul kernels.
+- **Batching**: continuous batching, chunked prefill, Q8_0 quantized KV
+  (`--kv-quant`), LRU prefix cache, OpenAI-compatible SSE streaming.
+- **Speculative decoding**: draft proposes γ tokens, target verifies in one
+  pass and replays KV on rejection — `nve generate --draft draft.gguf`.
+- **Tensor parallelism**: `--tensor-parallel N` shards projections across N CPU
+  worker threads with row-sharding or column-sharding + all-reduce.
+- **MoE offload**: experts are placed GPU-VRAM-first; overflow experts execute
+  on CPU from system RAM via top-k SwiGLU routing.
+- **Connectivity**: framed TCP/RDMA KV transfer (`NVE_PEERS`,
+  `NVE_RDMA_ENDPOINT`) and NCCL-style collectives (`all_reduce`, `all_gather`,
+  `broadcast`, `reduce_scatter`, `barrier`) for multi-node groups.
+
+Not yet at vLLM/llama.cpp parity: CUDA norm/RoPE/SiLU device kernels are still
+stubs (the fused versions are CPU/AVX2), and guided decoding, LoRA, and
+cross-node pipeline parallelism are not implemented.
+
+## The "no rewrite" contract
+
+Developers submit a plain workload (TOML or Python `NveWorkload`) describing
+phases (`prefill`, `decode`, ...). The runtime profiles each device
+(FLOPS, VRAM, bandwidth, latency) and slices phases automatically:
+
+```toml
+[workload.llm-7b]
+phases = ["prefill", "decode"]
+[prefill]  affinity = "max_flops"     # -> x86/GPU cluster
+[decode]   affinity = "min_latency"   # -> edge NPU
+```
+
+No per-device code paths in user code — the engine migrates KV-cache via
+DMA/RDMA under the hood.

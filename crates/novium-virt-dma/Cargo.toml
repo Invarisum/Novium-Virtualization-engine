@@ -1,0 +1,19 @@
+[package]
+name = "novium-virt-dma"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+novium-virt-core.workspace = true
+anyhow.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+metrics = "0.24"
+
+[build-dependencies]
+cc = "1"
+
+[dev-dependencies]
+tracing-subscriber.workspace = true
+criterion = "0.5"

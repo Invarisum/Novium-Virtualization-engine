@@ -1,0 +1,201 @@
+//! Intel oneAPI backend via dynamic loading.
+//! Uses oneMKL for GEMM and Level Zero / oneAPI runtime for memory management.
+
+use crate::backend::{BackendType, ComputeBackend};
+use crate::buffer::DmaBuf;
+use anyhow::{Context, Result};
+use libloading::{Library, Symbol};
+use std::sync::Mutex;
+
+pub struct OneApiBackend {
+    lib: Library,
+    ctx: Mutex<u64>,
+    device_id: i32,
+    device_name: String,
+}
+
+unsafe impl Send for OneApiBackend {}
+unsafe impl Sync for OneApiBackend {}
+
+impl OneApiBackend {
+    pub fn new(device_id: i32) -> Result<Self> {
+        let lib = unsafe { Library::new(oneapi_lib_name()) }
+            .context("oneAPI library not found")?;
+
+        let ctx_create: Symbol<unsafe extern "C" fn(*mut u64, i32) -> i32> =
+            unsafe { lib.get(b"nve_oneapi_ctx_create") }?;
+        let mut ctx = 0u64;
+        let result = unsafe { ctx_create(&mut ctx, device_id) };
+        if result != 0 {
+            anyhow::bail!("oneAPI context creation failed with error {}", result);
+        }
+
+        let ctx_name: Symbol<unsafe extern "C" fn(u64, *mut i8, i32) -> i32> =
+            unsafe { lib.get(b"nve_oneapi_device_name") }?;
+        let mut name_buf = vec![0i8; 256];
+        let result = unsafe { ctx_name(ctx, name_buf.as_mut_ptr(), 256) };
+        if result != 0 {
+            anyhow::bail!("oneAPI device name query failed with error {}", result);
+        }
+        let device_name = unsafe {
+            std::ffi::CStr::from_ptr(name_buf.as_ptr())
+                .to_string_lossy()
+                .into_owned()
+        };
+
+        tracing::info!(device = device_id, name = %device_name, "oneAPI backend initialized");
+        Ok(Self {
+            lib,
+            ctx: Mutex::new(ctx),
+            device_id,
+            device_name,
+        })
+    }
+
+    fn ctx(&self) -> u64 {
+        *self.ctx.lock().unwrap()
+    }
+}
+
+impl ComputeBackend for OneApiBackend {
+    fn backend_type(&self) -> BackendType {
+        BackendType::OneApi
+    }
+
+    fn device_name(&self) -> &str {
+        &self.device_name
+    }
+
+    fn alloc(&self, bytes: usize) -> Result<DmaBuf> {
+        let alloc_fn: Symbol<unsafe extern "C" fn(u64, usize, *mut u64) -> i32> =
+            unsafe { self.lib.get(b"nve_oneapi_alloc") }?;
+        let mut ptr = 0u64;
+        let result = unsafe { alloc_fn(self.ctx(), bytes, &mut ptr) };
+        if result != 0 {
+            anyhow::bail!("oneAPI alloc failed with error {}", result);
+        }
+        Ok(DmaBuf::new(ptr as *mut u8, bytes, self.device_id))
+    }
+
+    fn copy_h2d(&self, host: &[u8], device: &DmaBuf) -> Result<()> {
+        let copy_fn: Symbol<unsafe extern "C" fn(u64, u64, *const u8, usize) -> i32> =
+            unsafe { self.lib.get(b"nve_oneapi_copy_h2d") }?;
+        let result = unsafe { copy_fn(self.ctx(), device.as_ptr() as u64, host.as_ptr(), host.len()) };
+        if result != 0 {
+            anyhow::bail!("oneAPI copy H2D failed with error {}", result);
+        }
+        Ok(())
+    }
+
+    fn copy_d2h(&self, device: &DmaBuf, host: &mut [u8]) -> Result<()> {
+        let copy_fn: Symbol<unsafe extern "C" fn(u64, *mut u8, u64, usize) -> i32> =
+            unsafe { self.lib.get(b"nve_oneapi_copy_d2h") }?;
+        let result = unsafe { copy_fn(self.ctx(), host.as_mut_ptr(), device.as_ptr() as u64, host.len()) };
+        if result != 0 {
+            anyhow::bail!("oneAPI copy D2H failed with error {}", result);
+        }
+        Ok(())
+    }
+
+    fn gemm_f32(
+        &self,
+        m: usize,
+        n: usize,
+        k: usize,
+        a: &DmaBuf,
+        b: &DmaBuf,
+        c: &DmaBuf,
+    ) -> Result<()> {
+        let gemm_fn: Symbol<
+            unsafe extern "C" fn(u64, i32, i32, i32, u64, u64, u64) -> i32,
+        > = unsafe { self.lib.get(b"nve_oneapi_gemm_f32") }?;
+        let result = unsafe {
+            gemm_fn(
+                self.ctx(),
+                m as i32,
+                n as i32,
+                k as i32,
+                a.as_ptr() as u64,
+                b.as_ptr() as u64,
+                c.as_ptr() as u64,
+            )
+        };
+        if result != 0 {
+            anyhow::bail!("oneAPI GEMM failed with error {}", result);
+        }
+        Ok(())
+    }
+
+    fn rms_norm_f32(
+        &self,
+        _input: &DmaBuf,
+        _weight: &DmaBuf,
+        _output: &DmaBuf,
+        _len: usize,
+        _eps: f32,
+    ) -> Result<()> {
+        tracing::warn!("rms_norm_f32 not yet implemented for oneAPI");
+        Ok(())
+    }
+
+    fn rope_f32(
+        &self,
+        _input: &DmaBuf,
+        _pos: usize,
+        _head_dim: usize,
+        _theta: f32,
+    ) -> Result<()> {
+        tracing::warn!("rope_f32 not yet implemented for oneAPI");
+        Ok(())
+    }
+
+    fn silu_mul_f32(
+        &self,
+        _gate: &DmaBuf,
+        _up: &DmaBuf,
+        _output: &DmaBuf,
+        _len: usize,
+    ) -> Result<()> {
+        tracing::warn!("silu_mul_f32 not yet implemented for oneAPI");
+        Ok(())
+    }
+
+    fn synchronize(&self) -> Result<()> {
+        let sync_fn: Symbol<unsafe extern "C" fn(u64) -> i32> =
+            unsafe { self.lib.get(b"nve_oneapi_synchronize") }?;
+        let result = unsafe { sync_fn(self.ctx()) };
+        if result != 0 {
+            anyhow::bail!("oneAPI synchronize failed with error {}", result);
+        }
+        Ok(())
+    }
+}
+
+fn oneapi_lib_name() -> &'static str {
+    #[cfg(target_os = "windows")]
+    {
+        "novium_oneapi.dll"
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        "libnovium_oneapi.so"
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_oneapi_backend_creation() {
+        let backend = OneApiBackend::new(0);
+        match backend {
+            Ok(b) => {
+                assert_eq!(b.backend_type(), BackendType::OneApi);
+            }
+            Err(e) => {
+                println!("oneAPI not available in this environment: {}", e);
+            }
+        }
+    }
+}

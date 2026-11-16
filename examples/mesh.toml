@@ -1,0 +1,14 @@
+[mesh]
+fabric_cap_mbps = 50000
+
+[[device]]
+id = "x86-gpu0"; arch = "CudaGpu"; tflops = 120.0; vram_mb = 24576
+mem_bw_mbps = 900000.0; latency_us = 8.0; numa_node = 0; pcie_addr = "0000:01:00.0"
+
+[[device]]
+id = "edge-npu0"; arch = "EdgeNpu"; tflops = 15.0; vram_mb = 8192
+mem_bw_mbps = 150000.0; latency_us = 0.8; numa_node = 0; pcie_addr = "0000:02:00.0"
+
+[[device]]
+id = "riscv-asic0"; arch = "CustomAsic"; tflops = 80.0; vram_mb = 16384
+mem_bw_mbps = 600000.0; latency_us = 5.0; numa_node = 1; pcie_addr = "0000:03:00.0"

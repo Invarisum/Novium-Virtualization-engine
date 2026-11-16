@@ -1,0 +1,21 @@
+[package]
+name = "novium-virt-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "nve"
+path = "src/main.rs"
+
+[dependencies]
+novium-virt-core.workspace = true
+novium-virt-runtime.workspace = true
+novium-virt-kernel.workspace = true
+novium-virt-llm.workspace = true
+novium-virt-serve.workspace = true
+anyhow.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+serde.workspace = true

@@ -1,0 +1,28 @@
+[package]
+name = "novium-virt-llm"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[features]
+default = []
+python = ["pyo3"]
+
+[dependencies]
+novium-virt-core.workspace = true
+novium-virt-kernel.workspace = true
+novium-virt-kvcache.workspace = true
+novium-virt-execution.workspace = true
+novium-virt-dma.workspace = true
+novium-virt-kernels.workspace = true
+novium-virt-serve.workspace = true
+tokio.workspace = true
+anyhow.workspace = true
+thiserror.workspace = true
+serde.workspace = true
+tracing.workspace = true
+rand = "0.8"
+pyo3 = { version = "0.22", features = ["extension-module"], optional = true }
