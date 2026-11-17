@@ -37,6 +37,9 @@ Thumbs.db
 .idea/
 *.code-workspace
 
+# Stray source files accidentally written at the repo root
+/*.rs
+
 # Logs and local environment
 *.log
 .env

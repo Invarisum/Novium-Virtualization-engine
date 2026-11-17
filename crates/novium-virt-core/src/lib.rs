@@ -3,7 +3,25 @@ use serde::{Deserialize, Serialize};
 
 /// ISA / accelerator class of one physical node.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum Arch { X86_64, Arm64, Riscv64, CudaGpu, RocmGpu, EdgeNpu, CustomAsic }
+pub enum Arch {
+    X86_64,
+    Arm64,
+    Riscv64,
+    CudaGpu,
+    RocmGpu,
+    /// Integrated GPU sharing system RAM with the host (AMD APU, Intel Iris/UHD,
+    /// Apple M-series, mobile Adreno/Mali/PowerVR, ...). Treated as a GPU for
+    /// compute affinity but has no dedicated VRAM of its own.
+    IntegratedGpu,
+    EdgeNpu,
+    CustomAsic,
+}
+
+/// Sentinel reported as `DeviceSpec::vram_mb` for integrated GPUs: their memory
+/// is shared system RAM rather than a fixed, dedicated VRAM pool. Consumers can
+/// detect it by comparing against this constant; ordinary devices report a
+/// concrete megabyte count instead.
+pub const SHARED_SYSTEM_RAM_MB: u64 = u64::MAX;
 
 fn default_network_group() -> usize { 0 }
 fn default_load_factor() -> f64 { 0.0 }
@@ -83,6 +101,40 @@ impl DeviceSpec {
             supports_same_network_comm: true,
         }
     }
+
+    /// Whether this device is an integrated GPU whose memory is shared with
+    /// system RAM instead of being a dedicated VRAM pool.
+    pub fn is_integrated(&self) -> bool {
+        self.arch == Arch::IntegratedGpu
+    }
+
+    /// Convenience constructor for an integrated GPU (AMD APU, Intel Iris/UHD,
+    /// Apple M-series, Adreno/Mali/PowerVR, ...).
+    ///
+    /// Integrated GPUs have no dedicated VRAM: `vram_mb` is set to
+    /// [`SHARED_SYSTEM_RAM_MB`] to report shared-RAM semantics, and there is no
+    /// PCIe address. The device is assumed to share the host's NUMA node 0 and
+    /// to be on the default network group with fast-path communication.
+    pub fn integrated(
+        id: impl Into<String>,
+        tflops: f64,
+        mem_bw_mbps: f64,
+        latency_us: f64,
+    ) -> Self {
+        Self {
+            id: id.into(),
+            arch: Arch::IntegratedGpu,
+            tflops,
+            vram_mb: SHARED_SYSTEM_RAM_MB,
+            mem_bw_mbps,
+            latency_us,
+            numa_node: 0,
+            pcie_addr: None,
+            network_group: 0,
+            load_factor: 0.0,
+            supports_same_network_comm: true,
+        }
+    }
 }
 
 /// Virtual mesh: many chips presented as one pool with seamless migration.
@@ -104,7 +156,7 @@ impl DeviceMesh {
                         Affinity::MaxFlops => {
                             let c = compute.max(mem) + lat;
                             c * if matches!(d.arch,
-                                Arch::CudaGpu | Arch::RocmGpu | Arch::CustomAsic) { 0.6 } else { 1.0 }
+                                Arch::CudaGpu | Arch::RocmGpu | Arch::IntegratedGpu | Arch::CustomAsic) { 0.6 } else { 1.0 }
                         }
                         Affinity::MaxMemBw => mem + lat,
                         Affinity::Any => compute.max(mem) + lat,
@@ -141,7 +193,7 @@ impl DeviceMesh {
                         Affinity::MaxFlops => {
                             let c = compute.max(mem) + lat;
                             c * if matches!(d.arch,
-                                Arch::CudaGpu | Arch::RocmGpu | Arch::CustomAsic) { 0.6 } else { 1.0 }
+                                Arch::CudaGpu | Arch::RocmGpu | Arch::IntegratedGpu | Arch::CustomAsic) { 0.6 } else { 1.0 }
                         }
                         Affinity::MaxMemBw => mem + lat,
                         Affinity::Any => compute.max(mem) + lat,
@@ -178,16 +230,16 @@ impl DeviceMesh {
                             let mem = bytes as f64 / (d.mem_bw_mbps * 1e6) * 1e3;
                             let c = compute.max(mem) + d.latency_us / 1e3;
                             c * if matches!(d.arch,
-                                Arch::CudaGpu | Arch::RocmGpu | Arch::CustomAsic) { 0.6 } else { 1.0 }
+                                Arch::CudaGpu | Arch::RocmGpu | Arch::IntegratedGpu | Arch::CustomAsic) { 0.6 } else { 1.0 }
                         }
                         Affinity::MaxMemBw => {
                             bytes as f64 / (d.mem_bw_mbps * 1e6) * 1e3 + d.latency_us / 1e3
                         }
                         Affinity::Any => d.cost_ms(flops, bytes),
                     };
-                    d.cost_ms_networked(flops, bytes, request_group, 0.0).min(base * 2.0).max(base * 0.5)
-                        * if d.network_group == request_group && d.supports_same_network_comm { 0.7 } else { 1.3 }
-                        * (1.0 + d.load_factor)
+                    let net_penalty = if d.network_group == request_group { 1.0 } else { 2.0 };
+                    let fast_path = if d.network_group == request_group && d.supports_same_network_comm { 0.8 } else { 1.0 };
+                    base * net_penalty * fast_path * (1.0 + d.load_factor)
                 };
                 score(a).partial_cmp(&score(b)).unwrap()
             })
@@ -418,5 +470,50 @@ impl MemoryFabric {
         let per = mesh.devices.iter()
             .map(|d| total_cap_mbps * d.mem_bw_mbps / sum).collect();
         Self { total_cap_mbps, per_device_cap: per }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn integrated_helper_and_constructor() {
+        let igpu = DeviceSpec::integrated("igpu0", 2.0, 50_000.0, 1.0);
+        assert!(igpu.is_integrated());
+        assert_eq!(igpu.arch, Arch::IntegratedGpu);
+        assert_eq!(igpu.vram_mb, SHARED_SYSTEM_RAM_MB);
+        assert!(igpu.pcie_addr.is_none());
+        assert_eq!(igpu.numa_node, 0);
+
+        let discrete = DeviceSpec::with_network(
+            "cuda0", Arch::CudaGpu, 2.0, 8192, 50_000.0, 1.0, 0, None, 0,
+        );
+        assert!(!discrete.is_integrated());
+    }
+
+    #[test]
+    fn integrated_gpu_gets_gpu_compute_affinity_bonus() {
+        // Identical specs apart from Arch: MaxFlops must treat IntegratedGpu
+        // like the other GPU classes (0.6 cost multiplier), so it wins over
+        // the otherwise-identical CPU device in all three selectors.
+        let igpu = DeviceSpec::integrated("igpu0", 2.0, 50_000.0, 1.0);
+        let cpu = DeviceSpec {
+            id: "cpu0".into(),
+            arch: Arch::X86_64,
+            ..igpu.clone()
+        };
+        let mesh = DeviceMesh::new(vec![cpu, igpu]);
+
+        let (flops, bytes) = (1e12, 1_000_000u64);
+        assert_eq!(mesh.best_for(flops, bytes, Affinity::MaxFlops), Some(1));
+
+        let source = SysfsThermalSource;
+        let policy = ThermalPolicy::default();
+        assert_eq!(
+            mesh.best_for_thermal(flops, bytes, Affinity::MaxFlops, &source, &policy),
+            Some(1)
+        );
+        assert_eq!(mesh.best_for_network(flops, bytes, Affinity::MaxFlops, 0), Some(1));
     }
 }

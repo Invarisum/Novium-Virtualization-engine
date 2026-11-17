@@ -5,6 +5,14 @@
 //! now — `cuda.rs` embeds PTX JIT kernels. This backend implements those ops
 //! with an equivalent host fallback (D2H -> CPU kernels -> H2D) so they are
 //! never silent no-ops.
+//!
+//! Shared-memory semantics: integrated AMD APUs (name matched by
+//! [`crate::dispatch::is_integrated`]) have no private VRAM, so `alloc` prefers
+//! `hipMallocManaged` — one pointer valid on both host and device, backed by
+//! system RAM. The symbol/allocation is optional and falls back to `hipMalloc`
+//! on failure. Managed buffers are freed with `hipFree` (see `DmaBuf::drop`)
+//! and their copies go through a synchronising host memcpy, which is correct
+//! for shared pointers even though no explicit H2D/D2H transfer is issued.
 
 use crate::backend::{BackendType, ComputeBackend};
 use crate::buffer::DmaBuf;
@@ -87,9 +95,35 @@ impl ComputeBackend for RocmBackend {
     }
 
     fn alloc(&self, bytes: usize) -> Result<DmaBuf> {
+        let mut ptr = 0u64;
+
+        // Integrated AMD APUs share system RAM with the host. Prefer HIP
+        // managed memory (one host/device pointer) when the driver exports it
+        // and the allocation succeeds; otherwise use the ordinary hipMalloc.
+        if crate::dispatch::is_integrated(&self.device_name) {
+            let managed: Result<Symbol<unsafe extern "C" fn(*mut u64, usize, u32) -> i32>, _> =
+                unsafe { self.lib.get(b"hipMallocManaged") };
+            if let Ok(hip_malloc_managed) = managed {
+                // hipMemAttachGlobal (1): accessible from every device.
+                let result = unsafe { hip_malloc_managed(&mut ptr, bytes, 1) };
+                if result == 0 {
+                    tracing::debug!(
+                        device = %self.device_name,
+                        "using HIP managed memory for integrated device"
+                    );
+                    return Ok(DmaBuf::hip_managed(ptr as *mut u8, bytes, self.device_id));
+                }
+                tracing::warn!(
+                    device = %self.device_name,
+                    error = result,
+                    "hipMallocManaged failed; falling back to hipMalloc"
+                );
+                ptr = 0;
+            }
+        }
+
         let hip_malloc: Symbol<unsafe extern "C" fn(*mut u64, usize) -> i32> =
             unsafe { self.lib.get(b"hipMalloc") }?;
-        let mut ptr = 0u64;
         let result = unsafe { hip_malloc(&mut ptr, bytes) };
         if result != 0 {
             anyhow::bail!("hipMalloc failed with error {}", result);
@@ -98,6 +132,21 @@ impl ComputeBackend for RocmBackend {
     }
 
     fn copy_h2d(&self, host: &[u8], device: &DmaBuf) -> Result<()> {
+        if device.is_shared() {
+            // Managed memory is host-addressable. Synchronise first so the
+            // write cannot race queued kernels, then copy into the shared
+            // pointer directly; no explicit H2D DMA is needed (or correct to
+            // assume on every managed-memory implementation).
+            if host.is_empty() {
+                return Ok(());
+            }
+            anyhow::ensure!(host.len() <= device.len(), "H2D copy exceeds shared buffer length");
+            self.synchronize()?;
+            unsafe {
+                std::ptr::copy_nonoverlapping(host.as_ptr(), device.as_ptr() as *mut u8, host.len());
+            }
+            return Ok(());
+        }
         let hip_memcpy_h2d: Symbol<unsafe extern "C" fn(u64, *const u8, usize, i32) -> i32> =
             unsafe { self.lib.get(b"hipMemcpyHtoD") }?;
         let result = unsafe {
@@ -110,6 +159,19 @@ impl ComputeBackend for RocmBackend {
     }
 
     fn copy_d2h(&self, device: &DmaBuf, host: &mut [u8]) -> Result<()> {
+        if device.is_shared() {
+            // Synchronise and read the shared pointer. This is a real copy, so
+            // host code always sees the latest device results.
+            if host.is_empty() {
+                return Ok(());
+            }
+            anyhow::ensure!(host.len() <= device.len(), "D2H copy exceeds shared buffer length");
+            self.synchronize()?;
+            unsafe {
+                std::ptr::copy_nonoverlapping(device.as_ptr(), host.as_mut_ptr(), host.len());
+            }
+            return Ok(());
+        }
         let hip_memcpy_d2h: Symbol<unsafe extern "C" fn(*mut u8, u64, usize, i32) -> i32> =
             unsafe { self.lib.get(b"hipMemcpyDtoH") }?;
         let result = unsafe {

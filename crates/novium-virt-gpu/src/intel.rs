@@ -5,6 +5,16 @@
 //! now — `cuda.rs` embeds PTX JIT kernels. This backend implements those ops
 //! with an equivalent host fallback (D2H -> CPU kernels -> H2D) so they are
 //! never silent no-ops.
+//!
+//! Shared-memory semantics: integrated Intel GPUs (Iris/UHD) have no private
+//! VRAM. For devices whose name matches
+//! [`crate::dispatch::is_integrated`], `alloc` prefers OpenCL-style shared
+//! virtual memory exposed by the shim (`nve_oneapi_svm_alloc`, same ABI as
+//! `nve_oneapi_alloc`) so the buffer is backed by system RAM and shared between
+//! host and device. If the shim lacks the symbol or the allocation fails, it
+//! falls back to the ordinary `nve_oneapi_alloc`. SVM copies still go through
+//! the shim copy helpers (which handle SVM map/coherence), and SVM buffers are
+//! freed by the corresponding shim free symbol in `DmaBuf::drop`.
 
 use crate::backend::{BackendType, ComputeBackend};
 use crate::buffer::DmaBuf;
@@ -72,9 +82,45 @@ impl ComputeBackend for OneApiBackend {
     }
 
     fn alloc(&self, bytes: usize) -> Result<DmaBuf> {
+        let mut ptr = 0u64;
+
+        // Integrated GPUs have no dedicated VRAM. Prefer OpenCL-style shared
+        // virtual memory through the shim when it is available; allocation
+        // failures (or a shim that does not export the symbol) fall back to the
+        // ordinary allocation below.
+        if crate::dispatch::is_integrated(&self.device_name) {
+            let svm_symbols: [&[u8]; 2] = [b"nve_oneapi_svm_alloc", b"nve_oneapi_alloc_svm"];
+            for symbol in svm_symbols {
+                let svm_alloc: Result<
+                    Symbol<unsafe extern "C" fn(u64, usize, *mut u64) -> i32>,
+                    _,
+                > = unsafe { self.lib.get(symbol) };
+                if let Ok(svm_alloc) = svm_alloc {
+                    let result = unsafe { svm_alloc(self.ctx(), bytes, &mut ptr) };
+                    if result == 0 {
+                        tracing::debug!(
+                            device = %self.device_name,
+                            "using oneAPI shared virtual memory for integrated device"
+                        );
+                        return Ok(DmaBuf::oneapi_shared(
+                            ptr as *mut u8,
+                            bytes,
+                            self.device_id,
+                            self.ctx(),
+                        ));
+                    }
+                    tracing::warn!(
+                        device = %self.device_name,
+                        error = result,
+                        "oneAPI SVM allocation failed; falling back to nve_oneapi_alloc"
+                    );
+                    ptr = 0;
+                }
+            }
+        }
+
         let alloc_fn: Symbol<unsafe extern "C" fn(u64, usize, *mut u64) -> i32> =
             unsafe { self.lib.get(b"nve_oneapi_alloc") }?;
-        let mut ptr = 0u64;
         let result = unsafe { alloc_fn(self.ctx(), bytes, &mut ptr) };
         if result != 0 {
             anyhow::bail!("oneAPI alloc failed with error {}", result);
@@ -83,8 +129,33 @@ impl ComputeBackend for OneApiBackend {
     }
 
     fn copy_h2d(&self, host: &[u8], device: &DmaBuf) -> Result<()> {
+        if host.is_empty() {
+            return Ok(());
+        }
+        anyhow::ensure!(host.len() <= device.len(), "H2D copy exceeds buffer length");
+        // SVM may be coarse-grained, so keep using the shim copy helper (it
+        // performs any map/coherence work). Prefer an SVM-specific symbol when
+        // one is exported; a shared pointer must not be treated as a plain
+        // host memcpy unless the shim says it is fine-grained.
+        let copy_symbol: &[u8] = if device.is_shared() {
+            b"nve_oneapi_svm_copy_h2d"
+        } else {
+            b"nve_oneapi_copy_h2d"
+        };
         let copy_fn: Symbol<unsafe extern "C" fn(u64, u64, *const u8, usize) -> i32> =
-            unsafe { self.lib.get(b"nve_oneapi_copy_h2d") }?;
+            match unsafe {
+                self.lib
+                    .get::<unsafe extern "C" fn(u64, u64, *const u8, usize) -> i32>(copy_symbol)
+            } {
+                Ok(f) => f,
+                Err(_) if device.is_shared() => unsafe {
+                    self.lib
+                        .get::<unsafe extern "C" fn(u64, u64, *const u8, usize) -> i32>(
+                            b"nve_oneapi_copy_h2d",
+                        )
+                }?,
+                Err(e) => return Err(e.into()),
+            };
         let result = unsafe { copy_fn(self.ctx(), device.as_ptr() as u64, host.as_ptr(), host.len()) };
         if result != 0 {
             anyhow::bail!("oneAPI copy H2D failed with error {}", result);
@@ -93,8 +164,31 @@ impl ComputeBackend for OneApiBackend {
     }
 
     fn copy_d2h(&self, device: &DmaBuf, host: &mut [u8]) -> Result<()> {
+        if host.is_empty() {
+            return Ok(());
+        }
+        anyhow::ensure!(host.len() <= device.len(), "D2H copy exceeds buffer length");
+        // See copy_h2d: SVM copies stay with the shim so coarse-grained
+        // mappings remain correct; the copy itself is never skipped.
+        let copy_symbol: &[u8] = if device.is_shared() {
+            b"nve_oneapi_svm_copy_d2h"
+        } else {
+            b"nve_oneapi_copy_d2h"
+        };
         let copy_fn: Symbol<unsafe extern "C" fn(u64, *mut u8, u64, usize) -> i32> =
-            unsafe { self.lib.get(b"nve_oneapi_copy_d2h") }?;
+            match unsafe {
+                self.lib
+                    .get::<unsafe extern "C" fn(u64, *mut u8, u64, usize) -> i32>(copy_symbol)
+            } {
+                Ok(f) => f,
+                Err(_) if device.is_shared() => unsafe {
+                    self.lib
+                        .get::<unsafe extern "C" fn(u64, *mut u8, u64, usize) -> i32>(
+                            b"nve_oneapi_copy_d2h",
+                        )
+                }?,
+                Err(e) => return Err(e.into()),
+            };
         let result = unsafe { copy_fn(self.ctx(), host.as_mut_ptr(), device.as_ptr() as u64, host.len()) };
         if result != 0 {
             anyhow::bail!("oneAPI copy D2H failed with error {}", result);

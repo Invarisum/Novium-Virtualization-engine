@@ -12,4 +12,4 @@ pub mod rocm;
 
 pub use backend::ComputeBackend;
 pub use buffer::DmaBuf;
-pub use dispatch::BackendRegistry;
+pub use dispatch::{enumerate_devices, is_integrated, BackendRegistry};

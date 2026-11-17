@@ -108,42 +108,21 @@ pub fn attention_from_kv(
 ) -> Result<Vec<f32>> {
     let head_dim = cfg.head_dim;
     let kv_dim = cfg.kv_dim();
-    let mut cached = Vec::with_capacity(pos + 1);
-    for t in 0..=pos {
-        cached.push(kv_store.get_kv_f32(req_id, layer, t, kv_dim));
+    let tpb = cfg.kv_tokens_per_block.max(1);
+    let tokens = pos + 1;
+    let mut kmat = vec![0.0f32; tokens * kv_dim];
+    let mut vmat = vec![0.0f32; tokens * kv_dim];
+    for t in 0..tokens {
+        if let Some((k, v)) = kv_store.get_kv_f32(req_id, layer, t, kv_dim) {
+            kmat[t * kv_dim..(t + 1) * kv_dim].copy_from_slice(&k[..kv_dim.min(k.len())]);
+            vmat[t * kv_dim..(t + 1) * kv_dim].copy_from_slice(&v[..kv_dim.min(v.len())]);
+        }
     }
-    let mut out = vec![0.0f32; cfg.embedding_dim];
-    for h in 0..cfg.num_heads {
-        let kv_head = h % cfg.num_kv_heads;
-        let q_start = h * head_dim;
-        let kv_head_off = kv_head * head_dim;
-        let mut scores = vec![0.0f32; pos + 1];
-        for (t, entry) in cached.iter().enumerate() {
-            if let Some((k, _)) = entry {
-                let mut score = 0.0f32;
-                for d in 0..head_dim {
-                    score += q[q_start + d] * k[kv_head_off + d];
-                }
-                scores[t] = score / (head_dim as f32).sqrt();
-            }
-        }
-        let max_score = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-        let exp_sum: f32 = scores.iter().map(|&s| (s - max_score).exp()).sum();
-        for s in scores.iter_mut() {
-            *s = (*s - max_score).exp() / exp_sum.max(f32::MIN_POSITIVE);
-        }
-        let mut head_out = vec![0.0f32; head_dim];
-        for (t, entry) in cached.iter().enumerate() {
-            if scores[t] == 0.0 { continue; }
-            if let Some((_, v)) = entry {
-                for d in 0..head_dim {
-                    head_out[d] += scores[t] * v[kv_head_off + d];
-                }
-            }
-        }
-        out[q_start..q_start + head_dim].copy_from_slice(&head_out);
-    }
-    Ok(out)
+    let table: Vec<usize> = (0..=(tokens / tpb)).collect();
+    Ok(novium_virt_kernels::paged_attention_decode(
+        q, &kmat, &vmat, &table, tpb, kv_dim, head_dim,
+        cfg.num_heads, cfg.num_kv_heads, pos, 1.0 / (head_dim as f32).sqrt(),
+    ))
 }
 
 /// Batched linear op: X[b,in_dim] @ W[out_dim,in_dim]^T -> Y[b,out_dim].

@@ -9,6 +9,14 @@
 //! `novium-virt-kernels` (D2H -> CPU -> H2D) and logs a warning. These ops never
 //! silently succeed without doing the computation. `cuCtxGetCurrent` is not
 //! needed because this backend creates and keeps its own primary context.
+//!
+//! Integrated / shared-memory devices (detected by name from
+//! [`crate::dispatch::is_integrated`]) prefer `cuMemAllocManaged` unified
+//! memory: the allocation is backed by system RAM and the same pointer is
+//! valid on host and device, so no dedicated VRAM copy is required. The symbol
+//! is optional; any failure falls back to `cuMemAlloc_v2`. Shared buffers are
+//! copied with a synchronising host memcpy (see `copy_h2d`/`copy_d2h`), which is
+//! correct for managed pointers even though it looks like a plain RAM write.
 
 use crate::backend::{BackendType, ComputeBackend};
 use crate::buffer::DmaBuf;
@@ -637,9 +645,37 @@ impl ComputeBackend for CudaBackend {
     }
 
     fn alloc(&self, bytes: usize) -> Result<DmaBuf> {
+        let mut ptr = 0u64;
+
+        // Integrated GPUs have no dedicated VRAM: their buffers live in system
+        // RAM. Prefer CUDA unified memory so host and device share one pointer.
+        // `cuMemAllocManaged` is not exported by every driver version, and the
+        // allocation itself may fail; either case falls back to cuMemAlloc_v2.
+        if crate::dispatch::is_integrated(&self.device_name) {
+            let managed: Result<Symbol<unsafe extern "C" fn(*mut u64, usize, u32) -> i32>, _> =
+                unsafe { self.lib.get(b"cuMemAllocManaged") };
+            if let Ok(cu_mem_alloc_managed) = managed {
+                // CU_MEM_ATTACH_GLOBAL (1): visible to all devices in the
+                // context, matching the behaviour of a normal device buffer.
+                let result = unsafe { cu_mem_alloc_managed(&mut ptr, bytes, 1) };
+                if result == 0 {
+                    tracing::debug!(
+                        device = %self.device_name,
+                        "using CUDA unified memory for integrated device"
+                    );
+                    return Ok(DmaBuf::cuda_managed(ptr as *mut u8, bytes, self.device_id));
+                }
+                tracing::warn!(
+                    device = %self.device_name,
+                    error = result,
+                    "cuMemAllocManaged failed; falling back to cuMemAlloc_v2"
+                );
+                ptr = 0;
+            }
+        }
+
         let cu_mem_alloc: Symbol<unsafe extern "C" fn(*mut u64, usize) -> i32> =
             unsafe { self.lib.get(b"cuMemAlloc_v2") }?;
-        let mut ptr = 0u64;
         let result = unsafe { cu_mem_alloc(&mut ptr, bytes) };
         if result != 0 {
             anyhow::bail!("cuMemAlloc failed with error {}", result);
@@ -648,6 +684,20 @@ impl ComputeBackend for CudaBackend {
     }
 
     fn copy_h2d(&self, host: &[u8], device: &DmaBuf) -> Result<()> {
+        if device.is_shared() {
+            // Unified memory is directly addressable by the host. A memcpy is
+            // the correct way to fill it; the driver copy is unnecessary. Wait
+            // for queued device work first so the write cannot race a kernel.
+            if host.is_empty() {
+                return Ok(());
+            }
+            anyhow::ensure!(host.len() <= device.len(), "H2D copy exceeds shared buffer length");
+            self.synchronize()?;
+            unsafe {
+                std::ptr::copy_nonoverlapping(host.as_ptr(), device.as_ptr() as *mut u8, host.len());
+            }
+            return Ok(());
+        }
         let cu_memcpy_h2d: Symbol<unsafe extern "C" fn(u64, *const u8, usize, i32) -> i32> =
             unsafe { self.lib.get(b"cuMemcpyHtoD_v2") }?;
         let result = unsafe {
@@ -660,6 +710,20 @@ impl ComputeBackend for CudaBackend {
     }
 
     fn copy_d2h(&self, device: &DmaBuf, host: &mut [u8]) -> Result<()> {
+        if device.is_shared() {
+            // Mirror of copy_h2d: synchronise, then read the shared pointer
+            // directly. The copy is a real read (not a no-op) so callers always
+            // observe the latest device results.
+            if host.is_empty() {
+                return Ok(());
+            }
+            anyhow::ensure!(host.len() <= device.len(), "D2H copy exceeds shared buffer length");
+            self.synchronize()?;
+            unsafe {
+                std::ptr::copy_nonoverlapping(device.as_ptr(), host.as_mut_ptr(), host.len());
+            }
+            return Ok(());
+        }
         let cu_memcpy_d2h: Symbol<unsafe extern "C" fn(*mut u8, u64, usize, i32) -> i32> =
             unsafe { self.lib.get(b"cuMemcpyDtoH_v2") }?;
         let result = unsafe {

@@ -5,6 +5,7 @@ pub mod batch;
 pub mod disaggregated;
 pub mod experts;
 pub mod lora;
+pub mod pipeline;
 pub mod speculative;
 
 use crate::graph::attention::{
@@ -69,6 +70,24 @@ pub struct DecodeItem {
     pub history: Vec<u32>,
 }
 
+impl pipeline::PipelineCompute for InferenceEngine {
+    fn forward_range(
+        &mut self,
+        hidden: &[f32],
+        token: u32,
+        pos: usize,
+        req_id: u64,
+        start: usize,
+        end: usize,
+    ) -> Result<Vec<f32>> {
+        InferenceEngine::forward_range(self, hidden, token, pos, req_id, start, end)
+    }
+
+    fn dim(&self) -> usize {
+        self.model.config().embedding_dim
+    }
+}
+
 fn cached_weight<'a>(
     cache: &'a mut HashMap<String, Vec<f32>>,
     model: &Model,
@@ -114,7 +133,7 @@ fn build_expert_placement(model: &Model, mesh: &DeviceMesh) -> Vec<experts::Expe
         .sum::<u64>()
         .max(1);
     let vram = mesh.devices.iter()
-        .find(|d| matches!(d.arch, Arch::CudaGpu | Arch::RocmGpu))
+        .find(|d| matches!(d.arch, Arch::CudaGpu | Arch::RocmGpu | Arch::IntegratedGpu))
         .map(|d| d.vram_mb.saturating_mul(1 << 20))
         .unwrap_or(0);
     let ram = mesh.devices.iter()
@@ -126,10 +145,10 @@ fn build_expert_placement(model: &Model, mesh: &DeviceMesh) -> Vec<experts::Expe
         vram_free_bytes: vram,
         ram_free_bytes: ram,
         gpu_compute_tflops: mesh.devices.iter()
-            .find(|d| matches!(d.arch, Arch::CudaGpu | Arch::RocmGpu))
+            .find(|d| matches!(d.arch, Arch::CudaGpu | Arch::RocmGpu | Arch::IntegratedGpu))
             .map(|d| d.tflops).unwrap_or(1.0),
         cpu_compute_tflops: mesh.devices.iter()
-            .find(|d| !matches!(d.arch, Arch::CudaGpu | Arch::RocmGpu))
+            .find(|d| !matches!(d.arch, Arch::CudaGpu | Arch::RocmGpu | Arch::IntegratedGpu))
             .map(|d| d.tflops).unwrap_or(1.0),
     }.plan()
 }
@@ -340,6 +359,41 @@ impl InferenceEngine {
     /// Full transformer forward for one token position (used by prefill and decode).
     pub fn forward_transformer(&mut self, token: u32, pos: usize, req_id: u64) -> Result<Vec<f32>> {
         self.ensure_blocks(req_id, pos)?;
+        let dim = self.model.config().embedding_dim;
+        let mut x = self.embed(token);
+        if x.len() != dim {
+            x.resize(dim, 0.0);
+        }
+        self.run_layers(x, pos, req_id, 0, self.model.config().num_layers)
+    }
+
+    /// Run only layers `[start_layer, end_layer)` on an existing hidden vector.
+    /// Used by cross-node pipeline stages that own a contiguous slice of layers.
+    pub fn forward_range(
+        &mut self,
+        hidden: &[f32],
+        token: u32,
+        pos: usize,
+        req_id: u64,
+        start_layer: usize,
+        end_layer: usize,
+    ) -> Result<Vec<f32>> {
+        let dim = self.model.config().embedding_dim;
+        let mut x = hidden.to_vec();
+        x.resize(dim, 0.0);
+        let _ = token; // hidden already carries the token embedding
+        self.run_layers(x, pos, req_id, start_layer, end_layer)
+    }
+
+    fn run_layers(
+        &mut self,
+        mut x: Vec<f32>,
+        pos: usize,
+        req_id: u64,
+        start_layer: usize,
+        end_layer: usize,
+    ) -> Result<Vec<f32>> {
+        self.ensure_blocks(req_id, pos)?;
         let cfg: crate::model::ModelConfig = self.model.config().clone();
         let dim = cfg.embedding_dim;
         let eps = cfg.rms_norm_eps;
@@ -347,12 +401,8 @@ impl InferenceEngine {
         let head_dim = cfg.head_dim;
         let kv_dim = cfg.num_kv_heads * cfg.head_dim;
         let intermediate = cfg.intermediate_size;
-        let mut x = self.embed(token);
-        if x.len() != dim {
-            x.resize(dim, 0.0);
-        }
 
-        for layer in 0..cfg.num_layers {
+        for layer in start_layer..end_layer.min(cfg.num_layers) {
             self.layer_boundary(layer);
             let norm = self.norm_weight(&format!("blk.{}.attn_norm.weight", layer), dim);
             let xn = rms_norm(&x, &norm, eps);

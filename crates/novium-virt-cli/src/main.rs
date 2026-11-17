@@ -71,6 +71,11 @@ async fn main() -> Result<()> {
                 println!("{:12} {:?} {:6.1} TFLOPS {:8.0} MB/s pcie={:?}",
                     d.id, d.arch, d.tflops, d.mem_bw_mbps, d.pcie_addr);
             }
+            for info in novium_virt_gpu::enumerate_devices() {
+                let kind = if novium_virt_gpu::is_integrated(&info.device_name) { "iGPU" } else { "GPU" };
+                println!("{:<24} {:<4} {:?} mem={} bytes", info.device_name, kind,
+                    info.backend_type, info.total_memory);
+            }
         }
         "generate" => {
             let model_path = arg(&args, "--model", "");

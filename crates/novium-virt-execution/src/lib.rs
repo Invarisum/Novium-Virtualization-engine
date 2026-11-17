@@ -148,7 +148,7 @@ impl ExecutionEngine {
                             }
                             Affinity::MaxFlops => {
                                 let c = compute.max(mem) + lat;
-                                c * if matches!(d.arch, Arch::CudaGpu | Arch::RocmGpu | Arch::CustomAsic) {
+                                c * if matches!(d.arch, Arch::CudaGpu | Arch::RocmGpu | Arch::IntegratedGpu | Arch::CustomAsic) {
                                     0.6
                                 } else {
                                     1.0

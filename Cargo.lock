@@ -526,6 +526,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "novium-virt-core",
+ "novium-virt-gpu",
  "novium-virt-kernel",
  "novium-virt-llm",
  "novium-virt-runtime",

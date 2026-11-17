@@ -1280,3 +1280,504 @@ mod fused_kernel_tests {
         assert_close(&got, &want, 1e-3);
     }
 }
+
+// ---------------------------------------------------------------------------
+// Paged attention (block-table K/V) decode + prefill kernels.
+//
+// Physical KV layout (shared by both kernels):
+//   For physical block `b`, token slot `t` within that block, kv head `h`,
+//   and channel `d`:
+//       index = ((b * tokens_per_block + t) * kv_dim) + h * head_dim + d
+//   where `kv_dim = num_kv_heads * head_dim` is the per-token KV stride.
+//
+// Logical token `t` maps to physical block `block_table[t / tokens_per_block]`.
+// Grouped-query attention maps query head `h` to kv head `h % num_kv_heads`.
+//
+// These are portable software references (the AVX2 fast path comes from
+// `dot_f32` used for every QK product) and are intended to mirror the layout a
+// future device kernel will consume.
+// ---------------------------------------------------------------------------
+
+/// Online-softmax attention for a single query row over logical tokens
+/// `0..=max_token`. Uses O(head_dim) workspace and never materializes a score
+/// vector. Missing / short blocks and non-finite scores are skipped.
+#[inline]
+fn paged_attention_head(
+    q_row: &[f32],
+    k_blocks: &[f32],
+    v_blocks: &[f32],
+    block_table: &[usize],
+    tokens_per_block: usize,
+    kv_dim: usize,
+    head_dim: usize,
+    kv_head: usize,
+    max_token: usize,
+    scale: f32,
+) -> Vec<f32> {
+    let mut m = f32::NEG_INFINITY; // running max score
+    let mut l = 0.0f32; // running sum of exp(score - m)
+    let mut acc = vec![0.0f32; head_dim]; // running (unnormalized) output
+
+    let h_off = kv_head * head_dim;
+    for t in 0..=max_token {
+        let block_idx = t / tokens_per_block;
+        if block_idx >= block_table.len() {
+            continue; // logical block not present in the table
+        }
+        let phys = block_table[block_idx];
+        let tok = t - block_idx * tokens_per_block; // t % tokens_per_block
+
+        // Defensive index math: a bogus physical block must never panic or
+        // wrap around into a different token's data.
+        let base = phys
+            .checked_mul(tokens_per_block)
+            .and_then(|v| v.checked_add(tok))
+            .and_then(|v| v.checked_mul(kv_dim))
+            .and_then(|v| v.checked_add(h_off));
+        let base = match base {
+            Some(b) => b,
+            None => continue,
+        };
+        let end = match base.checked_add(head_dim) {
+            Some(e) => e,
+            None => continue,
+        };
+        if end > k_blocks.len() || end > v_blocks.len() {
+            continue; // missing / short physical block
+        }
+
+        let score = dot_f32(q_row, &k_blocks[base..end]) * scale;
+        if !score.is_finite() {
+            continue;
+        }
+
+        let m_new = if score > m { score } else { m };
+        let alpha = (m - m_new).exp(); // 0.0 on the first token, 1.0 when unchanged
+        let p = (score - m_new).exp(); // in (0, 1]
+
+        if alpha != 1.0 && l > 0.0 {
+            for a in acc.iter_mut() {
+                *a *= alpha;
+            }
+        }
+        for d in 0..head_dim {
+            acc[d] += p * v_blocks[base + d];
+        }
+        l = l * alpha + p;
+        m = m_new;
+    }
+
+    if l > 0.0 {
+        let inv = 1.0 / l;
+        for a in acc.iter_mut() {
+            *a *= inv;
+        }
+    }
+    // If no token was attended, `acc` stays all zeros.
+    acc
+}
+
+/// Paged-attention decode step (single query token per head).
+///
+/// `q` is `[num_heads, head_dim]`. K/V are stored in the flat paged layout
+/// documented above; `block_table[t / tokens_per_block]` gives the physical
+/// block for logical token `t`. Query head `h` reads kv head `h % num_kv_heads`
+/// (GQA). Scores are formed for `t in 0..=pos` with an online-stable softmax,
+/// and the output is the weighted sum of V, returned as `[num_heads, head_dim]`.
+///
+/// Memory is O(head_dim) per head — there is no `[heads, pos]` score matrix.
+/// Zero/invalid dimensions yield an empty vector; missing or short physical
+/// blocks are skipped.
+pub fn paged_attention_decode(
+    q: &[f32],
+    k_blocks: &[f32],
+    v_blocks: &[f32],
+    block_table: &[usize],
+    tokens_per_block: usize,
+    kv_dim: usize,
+    head_dim: usize,
+    num_heads: usize,
+    num_kv_heads: usize,
+    pos: usize,
+    scale: f32,
+) -> Vec<f32> {
+    if tokens_per_block == 0
+        || head_dim == 0
+        || kv_dim == 0
+        || num_heads == 0
+        || num_kv_heads == 0
+    {
+        return Vec::new();
+    }
+    if kv_dim < num_kv_heads * head_dim {
+        return Vec::new();
+    }
+    let q_needed = num_heads * head_dim;
+    if q.len() < q_needed {
+        return Vec::new();
+    }
+
+    let mut out = vec![0.0f32; q_needed];
+    for h in 0..num_heads {
+        let q_row = &q[h * head_dim..(h + 1) * head_dim];
+        let kv_head = h % num_kv_heads;
+        let o = paged_attention_head(
+            q_row,
+            k_blocks,
+            v_blocks,
+            block_table,
+            tokens_per_block,
+            kv_dim,
+            head_dim,
+            kv_head,
+            pos,
+            scale,
+        );
+        out[h * head_dim..(h + 1) * head_dim].copy_from_slice(&o);
+    }
+    out
+}
+
+/// Paged-attention prefill (multiple query tokens, causal).
+///
+/// `q` is `[q_len, num_heads, head_dim]` and the result has the same shape.
+/// Query `i` sits at global position `start_pos + i` and may attend logical
+/// tokens `t <= start_pos + i` (causal masking with an offset). K/V use the
+/// same paged flat layout as [`paged_attention_decode`], and head `h` again
+/// reads kv head `h % num_kv_heads`.
+///
+/// Each `(query, head)` runs a flash-style online softmax with only
+/// O(head_dim) workspace; no score matrix is allocated. Invalid dimensions
+/// produce an empty vector and missing/short blocks are skipped.
+pub fn paged_attention_prefill(
+    q: &[f32],
+    k_blocks: &[f32],
+    v_blocks: &[f32],
+    block_table: &[usize],
+    tokens_per_block: usize,
+    kv_dim: usize,
+    head_dim: usize,
+    num_heads: usize,
+    num_kv_heads: usize,
+    q_len: usize,
+    start_pos: usize,
+    scale: f32,
+) -> Vec<f32> {
+    if q_len == 0
+        || tokens_per_block == 0
+        || head_dim == 0
+        || kv_dim == 0
+        || num_heads == 0
+        || num_kv_heads == 0
+    {
+        return Vec::new();
+    }
+    if kv_dim < num_kv_heads * head_dim {
+        return Vec::new();
+    }
+    let q_needed = q_len
+        .checked_mul(num_heads)
+        .and_then(|v| v.checked_mul(head_dim));
+    let q_needed = match q_needed {
+        Some(n) => n,
+        None => return Vec::new(),
+    };
+    if q.len() < q_needed {
+        return Vec::new();
+    }
+
+    let mut out = vec![0.0f32; q_needed];
+    for i in 0..q_len {
+        let global_pos = match start_pos.checked_add(i) {
+            Some(p) => p,
+            None => continue,
+        };
+        for h in 0..num_heads {
+            let q_off = (i * num_heads + h) * head_dim;
+            let q_row = &q[q_off..q_off + head_dim];
+            let kv_head = h % num_kv_heads;
+            let o = paged_attention_head(
+                q_row,
+                k_blocks,
+                v_blocks,
+                block_table,
+                tokens_per_block,
+                kv_dim,
+                head_dim,
+                kv_head,
+                global_pos,
+                scale,
+            );
+            out[q_off..q_off + head_dim].copy_from_slice(&o);
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod paged_attention_tests {
+    use super::*;
+
+    fn pseudo(n: usize, seed: u32) -> Vec<f32> {
+        let mut s = seed;
+        (0..n)
+            .map(|_| {
+                s = s.wrapping_mul(1664525).wrapping_add(1013904223);
+                ((s >> 8) as f32 / (1u32 << 23) as f32) * 0.5
+            })
+            .collect()
+    }
+
+    fn assert_close(a: &[f32], b: &[f32], tol: f32) {
+        assert_eq!(a.len(), b.len());
+        for (i, (x, y)) in a.iter().zip(b.iter()).enumerate() {
+            assert!(
+                (x - y).abs() <= tol,
+                "index {}: {} vs {} (diff {})",
+                i,
+                x,
+                y,
+                (x - y).abs()
+            );
+        }
+    }
+
+    // Straight, non-paged-online scalar reference using the exact same flat
+    // layout, block table, GQA mapping and token skipping rules.
+    fn scalar_head(
+        q: &[f32],
+        k_blocks: &[f32],
+        v_blocks: &[f32],
+        block_table: &[usize],
+        tokens_per_block: usize,
+        kv_dim: usize,
+        head_dim: usize,
+        kv_head: usize,
+        max_token: usize,
+        scale: f32,
+    ) -> Vec<f32> {
+        let mut entries: Vec<(f32, usize)> = Vec::new(); // (score, base offset)
+        for t in 0..=max_token {
+            let block_idx = t / tokens_per_block;
+            if block_idx >= block_table.len() {
+                continue;
+            }
+            let phys = block_table[block_idx];
+            let tok = t % tokens_per_block;
+            let base = (phys * tokens_per_block + tok) * kv_dim + kv_head * head_dim;
+            if base + head_dim > k_blocks.len() || base + head_dim > v_blocks.len() {
+                continue;
+            }
+            let s: f32 = (0..head_dim).map(|d| q[d] * k_blocks[base + d]).sum();
+            entries.push((s * scale, base));
+        }
+        if entries.is_empty() {
+            return vec![0.0f32; head_dim];
+        }
+        let mx = entries.iter().map(|e| e.0).fold(f32::NEG_INFINITY, f32::max);
+        let exps: Vec<f32> = entries.iter().map(|e| (e.0 - mx).exp()).collect();
+        let sum: f32 = exps.iter().sum();
+        let mut out = vec![0.0f32; head_dim];
+        for d in 0..head_dim {
+            for (j, e) in entries.iter().enumerate() {
+                out[d] += (exps[j] / sum) * v_blocks[e.1 + d];
+            }
+        }
+        out
+    }
+
+    fn scalar_decode(
+        q: &[f32],
+        k_blocks: &[f32],
+        v_blocks: &[f32],
+        block_table: &[usize],
+        tokens_per_block: usize,
+        kv_dim: usize,
+        head_dim: usize,
+        num_heads: usize,
+        num_kv_heads: usize,
+        pos: usize,
+        scale: f32,
+    ) -> Vec<f32> {
+        let mut out = vec![0.0f32; num_heads * head_dim];
+        for h in 0..num_heads {
+            let row = &q[h * head_dim..(h + 1) * head_dim];
+            let o = scalar_head(
+                row, k_blocks, v_blocks, block_table, tokens_per_block, kv_dim,
+                head_dim, h % num_kv_heads, pos, scale,
+            );
+            out[h * head_dim..(h + 1) * head_dim].copy_from_slice(&o);
+        }
+        out
+    }
+
+    fn scalar_prefill(
+        q: &[f32],
+        k_blocks: &[f32],
+        v_blocks: &[f32],
+        block_table: &[usize],
+        tokens_per_block: usize,
+        kv_dim: usize,
+        head_dim: usize,
+        num_heads: usize,
+        num_kv_heads: usize,
+        q_len: usize,
+        start_pos: usize,
+        scale: f32,
+    ) -> Vec<f32> {
+        let mut out = vec![0.0f32; q_len * num_heads * head_dim];
+        for i in 0..q_len {
+            for h in 0..num_heads {
+                let off = (i * num_heads + h) * head_dim;
+                let o = scalar_head(
+                    &q[off..off + head_dim], k_blocks, v_blocks, block_table,
+                    tokens_per_block, kv_dim, head_dim, h % num_kv_heads,
+                    start_pos + i, scale,
+                );
+                out[off..off + head_dim].copy_from_slice(&o);
+            }
+        }
+        out
+    }
+
+    struct Fixture {
+        q: Vec<f32>,
+        k: Vec<f32>,
+        v: Vec<f32>,
+        table: Vec<usize>,
+        tpb: usize,
+        kv_dim: usize,
+        head_dim: usize,
+        nh: usize,
+        nkv: usize,
+        scale: f32,
+    }
+
+    // 4 heads, 2 kv heads, 3 physical blocks of 4 tokens, shuffled table.
+    fn fixture(q_count: usize, seed: u32) -> Fixture {
+        let tpb = 4usize;
+        let blocks = 3usize;
+        let head_dim = 8usize;
+        let nh = 4usize;
+        let nkv = 2usize;
+        let kv_dim = nkv * head_dim;
+        let q = pseudo(q_count * nh * head_dim, seed);
+        let per_block = tpb * kv_dim;
+        let k = pseudo(blocks * per_block, seed + 1);
+        let v = pseudo(blocks * per_block, seed + 2);
+        let table = vec![2usize, 0, 1]; // exercise logical -> physical mapping
+        let scale = 1.0 / (head_dim as f32).sqrt();
+        Fixture {
+            q, k, v, table, tpb, kv_dim, head_dim, nh, nkv, scale,
+        }
+    }
+
+    #[test]
+    fn test_paged_attention_decode_matches_scalar_reference() {
+        let f = fixture(1, 7);
+        let pos = 9usize; // spans all three logical blocks
+        let got = paged_attention_decode(
+            &f.q, &f.k, &f.v, &f.table, f.tpb, f.kv_dim, f.head_dim,
+            f.nh, f.nkv, pos, f.scale,
+        );
+        let want = scalar_decode(
+            &f.q, &f.k, &f.v, &f.table, f.tpb, f.kv_dim, f.head_dim,
+            f.nh, f.nkv, pos, f.scale,
+        );
+        assert_eq!(got.len(), f.nh * f.head_dim);
+        assert_close(&got, &want, 1e-4);
+    }
+
+    #[test]
+    fn test_paged_attention_decode_gqa_head_sharing() {
+        let mut f = fixture(1, 21);
+        // Heads 0 and 2 both map to kv head 0 (h % 2). Give them identical q.
+        let d = f.head_dim;
+        let src = f.q[2 * d..3 * d].to_vec();
+        f.q[0..d].copy_from_slice(&src);
+        let got = paged_attention_decode(
+            &f.q, &f.k, &f.v, &f.table, f.tpb, f.kv_dim, f.head_dim,
+            f.nh, f.nkv, 7, f.scale,
+        );
+        assert_close(&got[0..d], &got[2 * d..3 * d], 0.0);
+        // A different query head on a different kv head must not collapse.
+        assert!(
+            got[0..d].iter().zip(&got[d..2 * d]).any(|(a, b)| (a - b).abs() > 1e-6),
+            "distinct heads unexpectedly produced identical output"
+        );
+        // Also agrees with the reference with the shared query.
+        let want = scalar_decode(
+            &f.q, &f.k, &f.v, &f.table, f.tpb, f.kv_dim, f.head_dim,
+            f.nh, f.nkv, 7, f.scale,
+        );
+        assert_close(&got, &want, 1e-4);
+    }
+
+    #[test]
+    fn test_paged_attention_prefill_causal_offset() {
+        let q_len = 3usize;
+        let start_pos = 5usize; // queries attend t <= 5, 6, 7
+        let f = fixture(q_len, 33);
+        let got = paged_attention_prefill(
+            &f.q, &f.k, &f.v, &f.table, f.tpb, f.kv_dim, f.head_dim,
+            f.nh, f.nkv, q_len, start_pos, f.scale,
+        );
+        let want = scalar_prefill(
+            &f.q, &f.k, &f.v, &f.table, f.tpb, f.kv_dim, f.head_dim,
+            f.nh, f.nkv, q_len, start_pos, f.scale,
+        );
+        assert_eq!(got.len(), q_len * f.nh * f.head_dim);
+        assert_close(&got, &want, 1e-4);
+    }
+
+    #[test]
+    fn test_paged_attention_missing_blocks_are_skipped() {
+        let mut f = fixture(1, 41);
+        // Point logical block 1 at a non-existent physical block; that block's
+        // four tokens must be skipped by both kernel and reference.
+        f.table[1] = 99;
+        let pos = 7usize;
+        let got = paged_attention_decode(
+            &f.q, &f.k, &f.v, &f.table, f.tpb, f.kv_dim, f.head_dim,
+            f.nh, f.nkv, pos, f.scale,
+        );
+        let want = scalar_decode(
+            &f.q, &f.k, &f.v, &f.table, f.tpb, f.kv_dim, f.head_dim,
+            f.nh, f.nkv, pos, f.scale,
+        );
+        assert_close(&got, &want, 1e-4);
+        assert!(got.iter().all(|x| x.is_finite()));
+    }
+
+    #[test]
+    fn test_paged_attention_edge_guards() {
+        let f = fixture(1, 51);
+        // Zero dimensions / empty inputs.
+        assert!(paged_attention_decode(
+            &[], &f.k, &f.v, &f.table, 0, f.kv_dim, f.head_dim, f.nh, f.nkv, 3, f.scale,
+        ).is_empty());
+        assert!(paged_attention_decode(
+            &f.q, &f.k, &f.v, &f.table, f.tpb, f.kv_dim, 0, f.nh, f.nkv, 3, f.scale,
+        ).is_empty());
+        assert!(paged_attention_decode(
+            &f.q, &f.k, &f.v, &f.table, f.tpb, f.kv_dim, f.head_dim, 0, f.nkv, 3, f.scale,
+        ).is_empty());
+        assert!(paged_attention_decode(
+            &f.q[..4], &f.k, &f.v, &f.table, f.tpb, f.kv_dim, f.head_dim, f.nh, f.nkv, 3, f.scale,
+        ).is_empty());
+        assert!(paged_attention_prefill(
+            &f.q, &f.k, &f.v, &f.table, f.tpb, f.kv_dim, f.head_dim, f.nh, f.nkv,
+            0, 0, f.scale,
+        ).is_empty());
+        assert!(paged_attention_prefill(
+            &f.q, &f.k, &f.v, &f.table, 0, f.kv_dim, f.head_dim, f.nh, f.nkv,
+            1, 0, f.scale,
+        ).is_empty());
+        // No tokens available -> all-zero output of the right shape.
+        let got = paged_attention_decode(
+            &f.q, &f.k, &f.v, &[], f.tpb, f.kv_dim, f.head_dim, f.nh, f.nkv, 3, f.scale,
+        );
+        assert_eq!(got.len(), f.nh * f.head_dim);
+        assert!(got.iter().all(|x| *x == 0.0));
+    }
+}
