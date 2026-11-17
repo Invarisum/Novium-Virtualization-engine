@@ -4,13 +4,15 @@
 pub mod batch;
 pub mod disaggregated;
 pub mod experts;
+pub mod gpu_attention;
 pub mod lora;
 pub mod pipeline;
 pub mod speculative;
 
 use crate::graph::attention::{
-    attention_from_kv, apply_attention, linear_batch, matvec, write_kv, AttentionConfig,
+    attention_from_kv, linear_batch, matvec, write_kv, AttentionConfig,
 };
+use crate::graph::apply_rope;
 use crate::graph::quant_matvec::{quantized_matvec, supports_fast_path};
 use crate::model::gguf::GgufTensorType;
 use crate::graph::{rms_norm, softmax};
@@ -58,6 +60,8 @@ pub struct InferenceEngine {
     pub guided: Option<GuidedState>,
     /// Multi-node tensor-parallel session (NVE_PEERS / NVE_RANK).
     pub cluster: Option<ClusterSession>,
+    /// Optional CUDA paged-attention accelerator.
+    pub gpu_attention: Option<gpu_attention::GpuAttentionBridge>,
 }
 
 /// One decode slot in a continuous batch.
@@ -179,6 +183,7 @@ impl InferenceEngine {
             lora: lora::LoraRegistry::new(),
             guided: None,
             cluster: None,
+            gpu_attention: None,
         }
     }
 
@@ -413,7 +418,7 @@ impl InferenceEngine {
             if q.is_empty() || k.is_empty() || v.is_empty() {
                 continue;
             }
-            let attn = apply_attention(&q, &k, &v, &mut self.kv_store, req_id, layer, pos, &self.attn_cfg)?;
+            let attn = self.attention_step(&q, &k, &v, req_id, layer, pos)?;
             let proj = self.matvec_named(&layer_name("attn_output.weight"), &attn, dim, dim);
             for i in 0..dim {
                 x[i] += proj[i];
@@ -460,6 +465,51 @@ impl InferenceEngine {
         let next = sample(&logits, &self.params, &mut self.rng, &[]) as u32;
         self.guided_advance(next);
         Ok(next)
+    }
+
+    /// Try to enable CUDA paged attention; returns true when a device is usable.
+    pub fn enable_gpu_attention(&mut self) -> bool {
+        if self.gpu_attention.is_none() {
+            self.gpu_attention = gpu_attention::GpuAttentionBridge::try_new();
+        }
+        self.gpu_attention.is_some()
+    }
+
+    /// RoPE + KV write + attention (GPU kernel when enabled, CPU otherwise).
+    fn attention_step(
+        &mut self,
+        q: &[f32],
+        k: &[f32],
+        v: &[f32],
+        req_id: u64,
+        layer: usize,
+        pos: usize,
+    ) -> Result<Vec<f32>> {
+        let mut q = q.to_vec();
+        let mut k = k.to_vec();
+        apply_rope(&mut q, self.attn_cfg.head_dim, pos, self.attn_cfg.rope_theta);
+        apply_rope(&mut k, self.attn_cfg.head_dim, pos, self.attn_cfg.rope_theta);
+        write_kv(&mut self.kv_store, req_id, layer, pos, &self.attn_cfg, &k, v)?;
+        if let Some(bridge) = &self.gpu_attention {
+            let kv_dim = self.attn_cfg.kv_dim();
+            let tokens = pos + 1;
+            let tpb = self.attn_cfg.kv_tokens_per_block.max(1);
+            let mut kmat = vec![0.0f32; tokens * kv_dim];
+            let mut vmat = vec![0.0f32; tokens * kv_dim];
+            for t in 0..tokens {
+                if let Some((kk, vv)) = self.kv_store.get_kv_f32(req_id, layer, t, kv_dim) {
+                    kmat[t * kv_dim..(t + 1) * kv_dim].copy_from_slice(&kk[..kv_dim.min(kk.len())]);
+                    vmat[t * kv_dim..(t + 1) * kv_dim].copy_from_slice(&vv[..kv_dim.min(vv.len())]);
+                }
+            }
+            let table: Vec<usize> = (0..=(tokens / tpb)).collect();
+            if let Ok(out) = bridge.attention(&q, &kmat, &vmat, &table, tpb, kv_dim,
+                self.attn_cfg.head_dim, self.attn_cfg.num_heads, self.attn_cfg.num_kv_heads, pos) {
+                return Ok(out);
+            }
+            tracing::warn!("GPU paged attention failed; using CPU fallback");
+        }
+        attention_from_kv(&q, &self.kv_store, req_id, layer, pos, &self.attn_cfg)
     }
 
     /// Join the tensor-parallel cluster described by `NVE_PEERS` / `NVE_RANK`.
@@ -634,8 +684,6 @@ impl InferenceEngine {
         let kv_dim = cfg.num_kv_heads * cfg.head_dim;
         let intermediate = cfg.intermediate_size;
         let eps = cfg.rms_norm_eps;
-        let theta = cfg.rope_theta;
-        let head_dim = cfg.head_dim;
         let mut x = vec![0.0f32; batch * dim];
         for (i, item) in items.iter().enumerate() {
             self.ensure_blocks(item.req_id, item.pos)?;
@@ -660,12 +708,10 @@ impl InferenceEngine {
             self.parallel_linear(&lname("attn_v.weight"), &xn, &mut vb, batch, dim, kv_dim)?;
             let mut attn = vec![0.0f32; batch * dim];
             for (i, item) in items.iter().enumerate() {
-                let qs = &mut qb[i * dim..(i + 1) * dim];
-                let ks = &mut kb[i * kv_dim..(i + 1) * kv_dim];
-                crate::graph::apply_rope(qs, head_dim, item.pos, theta);
-                crate::graph::apply_rope(ks, head_dim, item.pos, theta);
-                write_kv(&mut self.kv_store, item.req_id, layer, item.pos, &self.attn_cfg, ks, &vb[i * kv_dim..(i + 1) * kv_dim])?;
-                let a = attention_from_kv(qs, &self.kv_store, item.req_id, layer, item.pos, &self.attn_cfg)?;
+                let qs = qb[i * dim..(i + 1) * dim].to_vec();
+                let ks = kb[i * kv_dim..(i + 1) * kv_dim].to_vec();
+                let vs = vb[i * kv_dim..(i + 1) * kv_dim].to_vec();
+                let a = self.attention_step(&qs, &ks, &vs, item.req_id, layer, item.pos)?;
                 attn[i * dim..(i + 1) * dim].copy_from_slice(&a);
             }
             let mut proj = vec![0.0f32; batch * dim];

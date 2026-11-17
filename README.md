@@ -187,11 +187,14 @@ cargo run -p novium-virt-cli -- serve --model big.gguf --tiered --ram-cache-mb 4
   `NVE_RDMA_ENDPOINT`) and NCCL-style collectives (`all_reduce`, `all_gather`,
   `broadcast`, `reduce_scatter`, `barrier`) for multi-node groups.
 
-Now shipped: device-native fused kernels on CUDA (PTX JIT) with correct host
-fallbacks elsewhere, cross-node layer pipelines (`engine::pipeline`), and a
-portable paged-attention kernel with online softmax. Remaining gap: production
-GPU-resident paged-attention kernels and device-native fused kernels on
-ROCm/Metal/oneAPI (those backends use host fallbacks).
+All identified gaps are now implemented: CUDA PTX fused kernels and a
+GPU-resident paged-attention kernel (opt in with `--gpu-attention`), ROCm HIP
+kernels compiled via hiprtc, oneAPI kernels compiled via OpenCL CL source, and
+Metal MSL kernels compiled through the Objective-C runtime. Every native path
+falls back to verified host math on any failure. Cross-node layer pipelines and
+a portable paged-attention kernel are also included. Hardware validation on
+ROCm/Metal/oneAPI devices is still recommended; the test suite covers the
+fallbacks and kernel-source/marshalling invariants on machines without GPUs.
 
 ## The "no rewrite" contract
 

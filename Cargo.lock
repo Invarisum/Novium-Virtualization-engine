@@ -638,6 +638,7 @@ dependencies = [
  "novium-virt-core",
  "novium-virt-dma",
  "novium-virt-execution",
+ "novium-virt-gpu",
  "novium-virt-kernel",
  "novium-virt-kernels",
  "novium-virt-kvcache",

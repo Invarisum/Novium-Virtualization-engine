@@ -86,6 +86,7 @@ async fn main() -> Result<()> {
                 arg(&args, "--ram-cache-mb", "2048").parse()?)?;
             engine.tensor_parallel = arg(&args, "--tensor-parallel", "1").parse()?;
             if args.iter().any(|a| a == "--kv-quant") { engine.set_kv_quantized(true)?; }
+            if args.iter().any(|a| a == "--gpu-attention") { engine.enable_gpu_attention(); }
             let draft_path = arg(&args, "--draft", "");
             if draft_path.is_empty() {
                 println!("{}", engine.generate(&prompt, max_tokens)?);
@@ -107,6 +108,7 @@ async fn main() -> Result<()> {
             engine.tensor_parallel = arg(&args, "--tensor-parallel", "1").parse()?;
             engine.start_cluster()?;
             if args.iter().any(|a| a == "--kv-quant") { engine.set_kv_quantized(true)?; }
+            if args.iter().any(|a| a == "--gpu-attention") { engine.enable_gpu_attention(); }
             let batch = Arc::new(BatchEngine::new(engine, BatchConfig {
                 max_batch, chunk_size: 512, max_wait_ms: 4, ..BatchConfig::default()
             }));

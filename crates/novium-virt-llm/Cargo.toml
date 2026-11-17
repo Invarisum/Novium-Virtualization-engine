@@ -20,6 +20,7 @@ novium-virt-dma.workspace = true
 novium-virt-kernels.workspace = true
 novium-virt-serve.workspace = true
 novium-virt-rdma.workspace = true
+novium-virt-gpu.workspace = true
 tokio.workspace = true
 anyhow.workspace = true
 thiserror.workspace = true

@@ -1,8 +1,9 @@
 //! CUDA backend via dynamic loading of libcuda.so.1 / nvcuda.dll.
 //! Builds without CUDA installed; fails gracefully at runtime if unavailable.
 //!
-//! `rms_norm_f32`, `rope_f32` and `silu_mul_f32` run as REAL device kernels via
-//! runtime PTX JIT (`cuModuleLoadData` + `cuModuleGetFunction` + `cuLaunchKernel`).
+//! `rms_norm_f32`, `rope_f32`, `silu_mul_f32` and `paged_attention_f32` run as
+//! REAL device kernels via runtime PTX JIT (`cuModuleLoadData` +
+//! `cuModuleGetFunction` + `cuLaunchKernel`).
 //! No `nvcc` and no CUDA SDK are required: the PTX is embedded below and JIT-ed
 //! by the driver. If any step fails (driver missing, JIT error, launch error,
 //! sync error) the op falls back to the exact same host kernels used by
@@ -256,6 +257,232 @@ const PTX_SILU_MUL: &str = r#"
     mul.f32 %f8, %f1, %f7;               // silu(gate)
     mul.f32 %f9, %f8, %f2;               // silu(gate) * up
     st.global.f32 [%rd7], %f9;
+L_exit:
+    ret;
+}
+"#;
+
+/// Paged-attention decode: one thread per query head, online (streaming)
+/// softmax over logical tokens `0..=pos`.
+///
+/// Physical K/V layout is `((block * tpb + tok) * kv_dim + head_off + d)` f32,
+/// where `block = block_table[tok / tpb]` (a u32 index in device memory) and
+/// `head_off = (h % num_kv_heads) * head_dim` (GQA). The running, unnormalized
+/// output accumulator lives in `out[h * head_dim ..]`, which this thread owns
+/// exclusively; it is zeroed first and divided by the running sum `l` at the
+/// end. This keeps O(head_dim) workspace per thread without needing a
+/// compile-time-sized local array. Non-finite scores and short/missing
+/// physical blocks are skipped, matching `novium_virt_kernels`.
+const PTX_PAGED_ATTENTION: &str = r#"
+.version 7.0
+.target sm_52
+.address_size 64
+
+.visible .entry paged_attention_f32(
+    .param .u64 p_q,
+    .param .u64 p_k,
+    .param .u64 p_v,
+    .param .u64 p_table,
+    .param .u64 p_out,
+    .param .u32 p_tpb,
+    .param .u32 p_kv_dim,
+    .param .u32 p_head_dim,
+    .param .u32 p_num_heads,
+    .param .u32 p_num_kv_heads,
+    .param .u32 p_pos,
+    .param .u32 p_table_len,
+    .param .u32 p_kv_len,
+    .param .f32 p_scale
+)
+{
+    .reg .f32   %f<13>;
+    .reg .u32   %r<24>;
+    .reg .u64   %rd<14>;
+    .reg .pred  %p<12>;
+
+    ld.param.u64 %rd1, [p_q];
+    ld.param.u64 %rd2, [p_k];
+    ld.param.u64 %rd3, [p_v];
+    ld.param.u64 %rd4, [p_table];
+    ld.param.u64 %rd5, [p_out];
+    ld.param.u32 %r1, [p_tpb];
+    ld.param.u32 %r2, [p_kv_dim];
+    ld.param.u32 %r3, [p_head_dim];
+    ld.param.u32 %r4, [p_num_heads];
+    ld.param.u32 %r5, [p_num_kv_heads];
+    ld.param.u32 %r6, [p_pos];
+    ld.param.u32 %r7, [p_table_len];
+    ld.param.u32 %r8, [p_kv_len];
+    ld.param.f32 %f1, [p_scale];
+
+    mov.u32 %r0, %ctaid.x;                  // h = head index
+    setp.ge.u32 %p0, %r0, %r4;
+    @%p0 bra L_exit;
+
+    div.u32 %r9, %r0, %r5;                  // kv_head = h % num_kv_heads
+    mul.lo.u32 %r10, %r9, %r3;              // head_off = kv_head * head_dim
+
+    mul.lo.u32 %r11, %r0, %r3;              // h * head_dim
+    cvt.u64.u32 %rd12, %r11;
+    mul.lo.u64 %rd12, %rd12, 4;
+    add.u64 %rd6, %rd1, %rd12;              // &q[h * head_dim]
+    add.u64 %rd7, %rd5, %rd12;              // &out[h * head_dim]
+
+    // Zero the accumulator (which lives in out).
+    mov.u32 %r12, 0;
+L_zero:
+    setp.ge.u32 %p1, %r12, %r3;
+    @%p1 bra L_zero_end;
+    cvt.u64.u32 %rd12, %r12;
+    mul.lo.u64 %rd12, %rd12, 4;
+    add.u64 %rd12, %rd7, %rd12;
+    st.global.f32 [%rd12], 0f00000000;
+    add.u32 %r12, %r12, 1;
+    bra L_zero;
+L_zero_end:
+
+    mov.f32 %f2, 0fFF800000;                // m = -inf
+    mov.f32 %f3, 0f00000000;                // l = 0
+
+    // Walk logical blocks; t = block_idx * tpb + tok, no integer division.
+    mov.u32 %r13, 0;                        // block_idx
+L_outer:
+    mul.lo.u32 %r14, %r13, %r1;             // t_start
+    setp.gt.u32 %p2, %r14, %r6;
+    @%p2 bra L_done;
+    setp.ge.u32 %p3, %r13, %r7;             // block_idx >= table_len
+    @%p3 bra L_done;
+
+    cvt.u64.u32 %rd12, %r13;
+    mul.lo.u64 %rd12, %rd12, 4;
+    add.u64 %rd12, %rd4, %rd12;
+    ld.global.u32 %r15, [%rd12];            // physical block index
+
+    mov.u32 %r16, 0;                        // tok
+L_inner:
+    add.u32 %r17, %r14, %r16;               // t
+    setp.gt.u32 %p4, %r17, %r6;             // t > pos
+    @%p4 bra L_outer_next;
+    setp.ge.u32 %p5, %r16, %r1;             // tok >= tpb
+    @%p5 bra L_outer_next;
+
+    mad.lo.u32 %r18, %r15, %r1, %r16;       // phys * tpb + tok
+    mul.lo.u32 %r19, %r18, %r2;             // * kv_dim
+    add.u32 %r19, %r19, %r10;               // + head_off  (base)
+    add.u32 %r20, %r19, %r3;                // base + head_dim
+    setp.gt.u32 %p6, %r20, %r8;             // end > kv_len
+    @%p6 bra L_tok_next;
+
+    // score = dot(q_row, k[base..base+head_dim]) * scale
+    mov.f32 %f7, 0f00000000;
+    mov.u32 %r12, 0;
+L_dot:
+    setp.ge.u32 %p7, %r12, %r3;
+    @%p7 bra L_dot_end;
+    cvt.u64.u32 %rd12, %r12;
+    mul.lo.u64 %rd12, %rd12, 4;
+    add.u64 %rd8, %rd6, %rd12;
+    ld.global.f32 %f8, [%rd8];              // q[d]
+
+    add.u32 %r21, %r19, %r12;
+    cvt.u64.u32 %rd12, %r21;
+    mul.lo.u64 %rd12, %rd12, 4;
+    add.u64 %rd9, %rd2, %rd12;
+    ld.global.f32 %f9, [%rd9];              // k[base + d]
+
+    fma.rn.f32 %f7, %f8, %f9, %f7;
+    add.u32 %r12, %r12, 1;
+    bra L_dot;
+L_dot_end:
+    mul.f32 %f7, %f7, %f1;
+
+    // Skip non-finite scores (NaN or +/- inf).
+    setp.neu.f32 %p8, %f7, %f7;
+    setp.eq.f32 %p9, %f7, 0f7F800000;
+    setp.eq.f32 %p10, %f7, 0fFF800000;
+    or.pred %p8, %p8, %p9;
+    or.pred %p8, %p8, %p10;
+    @%p8 bra L_tok_next;
+
+    max.f32 %f4, %f2, %f7;                  // m_new = max(m, score)
+
+    sub.f32 %f5, %f2, %f4;                  // m - m_new (<= 0)
+    mul.f32 %f5, %f5, 0f3FB8AA3B;           // * log2(e)
+    ex2.approx.f32 %f5, %f5;                // alpha = exp(m - m_new)
+
+    sub.f32 %f6, %f7, %f4;                  // score - m_new (<= 0)
+    mul.f32 %f6, %f6, 0f3FB8AA3B;
+    ex2.approx.f32 %f6, %f6;                // p = exp(score - m_new)
+
+    // if (alpha != 1 && l > 0) acc[d] *= alpha
+    setp.ne.f32 %p9, %f5, 0f3F800000;
+    setp.gt.f32 %p10, %f3, 0f00000000;
+    and.pred %p9, %p9, %p10;
+    @!%p9 bra L_acc_done;
+    mov.u32 %r12, 0;
+L_accscale:
+    setp.ge.u32 %p7, %r12, %r3;
+    @%p7 bra L_acc_done;
+    cvt.u64.u32 %rd12, %r12;
+    mul.lo.u64 %rd12, %rd12, 4;
+    add.u64 %rd11, %rd7, %rd12;
+    ld.global.f32 %f11, [%rd11];
+    mul.f32 %f11, %f11, %f5;
+    st.global.f32 [%rd11], %f11;
+    add.u32 %r12, %r12, 1;
+    bra L_accscale;
+L_acc_done:
+
+    // acc[d] += p * v[base + d]
+    mov.u32 %r12, 0;
+L_accum:
+    setp.ge.u32 %p7, %r12, %r3;
+    @%p7 bra L_accum_end;
+    add.u32 %r22, %r19, %r12;
+    cvt.u64.u32 %rd12, %r22;
+    mul.lo.u64 %rd12, %rd12, 4;
+    add.u64 %rd10, %rd3, %rd12;
+    ld.global.f32 %f10, [%rd10];            // v[base + d]
+
+    cvt.u64.u32 %rd12, %r12;
+    mul.lo.u64 %rd12, %rd12, 4;
+    add.u64 %rd11, %rd7, %rd12;
+    ld.global.f32 %f11, [%rd11];
+    fma.rn.f32 %f11, %f6, %f10, %f11;
+    st.global.f32 [%rd11], %f11;
+    add.u32 %r12, %r12, 1;
+    bra L_accum;
+L_accum_end:
+
+    fma.rn.f32 %f3, %f3, %f5, %f6;          // l = l * alpha + p
+    mov.f32 %f2, %f4;                       // m = m_new
+
+L_tok_next:
+    add.u32 %r16, %r16, 1;
+    bra L_inner;
+
+L_outer_next:
+    add.u32 %r13, %r13, 1;
+    bra L_outer;
+
+L_done:
+    setp.gt.f32 %p10, %f3, 0f00000000;
+    @!%p10 bra L_exit;
+    rcp.approx.f32 %f12, %f3;               // 1 / l
+    mov.u32 %r12, 0;
+L_norm:
+    setp.ge.u32 %p7, %r12, %r3;
+    @%p7 bra L_norm_end;
+    cvt.u64.u32 %rd12, %r12;
+    mul.lo.u64 %rd12, %rd12, 4;
+    add.u64 %rd11, %rd7, %rd12;
+    ld.global.f32 %f11, [%rd11];
+    mul.f32 %f11, %f11, %f12;
+    st.global.f32 [%rd11], %f11;
+    add.u32 %r12, %r12, 1;
+    bra L_norm;
+L_norm_end:
+
 L_exit:
     ret;
 }
@@ -545,6 +772,73 @@ impl CudaBackend {
         }
     }
 
+    unsafe fn try_paged_attention_device(
+        &self,
+        q: &DmaBuf,
+        k_blocks: &DmaBuf,
+        v_blocks: &DmaBuf,
+        block_table: &DmaBuf,
+        out: &DmaBuf,
+        tokens_per_block: usize,
+        kv_dim: usize,
+        head_dim: usize,
+        num_heads: usize,
+        num_kv_heads: usize,
+        pos: usize,
+    ) -> Result<()> {
+        // Guard dimensions the PTX divides by or indexes with; otherwise bail
+        // so the public method runs the host fallback (which returns an empty
+        // result for the same invalid dimensions).
+        anyhow::ensure!(
+            tokens_per_block > 0 && kv_dim > 0 && head_dim > 0 && num_heads > 0 && num_kv_heads > 0,
+            "invalid paged-attention dimensions"
+        );
+        anyhow::ensure!(kv_dim >= num_kv_heads * head_dim, "kv_dim too small for GQA heads");
+
+        let q_ptr = q.as_ptr() as u64;
+        let k_ptr = k_blocks.as_ptr() as u64;
+        let v_ptr = v_blocks.as_ptr() as u64;
+        let table_ptr = block_table.as_ptr() as u64;
+        let out_ptr = out.as_ptr() as u64;
+
+        let tpb = tokens_per_block as u32;
+        let kvd = kv_dim as u32;
+        let hd = head_dim as u32;
+        let nh = num_heads as u32;
+        let nkh = num_kv_heads as u32;
+        let p = pos as u32;
+        let table_len = (block_table.len() / 4) as u32;
+        let kv_len = (k_blocks.len().min(v_blocks.len()) / 4) as u32;
+        let scale = 1.0f32 / (head_dim as f32).sqrt();
+
+        let params: [*const c_void; 14] = [
+            &q_ptr as *const u64 as *const c_void,
+            &k_ptr as *const u64 as *const c_void,
+            &v_ptr as *const u64 as *const c_void,
+            &table_ptr as *const u64 as *const c_void,
+            &out_ptr as *const u64 as *const c_void,
+            &tpb as *const u32 as *const c_void,
+            &kvd as *const u32 as *const c_void,
+            &hd as *const u32 as *const c_void,
+            &nh as *const u32 as *const c_void,
+            &nkh as *const u32 as *const c_void,
+            &p as *const u32 as *const c_void,
+            &table_len as *const u32 as *const c_void,
+            &kv_len as *const u32 as *const c_void,
+            &scale as *const f32 as *const c_void,
+        ];
+        // One thread (a single-block CTA) per query head.
+        unsafe {
+            self.launch_ptx_kernel(
+                PTX_PAGED_ATTENTION,
+                "paged_attention_f32",
+                (nh, 1, 1),
+                (1, 1, 1),
+                &params,
+            )
+        }
+    }
+
     // ---- host fallbacks (D2H -> CPU kernel -> H2D) -------------------------
 
     fn host_rms_norm(
@@ -605,6 +899,51 @@ impl CudaBackend {
         self.copy_h2d(&f32_to_bytes(&out), output)
     }
 
+    fn host_paged_attention(
+        &self,
+        q: &DmaBuf,
+        k_blocks: &DmaBuf,
+        v_blocks: &DmaBuf,
+        block_table: &DmaBuf,
+        out: &DmaBuf,
+        tokens_per_block: usize,
+        kv_dim: usize,
+        head_dim: usize,
+        num_heads: usize,
+        num_kv_heads: usize,
+        pos: usize,
+    ) -> Result<()> {
+        let mut q_bytes = vec![0u8; q.len()];
+        let mut k_bytes = vec![0u8; k_blocks.len()];
+        let mut v_bytes = vec![0u8; v_blocks.len()];
+        let mut table_bytes = vec![0u8; block_table.len()];
+        self.copy_d2h(q, &mut q_bytes)?;
+        self.copy_d2h(k_blocks, &mut k_bytes)?;
+        self.copy_d2h(v_blocks, &mut v_bytes)?;
+        self.copy_d2h(block_table, &mut table_bytes)?;
+
+        let result = decode_paged_attention_host(
+            &q_bytes,
+            &k_bytes,
+            &v_bytes,
+            &table_bytes,
+            tokens_per_block,
+            kv_dim,
+            head_dim,
+            num_heads,
+            num_kv_heads,
+            pos,
+        );
+        let out_bytes = f32_to_bytes(&result);
+        anyhow::ensure!(
+            out_bytes.len() <= out.len(),
+            "out buffer too small for paged-attention result ({} <= {})",
+            out_bytes.len(),
+            out.len()
+        );
+        self.copy_h2d(&out_bytes, out)
+    }
+
     fn naive_gemm_f32(
         &self,
         m: usize,
@@ -632,6 +971,72 @@ impl CudaBackend {
         }
         let c_bytes: Vec<u8> = c_f32.iter().flat_map(|&f| f.to_le_bytes()).collect();
         self.copy_h2d(&c_bytes, c)
+    }
+
+    /// GPU-resident paged-attention decode step (single query token per head).
+    ///
+    /// Attempts the embedded-PTX device kernel first. On any failure (missing
+    /// driver, JIT/launch/sync error, invalid dimensions) it falls back to the
+    /// host `novium_virt_kernels::paged_attention_decode` kernel via D2H/H2D
+    /// copies, so the operation is never a silent no-op.
+    ///
+    /// - `block_table`: device `u32` physical block indices, one per logical
+    ///   block.
+    /// - Physical K/V layout:
+    ///   `((block * tokens_per_block + t) * kv_dim + h * head_dim + d)` f32.
+    /// - One thread per head; online-softmax over `t in 0..=pos`, scale
+    ///   `1/sqrt(head_dim)`, GQA `kv_head = h % num_kv_heads`.
+    /// - Result written to `out[h * head_dim + d]`.
+    pub fn paged_attention_f32(
+        &self,
+        q: &DmaBuf,
+        k_blocks: &DmaBuf,
+        v_blocks: &DmaBuf,
+        block_table: &DmaBuf,
+        out: &DmaBuf,
+        tokens_per_block: usize,
+        kv_dim: usize,
+        head_dim: usize,
+        num_heads: usize,
+        num_kv_heads: usize,
+        pos: usize,
+    ) -> Result<()> {
+        match unsafe {
+            self.try_paged_attention_device(
+                q,
+                k_blocks,
+                v_blocks,
+                block_table,
+                out,
+                tokens_per_block,
+                kv_dim,
+                head_dim,
+                num_heads,
+                num_kv_heads,
+                pos,
+            )
+        } {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                tracing::warn!(
+                    "CUDA paged_attention_f32 PTX kernel unavailable/failed ({}); using host fallback",
+                    e
+                );
+                self.host_paged_attention(
+                    q,
+                    k_blocks,
+                    v_blocks,
+                    block_table,
+                    out,
+                    tokens_per_block,
+                    kv_dim,
+                    head_dim,
+                    num_heads,
+                    num_kv_heads,
+                    pos,
+                )
+            }
+        }
     }
 }
 
@@ -882,6 +1287,46 @@ fn f32_to_bytes(values: &[f32]) -> Vec<u8> {
     out
 }
 
+/// Pure host-side argument packer for the paged-attention fallback.
+///
+/// Decodes little-endian f32 buffers and the little-endian u32 page table,
+/// derives the `1/sqrt(head_dim)` scale, and calls the canonical kernel. Kept
+/// separate from the D2H/H2D copies so it can be unit-tested without a GPU.
+fn decode_paged_attention_host(
+    q_bytes: &[u8],
+    k_bytes: &[u8],
+    v_bytes: &[u8],
+    table_bytes: &[u8],
+    tokens_per_block: usize,
+    kv_dim: usize,
+    head_dim: usize,
+    num_heads: usize,
+    num_kv_heads: usize,
+    pos: usize,
+) -> Vec<f32> {
+    let q = bytes_to_f32(q_bytes);
+    let k = bytes_to_f32(k_bytes);
+    let v = bytes_to_f32(v_bytes);
+    let table: Vec<usize> = table_bytes
+        .chunks_exact(4)
+        .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]) as usize)
+        .collect();
+    let scale = 1.0f32 / (head_dim as f32).sqrt();
+    novium_virt_kernels::paged_attention_decode(
+        &q,
+        &k,
+        &v,
+        &table,
+        tokens_per_block,
+        kv_dim,
+        head_dim,
+        num_heads,
+        num_kv_heads,
+        pos,
+        scale,
+    )
+}
+
 fn cuda_lib_name() -> &'static str {
     #[cfg(target_os = "windows")]
     {
@@ -944,7 +1389,7 @@ mod tests {
     // silu_mul_into} functions, so it matches the CPU semantics by construction.
     #[test]
     fn test_embedded_ptx_and_byte_helpers() {
-        for ptx in [PTX_RMS_NORM, PTX_ROPE, PTX_SILU_MUL] {
+        for ptx in [PTX_RMS_NORM, PTX_ROPE, PTX_SILU_MUL, PTX_PAGED_ATTENTION] {
             assert!(ptx.contains(".version 7.0"));
             assert!(ptx.contains(".target sm_52"));
             assert!(ptx.contains(".visible .entry"));
@@ -953,6 +1398,9 @@ mod tests {
         assert!(PTX_RMS_NORM.contains("rms_norm_f32"));
         assert!(PTX_ROPE.contains("rope_f32"));
         assert!(PTX_SILU_MUL.contains("silu_mul_f32"));
+        assert!(PTX_PAGED_ATTENTION.contains("paged_attention_f32"));
+        assert!(PTX_PAGED_ATTENTION.contains("ex2.approx.f32"));
+        assert!(PTX_PAGED_ATTENTION.contains("ld.global.u32")); // page table reads
 
         let vals = [1.0f32, -2.5, 3.25, f32::NAN];
         let bytes = f32_to_bytes(&vals);
@@ -961,5 +1409,113 @@ mod tests {
         for (a, b) in vals.iter().zip(back.iter()) {
             assert_eq!(a.to_bits(), b.to_bits());
         }
+    }
+
+    // Helper: encode a little-endian u32 page table into bytes, exactly the
+    // representation `block_table` holds in device memory.
+    fn table_bytes(entries: &[u32]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(entries.len() * 4);
+        for &e in entries {
+            out.extend_from_slice(&e.to_le_bytes());
+        }
+        out
+    }
+
+    /// No-GPU check: the host fallback's byte unpacking + scale derivation feed
+    /// the canonical kernel, and the synthetic page table actually redirects
+    /// which physical blocks are attended (GQA head sharing included).
+    #[test]
+    fn test_paged_attention_fallback_matches_kernel_with_synthetic_page_table() {
+        let tpb = 2usize;
+        let head_dim = 4usize;
+        let num_kv_heads = 1usize;
+        let num_heads = 2usize; // GQA: both heads share kv head 0
+        let kv_dim = num_kv_heads * head_dim;
+        let pos = 3usize; // tokens 0..=3 -> logical blocks 0 and 1
+        let nblocks = 3usize;
+
+        let mut k = vec![0.0f32; nblocks * tpb * kv_dim];
+        let mut v = vec![0.0f32; nblocks * tpb * kv_dim];
+        for b in 0..nblocks {
+            for t in 0..tpb {
+                for d in 0..kv_dim {
+                    let i = (b * tpb + t) * kv_dim + d;
+                    k[i] = ((b * 7 + t * 3 + d) as f32) * 0.1;
+                    v[i] = ((b * 2 + t * 5 + d) as f32) * 0.2 - 1.0;
+                }
+            }
+        }
+        let q: Vec<f32> = vec![0.1, -0.2, 0.3, 0.4, 0.5, 0.0, -0.1, 0.2];
+
+        // Logical block 0 -> physical 2, logical block 1 -> physical 0.
+        let table = [2u32, 0u32];
+        let got = decode_paged_attention_host(
+            &f32_to_bytes(&q),
+            &f32_to_bytes(&k),
+            &f32_to_bytes(&v),
+            &table_bytes(&table),
+            tpb,
+            kv_dim,
+            head_dim,
+            num_heads,
+            num_kv_heads,
+            pos,
+        );
+        let scale = 1.0f32 / (head_dim as f32).sqrt();
+        let expected = novium_virt_kernels::paged_attention_decode(
+            &q, &k, &v, &[2usize, 0usize], tpb, kv_dim, head_dim,
+            num_heads, num_kv_heads, pos, scale,
+        );
+        assert_eq!(got.len(), expected.len());
+        for (a, b) in got.iter().zip(expected.iter()) {
+            assert!((a - b).abs() <= 1e-5, "fallback {} != kernel {}", a, b);
+        }
+
+        // The remapped table must change the result vs. an identity table;
+        // otherwise the test would not really exercise paging.
+        let identity = novium_virt_kernels::paged_attention_decode(
+            &q, &k, &v, &[0usize, 1usize], tpb, kv_dim, head_dim,
+            num_heads, num_kv_heads, pos, scale,
+        );
+        assert!(
+            got.iter().zip(identity.iter()).any(|(a, b)| (a - b).abs() > 1e-4),
+            "synthetic page table did not affect the result"
+        );
+    }
+
+    /// No-GPU check: zero queries give uniform scores, so the output is the
+    /// plain mean of the V rows selected through the (reordered) page table.
+    #[test]
+    fn test_paged_attention_fallback_uniform_scores_known_mean() {
+        let tpb = 2usize;
+        let head_dim = 2usize;
+        let num_kv_heads = 1usize;
+        let num_heads = 1usize;
+        let kv_dim = head_dim * num_kv_heads;
+        let pos = 3usize;
+        let nblocks = 2usize;
+
+        // Physical block 0 rows: (1,2), (3,4). Physical block 1: (10,20), (30,40).
+        let k = vec![0.0f32; nblocks * tpb * kv_dim];
+        let v: Vec<f32> = vec![1.0, 2.0, 3.0, 4.0, 10.0, 20.0, 30.0, 40.0];
+        let q = vec![0.0f32; num_heads * head_dim];
+
+        // Logical 0 -> physical 1, logical 1 -> physical 0.
+        let got = decode_paged_attention_host(
+            &f32_to_bytes(&q),
+            &f32_to_bytes(&k),
+            &f32_to_bytes(&v),
+            &table_bytes(&[1u32, 0u32]),
+            tpb,
+            kv_dim,
+            head_dim,
+            num_heads,
+            num_kv_heads,
+            pos,
+        );
+        // Attended V rows: (10,20), (30,40), (1,2), (3,4) -> mean (11, 16.5).
+        assert_eq!(got.len(), head_dim);
+        assert!((got[0] - 11.0).abs() <= 1e-5, "got {}", got[0]);
+        assert!((got[1] - 16.5).abs() <= 1e-5, "got {}", got[1]);
     }
 }
