@@ -115,6 +115,46 @@ impl DeviceMesh {
             .map(|(i, _)| i)
     }
 
+    /// Thermal- and power-aware device selection.
+    ///
+    /// Uses the exact same base scoring as [`DeviceMesh::best_for`], but
+    /// divides each candidate's cost by [`ThermalPolicy::score`] computed from
+    /// that device's live telemetry. Since lower cost wins, hot/throttled
+    /// devices (small multiplier) get a higher effective cost and lose ties.
+    pub fn best_for_thermal(
+        &self,
+        flops: f64,
+        bytes: u64,
+        prefer: Affinity,
+        source: &dyn ThermalSource,
+        policy: &ThermalPolicy,
+    ) -> Option<usize> {
+        self.devices.iter().enumerate()
+            .min_by(|(_, a), (_, b)| {
+                let score = |d: &DeviceSpec| -> f64 {
+                    let compute = flops / (d.tflops * 1e12) * 1e3;
+                    let mem = bytes as f64 / (d.mem_bw_mbps * 1e6) * 1e3;
+                    let lat = d.latency_us / 1e3;
+                    let base = match prefer {
+                        Affinity::MinLatency => (lat * 5000.0 + mem * 0.5 + compute * 0.2)
+                            * if d.arch == Arch::EdgeNpu { 0.6 } else { 1.0 },
+                        Affinity::MaxFlops => {
+                            let c = compute.max(mem) + lat;
+                            c * if matches!(d.arch,
+                                Arch::CudaGpu | Arch::RocmGpu | Arch::CustomAsic) { 0.6 } else { 1.0 }
+                        }
+                        Affinity::MaxMemBw => mem + lat,
+                        Affinity::Any => compute.max(mem) + lat,
+                    };
+                    let reading = source.read(&d.id);
+                    let thermal = policy.score(d, reading.as_ref()) as f64;
+                    base / thermal.max(0.05)
+                };
+                score(a).partial_cmp(&score(b)).unwrap()
+            })
+            .map(|(i, _)| i)
+    }
+
     /// Network-aware best device: prefers same network_group with low load.
     pub fn best_for_network(
         &self,
@@ -159,6 +199,176 @@ impl DeviceMesh {
         self.devices.iter().enumerate()
             .filter(|(_, d)| d.network_group == network_group)
             .collect()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Thermal / power-aware placement
+// ---------------------------------------------------------------------------
+
+/// One thermal/power telemetry sample for a single physical device.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ThermalReading {
+    pub device_id: String,
+    /// Temperature in degrees Celsius.
+    pub temp_c: f32,
+    /// Instantaneous power draw in Watts.
+    pub power_w: f32,
+    /// Whether the device is currently thermally throttled.
+    pub throttled: bool,
+}
+
+/// Abstraction over a per-device thermal/power telemetry source.
+///
+/// Implementations only need to map a mesh device id to an optional
+/// [`ThermalReading`]; returning `None` means "no data", which the
+/// [`ThermalPolicy`] treats as the coolest possible case.
+pub trait ThermalSource: Send + Sync {
+    fn read(&self, device_id: &str) -> Option<ThermalReading>;
+}
+
+/// Thermal source backed by the Linux sysfs thermal subsystem.
+///
+/// On Linux this reads `/sys/class/thermal/thermal_zone*/temp`, whose values
+/// are reported in milli-degrees Celsius and are divided by 1000 to obtain
+/// degrees Celsius. Thermal zones are sorted by their numeric suffix and
+/// mapped to a device via the trailing digits of its id (e.g. `cuda:2` -> zone
+/// 2); ids without digits use zone 0. Sysfs thermal zones do not expose a
+/// standard power or throttle signal, so `power_w` is reported as `0.0` and
+/// `throttled` as `false` — power-cap penalties require a custom
+/// [`ThermalSource`].
+///
+/// Fallback: on non-Linux targets (notably Windows) there is no sysfs
+/// thermal hierarchy, so `read` always returns `None`. Thermal-aware
+/// selection then degrades gracefully to the ordinary, unpenalized
+/// [`DeviceMesh::best_for`] behaviour.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct SysfsThermalSource;
+
+#[cfg(target_os = "linux")]
+fn trailing_index(s: &str) -> Option<usize> {
+    // Trailing ASCII digits are single-byte, so slicing at this byte offset
+    // cannot split a UTF-8 code point.
+    let n = s.bytes().rev().take_while(|b| b.is_ascii_digit()).count();
+    if n == 0 { None } else { s[s.len() - n..].parse::<usize>().ok() }
+}
+
+impl ThermalSource for SysfsThermalSource {
+    #[cfg(target_os = "linux")]
+    fn read(&self, device_id: &str) -> Option<ThermalReading> {
+        use std::fs;
+
+        let mut zones: Vec<(usize, std::path::PathBuf)> = fs::read_dir("/sys/class/thermal")
+            .ok()?
+            .filter_map(|entry| entry.ok())
+            .filter_map(|entry| {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                let idx = name.strip_prefix("thermal_zone")?.parse::<usize>().ok()?;
+                Some((idx, entry.path()))
+            })
+            .collect();
+        zones.sort_by_key(|(idx, _)| *idx);
+        if zones.is_empty() {
+            return None;
+        }
+
+        let wanted = trailing_index(device_id).unwrap_or(0);
+        let (_, zone) = &zones[wanted % zones.len()];
+        let milli = fs::read_to_string(zone.join("temp")).ok()?;
+        let temp_c = milli.trim().parse::<f32>().ok()? / 1000.0;
+        if !temp_c.is_finite() {
+            return None;
+        }
+
+        Some(ThermalReading {
+            device_id: device_id.to_string(),
+            temp_c,
+            power_w: 0.0,
+            throttled: false,
+        })
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn read(&self, _device_id: &str) -> Option<ThermalReading> {
+        // No sysfs thermal hierarchy outside Linux (documented fallback).
+        None
+    }
+}
+
+/// Tunable policy that converts thermal/power telemetry into a placement
+/// multiplier in the closed range `[0.05, 1.0]`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ThermalPolicy {
+    /// Temperature at which the device is considered too hot.
+    pub throttle_temp_c: f32,
+    /// Soft power budget; reported power above this is penalized.
+    pub max_power_w: f32,
+}
+
+impl Default for ThermalPolicy {
+    fn default() -> Self {
+        Self { throttle_temp_c: 80.0, max_power_w: f32::MAX }
+    }
+}
+
+impl ThermalPolicy {
+    /// Deterministic, smooth placement multiplier for one device.
+    ///
+    /// The multiplier starts at `1.0` and is reduced by four independent,
+    /// monotonically non-increasing factors:
+    ///   * device load (busy chips run hotter),
+    ///   * temperature (flat below `throttle_temp_c - 20`, smoothly ramping to
+    ///     0.6 at the throttle point, then decaying smoothly beyond it),
+    ///   * the `throttled` flag (bounded discrete penalty),
+    ///   * power draw above `max_power_w` (smooth `cap / actual` ratio).
+    ///
+    /// The result is clamped to `[0.05, 1.0]`; missing readings and non-finite
+    /// inputs never panic and simply contribute no thermal penalty.
+    pub fn score(&self, device: &DeviceSpec, reading: Option<&ThermalReading>) -> f32 {
+        const FLOOR: f32 = 0.05;
+        const CEIL: f32 = 1.0;
+
+        let mut multiplier = 1.0f32;
+
+        // Busy devices tend to run hotter: mild, continuous load penalty.
+        let load = device.load_factor.clamp(0.0, 1.0) as f32;
+        multiplier *= 1.0 - 0.25 * load;
+
+        if let Some(r) = reading {
+            if r.temp_c.is_finite() {
+                let cool = (self.throttle_temp_c - 20.0).max(0.0);
+                let span = (self.throttle_temp_c - cool).max(1e-3);
+                if r.temp_c > cool {
+                    if r.temp_c <= self.throttle_temp_c {
+                        // Smoothstep ramp: 1.0 -> 0.6 between cool and throttle.
+                        let t = ((r.temp_c - cool) / span).clamp(0.0, 1.0);
+                        let smooth = t * t * (3.0 - 2.0 * t);
+                        multiplier *= 1.0 - 0.4 * smooth;
+                    } else {
+                        // Smooth hyperbolic decay beyond the throttle point.
+                        let over = (r.temp_c - self.throttle_temp_c).max(0.0);
+                        multiplier *= 0.6 / (1.0 + over / self.throttle_temp_c.max(1.0));
+                    }
+                }
+            }
+
+            if r.throttled {
+                multiplier *= 0.5;
+            }
+
+            if r.power_w.is_finite()
+                && self.max_power_w.is_finite()
+                && self.max_power_w > 0.0
+                && r.power_w > self.max_power_w
+            {
+                multiplier *= (self.max_power_w / r.power_w).max(0.1);
+            }
+        }
+
+        if !multiplier.is_finite() {
+            return CEIL;
+        }
+        multiplier.clamp(FLOOR, CEIL)
     }
 }
 

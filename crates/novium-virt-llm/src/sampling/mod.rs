@@ -7,6 +7,8 @@
 //! caller-supplied RNG. Also provides log-probability reporting for API
 //! responses and a stop-sequence checker.
 
+pub mod guided;
+
 use rand::Rng;
 use std::cmp::Ordering;
 
@@ -48,6 +50,8 @@ pub struct SamplingParams {
     pub bad_words: Vec<u32>,
     /// When non-empty, only these token ids may be sampled (a whitelist).
     pub force_tokens: Vec<u32>,
+    /// Reproducible mode: the engine uses the seeded RNG and ordered reductions.
+    pub deterministic: bool,
 }
 
 impl Default for SamplingParams {
@@ -66,7 +70,15 @@ impl Default for SamplingParams {
             penalize_eos: false,
             bad_words: Vec::new(),
             force_tokens: Vec::new(),
+            deterministic: false,
         }
+    }
+}
+
+impl SamplingParams {
+    /// Fully reproducible greedy configuration.
+    pub fn deterministic(seed: u64) -> Self {
+        Self { temperature: 0.0, seed, deterministic: true, ..Self::default() }
     }
 }
 

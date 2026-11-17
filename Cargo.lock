@@ -639,6 +639,7 @@ dependencies = [
  "novium-virt-kernel",
  "novium-virt-kernels",
  "novium-virt-kvcache",
+ "novium-virt-rdma",
  "novium-virt-serve",
  "pyo3",
  "rand 0.8.8",

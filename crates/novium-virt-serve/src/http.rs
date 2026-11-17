@@ -6,7 +6,7 @@
 
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{bail, Result};
 use serde::Serialize;
@@ -16,8 +16,9 @@ use tokio::net::TcpStream;
 use tokio::sync::mpsc::UnboundedReceiver;
 
 use crate::{
-    build_prompt, AppState, ChatCompletionRequest, ChatMessageResponse, Choice, CompletionRequest,
-    CompletionResponse, GenParams, Metrics, ModelInfo, ModelList, StreamEvent, Usage,
+    build_prompt_with_tools, ApiError, AppState, ChatCompletionRequest, ChatMessageResponse, Choice,
+    CompletionRequest, CompletionResponse, EmbeddingData, EmbeddingRequest, EmbeddingResponse,
+    EmbeddingUsage, GenParams, Metrics, ModelInfo, ModelList, StreamEvent, Usage,
 };
 
 const MAX_HEADER: usize = 64 * 1024;
@@ -119,10 +120,7 @@ impl Response {
 }
 
 fn error(status: u16, message: impl Into<String>) -> Response {
-    Response::json(
-        status,
-        json!({ "error": { "message": message.into(), "type": "invalid_request_error" } }),
-    )
+    Response::json(status, json!({ "error": ApiError::for_status(status, message) }))
 }
 
 // ---------------------------------------------------------------------------
@@ -138,12 +136,14 @@ pub(crate) async fn handle_connection(mut socket: TcpStream, state: Arc<AppState
     state.metrics.inflight.fetch_add(1, Ordering::Relaxed);
     state.metrics.requests.fetch_add(1, Ordering::Relaxed);
 
+    let started = Instant::now();
     let response = dispatch(&request, &state).await;
     if response.status_code() >= 400 {
         state.metrics.errors.fetch_add(1, Ordering::Relaxed);
     }
 
     let result = send_response(&mut socket, response).await;
+    state.metrics.observe_latency(started.elapsed().as_millis() as u64);
     state.metrics.inflight.fetch_sub(1, Ordering::Relaxed);
     result
 }
@@ -165,6 +165,7 @@ async fn dispatch(request: &Request, state: &Arc<AppState>) -> Response {
         }
         ("POST", "/v1/completions") => handle_completions(request, state, false).await,
         ("POST", "/v1/chat/completions") => handle_completions(request, state, true).await,
+        ("POST", "/v1/embeddings") => handle_embeddings(request, state),
         ("GET", "/metrics") => Response::text(200, state.metrics.render()),
         (_, path) if is_known_path(path) => error(405, "method not allowed"),
         _ => error(404, "not found"),
@@ -174,7 +175,12 @@ async fn dispatch(request: &Request, state: &Arc<AppState>) -> Response {
 fn is_known_path(path: &str) -> bool {
     matches!(
         path,
-        "/health" | "/v1/models" | "/v1/completions" | "/v1/chat/completions" | "/metrics"
+        "/health"
+            | "/v1/models"
+            | "/v1/completions"
+            | "/v1/chat/completions"
+            | "/v1/embeddings"
+            | "/metrics"
     )
 }
 
@@ -205,8 +211,50 @@ fn prepare_chat(request: &Request, state: &AppState) -> std::result::Result<Prep
         .model
         .clone()
         .unwrap_or_else(|| state.generator.model_name().to_string());
-    let prompt = build_prompt(&parsed.messages, &model);
+    let prompt = build_prompt_with_tools(&parsed.messages, &model, parsed.tools.as_ref());
     Ok(Prepared { prompt, model, params: parsed.into_gen_params() })
+}
+
+fn handle_embeddings(request: &Request, state: &Arc<AppState>) -> Response {
+    let parsed: EmbeddingRequest = match serde_json::from_slice(&request.body) {
+        Ok(parsed) => parsed,
+        Err(err) => return error(400, format!("invalid request: {err}")),
+    };
+    let texts = match parsed.input_texts() {
+        Ok(texts) => texts,
+        Err(err) => return error(400, format!("{err}")),
+    };
+
+    let mut embeddings = match state.generator.embed(texts.clone()) {
+        Ok(embeddings) => embeddings,
+        Err(err) => return error(500, format!("embedding failed: {err}")),
+    };
+
+    // `dimensions` optionally truncates each returned vector. `encoding_format`
+    // is accepted for OpenAI compatibility; float arrays are always returned.
+    if let Some(dimensions) = parsed.dimensions {
+        for embedding in &mut embeddings {
+            embedding.truncate(dimensions);
+        }
+    }
+
+    let data = embeddings
+        .into_iter()
+        .enumerate()
+        .map(|(index, embedding)| EmbeddingData { object: "embedding", index, embedding })
+        .collect();
+    let prompt_tokens: usize = texts.iter().map(|text| estimate_tokens(text)).sum();
+
+    let response = EmbeddingResponse {
+        object: "list",
+        data,
+        model: parsed.model,
+        usage: EmbeddingUsage { prompt_tokens, total_tokens: prompt_tokens },
+    };
+    match serde_json::to_value(response) {
+        Ok(value) => Response::json(200, value),
+        Err(err) => error(500, format!("serialization failed: {err}")),
+    }
 }
 
 async fn handle_completions(request: &Request, state: &Arc<AppState>, chat: bool) -> Response {
@@ -221,6 +269,7 @@ async fn handle_completions(request: &Request, state: &Arc<AppState>, chat: bool
     };
 
     let stream = prepared.params.stream.unwrap_or(false);
+    let started = Instant::now();
     let receiver = match state
         .generator
         .generate_stream(prepared.prompt.clone(), prepared.params.clone())
@@ -241,6 +290,7 @@ async fn handle_completions(request: &Request, state: &Arc<AppState>, chat: bool
         model: prepared.model,
         chat,
         logprobs: prepared.params.logprobs.unwrap_or(0) > 0,
+        started,
     };
 
     if stream {
@@ -260,8 +310,13 @@ async fn collect_response(
     let mut tokens = 0usize;
     let mut finish_reason = None;
     let mut last_logprob = None;
+    let mut first = true;
 
     while let Some(event) = rx.recv().await {
+        if first {
+            metrics.observe_ttft(ctx.started.elapsed().as_millis() as u64);
+            first = false;
+        }
         text.push_str(&event.text);
         tokens += event.tokens;
         if event.logprob.is_some() {
@@ -382,6 +437,8 @@ struct StreamCtx {
     model: String,
     chat: bool,
     logprobs: bool,
+    /// Instant the generation request was issued, used for time-to-first-token.
+    started: Instant,
 }
 
 async fn write_sse(
@@ -395,6 +452,9 @@ async fn write_sse(
 
     let mut first = true;
     while let Some(event) = rx.recv().await {
+        if first {
+            metrics.observe_ttft(ctx.started.elapsed().as_millis() as u64);
+        }
         metrics.tokens.fetch_add(event.tokens as u64, Ordering::Relaxed);
         write_http_chunk(socket, stream_chunk(&ctx, &event, false, first).as_bytes()).await?;
         first = false;
@@ -564,6 +624,25 @@ mod tests {
         };
         assert_eq!(value["error"]["message"], "bad input");
         assert_eq!(value["error"]["type"], "invalid_request_error");
+        assert!(value["error"]["code"].is_null());
+    }
+
+    #[test]
+    fn server_errors_use_server_error_type() {
+        let value = match error(500, "boom") {
+            Response::Json { status, value } => {
+                assert_eq!(status, 500);
+                value
+            }
+            _ => panic!("expected JSON response"),
+        };
+        assert_eq!(value["error"]["type"], "server_error");
+        assert_eq!(value["error"]["message"], "boom");
+    }
+
+    #[test]
+    fn embeddings_route_is_known() {
+        assert!(is_known_path("/v1/embeddings"));
     }
 
     #[test]
@@ -574,6 +653,7 @@ mod tests {
             model: "m".into(),
             chat: true,
             logprobs: false,
+            started: Instant::now(),
         };
         let event = StreamEvent { text: "Hi".into(), finish: false, tokens: 1, logprob: None };
         let chunk = stream_chunk(&ctx, &event, false, true);

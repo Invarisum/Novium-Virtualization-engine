@@ -2,7 +2,9 @@
 //! GGUF-correct weight layout and sampling.
 
 pub mod batch;
+pub mod disaggregated;
 pub mod experts;
+pub mod lora;
 pub mod speculative;
 
 use crate::graph::attention::{
@@ -12,6 +14,7 @@ use crate::graph::quant_matvec::{quantized_matvec, supports_fast_path};
 use crate::model::gguf::GgufTensorType;
 use crate::graph::{rms_norm, softmax};
 use crate::model::Model;
+use crate::sampling::guided::{apply_mask as apply_guided_mask, GuidedMode, GuidedState};
 use crate::sampling::{sample, logprobs, SamplingParams};
 use crate::tokenize::Tokenizer;
 use anyhow::Result;
@@ -47,6 +50,10 @@ pub struct InferenceEngine {
     pub tensor_parallel: usize,
     /// Store K/V blocks in packed Q8_0 form (~2x KV memory saving).
     pub kv_quantized: bool,
+    /// Active multi-LoRA adapter registry.
+    pub lora: lora::LoraRegistry,
+    /// Guided-decoding state (JSON schema / regex constraints).
+    pub guided: Option<GuidedState>,
 }
 
 /// One decode slot in a continuous batch.
@@ -147,6 +154,8 @@ impl InferenceEngine {
             expert_placement: placement,
             tensor_parallel: 1,
             kv_quantized: false,
+            lora: lora::LoraRegistry::new(),
+            guided: None,
         }
     }
 
@@ -242,6 +251,19 @@ impl InferenceEngine {
 
     /// Matvec with on-the-fly dequantization when a fast low-bit path exists.
     pub fn matvec_named(&mut self, name: &str, input: &[f32], in_dim: usize, out_dim: usize) -> Vec<f32> {
+        // LoRA needs the materialized base weight to add the low-rank delta.
+        if self.lora.active_name().is_some() {
+            let base = cached_weight(&mut self.weight_cache, &self.model, name).to_vec();
+            let mut effective = if let Some(delta) = self.lora.active_delta(name, in_dim, out_dim) {
+                lora::apply_delta(&base, &delta)
+            } else {
+                base
+            };
+            if effective.len() != out_dim * in_dim {
+                effective.resize(out_dim * in_dim, 0.0);
+            }
+            return matvec(input, &effective, in_dim, out_dim);
+        }
         if let Some((typ, bytes)) = self.packed_weight(name) {
             if supports_fast_path(typ) {
                 return quantized_matvec(input, &bytes, typ, in_dim, out_dim);
@@ -249,6 +271,33 @@ impl InferenceEngine {
         }
         let w = cached_weight(&mut self.weight_cache, &self.model, name);
         if w.is_empty() { vec![0.0; out_dim] } else { matvec(input, w, in_dim, out_dim) }
+    }
+
+    /// Enable/disable guided decoding (JSON schema or regex mask).
+    pub fn set_guided(&mut self, mode: Option<&GuidedMode>) -> Result<()> {
+        self.guided = match mode {
+            Some(m) => Some(GuidedState::new(m)?),
+            None => None,
+        };
+        Ok(())
+    }
+
+    /// Apply the active guided mask to raw logits (before softmax).
+    pub fn mask_logits(&self, logits: &mut [f32]) {
+        if let Some(state) = &self.guided {
+            apply_guided_mask(logits, &state.mask(&self.tokenizer.vocab));
+        }
+    }
+
+    pub fn guided_advance(&mut self, token: u32) {
+        if let Some(state) = self.guided.as_mut() {
+            state.advance(&self.tokenizer.decode(&[token]));
+        }
+    }
+
+    /// Select the LoRA adapter used by subsequent matvecs.
+    pub fn set_lora_adapter(&mut self, name: Option<&str>) -> Result<()> {
+        self.lora.set_active(name).map_err(|e| anyhow::anyhow!(e))
     }
 
     /// AirLLM-style layer boundary: drop this layer's weights and prefetch the next.
@@ -352,8 +401,10 @@ impl InferenceEngine {
         let req_id = self.req_id;
         let hidden = self.forward_transformer(token_id, pos, req_id)?;
         let mut logits = self.logits(&hidden);
+        self.mask_logits(&mut logits);
         softmax(&mut logits);
         let next = sample(&logits, &self.params, &mut self.rng, &[]) as u32;
+        self.guided_advance(next);
         Ok(next)
     }
 
@@ -576,8 +627,11 @@ impl InferenceEngine {
         let mut out = Vec::with_capacity(batch);
         for (i, item) in items.iter().enumerate() {
             let mut logits = logits_batch[i * vocab..(i + 1) * vocab].to_vec();
+            self.mask_logits(&mut logits);
             softmax(&mut logits);
-            out.push(sample(&logits, &item.params, &mut self.rng, &item.history) as u32);
+            let next = sample(&logits, &item.params, &mut self.rng, &item.history) as u32;
+            self.guided_advance(next);
+            out.push(next);
         }
         Ok(out)
     }
@@ -601,8 +655,10 @@ impl InferenceEngine {
         let tokens = self.tokenizer.encode(prompt);
         let hidden = self.prefill(&tokens)?;
         let mut logits = self.logits(&hidden);
+        self.mask_logits(&mut logits);
         softmax(&mut logits);
         let mut last = sample(&logits, &self.params, &mut self.rng, &tokens) as u32;
+        self.guided_advance(last);
         let mut generated = vec![last];
         let mut history = tokens.clone();
         for pos in tokens.len()..tokens.len() + max_tokens {
@@ -612,8 +668,10 @@ impl InferenceEngine {
             history.push(last);
             let h = self.forward_transformer(last, pos, self.req_id)?;
             let mut l = self.logits(&h);
+            self.mask_logits(&mut l);
             softmax(&mut l);
             last = sample(&l, &self.params, &mut self.rng, &history) as u32;
+            self.guided_advance(last);
             generated.push(last);
         }
         Ok(self.tokenizer.decode(&generated))

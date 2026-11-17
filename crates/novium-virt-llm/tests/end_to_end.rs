@@ -129,7 +129,7 @@ fn tiny_gguf_load_generate_and_batch() {
     let tokens = vec![0u32, 2];
     let mut engine = engine;
     engine.tensor_parallel = 2; // exercise sharded GEMM + reduce in batched decode
-    let batch = BatchEngine::new(engine, BatchConfig { max_batch: 4, chunk_size: 8, max_wait_ms: 1 });
+    let batch = BatchEngine::new(engine, BatchConfig { max_batch: 4, chunk_size: 8, max_wait_ms: 1, ..BatchConfig::default() });
     let (_id, mut rx) = batch.submit(tokens.clone(), Default::default(), 4);
     let (_id2, mut rx2) = batch.submit(tokens, Default::default(), 4);
     let mut finished = 0;

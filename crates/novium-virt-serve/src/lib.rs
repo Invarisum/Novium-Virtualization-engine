@@ -1,8 +1,9 @@
 //! OpenAI-compatible HTTP serving layer for the Novium LLM engine.
 //!
 //! A tiny, dependency-free HTTP/1.1 server built directly on `tokio::net::TcpListener`.
-//! It exposes `/health`, `/v1/models`, `/v1/completions`, `/v1/chat/completions`
-//! and `/metrics`. Generation is delegated to a user supplied [`TextGenerator`],
+//! It exposes `/health`, `/v1/models`, `/v1/completions`, `/v1/chat/completions`,
+//! `/v1/embeddings` and `/metrics`. Generation is delegated to a user supplied
+//! [`TextGenerator`],
 //! which hands back a channel of [`StreamEvent`]s; the same channel drives both
 //! buffered responses and chunked SSE streaming.
 
@@ -16,7 +17,7 @@ use serde::{Deserialize, Serialize};
 use tokio::net::TcpListener;
 use tokio::sync::mpsc::UnboundedReceiver;
 
-pub use chat::build_prompt;
+pub use chat::{build_prompt, build_prompt_with_tools};
 
 // ---------------------------------------------------------------------------
 // Generation interface
@@ -55,6 +56,14 @@ pub trait TextGenerator: Send + Sync + 'static {
         prompt: String,
         params: GenParams,
     ) -> anyhow::Result<UnboundedReceiver<StreamEvent>>;
+
+    /// Compute embeddings for a batch of texts.
+    ///
+    /// The default implementation returns an error so existing generators keep
+    /// compiling unchanged; implementors that support embeddings can override it.
+    fn embed(&self, _texts: Vec<String>) -> anyhow::Result<Vec<Vec<f32>>> {
+        Err(anyhow::anyhow!("embeddings not supported"))
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -71,18 +80,93 @@ pub struct ChatMessage {
 // Metrics
 // ---------------------------------------------------------------------------
 
+/// Number of buckets in the latency / time-to-first-token histograms.
+const NUM_BUCKETS: usize = 9;
+
+/// Upper bounds, in milliseconds, of the latency histogram buckets.
+pub const LATENCY_BUCKETS_MS: [u64; NUM_BUCKETS] = [1, 5, 10, 25, 50, 100, 250, 500, 1000];
+
 #[derive(Debug, Default)]
 pub struct Metrics {
     pub requests: AtomicU64,
     pub tokens: AtomicU64,
     pub errors: AtomicU64,
     pub inflight: AtomicUsize,
+
+    /// Cumulative buckets for end-to-end request latency (milliseconds).
+    pub request_latency_buckets: [AtomicU64; NUM_BUCKETS],
+    pub request_latency_sum: AtomicU64,
+    pub request_latency_count: AtomicU64,
+
+    /// Cumulative buckets for time-to-first-token (milliseconds).
+    pub ttft_buckets: [AtomicU64; NUM_BUCKETS],
+    pub ttft_sum: AtomicU64,
+    pub ttft_count: AtomicU64,
 }
 
 impl Metrics {
+    fn record(
+        buckets: &[AtomicU64; NUM_BUCKETS],
+        sum: &AtomicU64,
+        count: &AtomicU64,
+        ms: u64,
+    ) {
+        // Prometheus histogram buckets are cumulative: an observation bumps
+        // every bucket whose upper bound is >= the observed value.
+        for (bucket, &upper) in buckets.iter().zip(LATENCY_BUCKETS_MS.iter()) {
+            if ms <= upper {
+                bucket.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        sum.fetch_add(ms, Ordering::Relaxed);
+        count.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Record an end-to-end request latency in milliseconds.
+    pub fn observe_latency(&self, ms: u64) {
+        Self::record(
+            &self.request_latency_buckets,
+            &self.request_latency_sum,
+            &self.request_latency_count,
+            ms,
+        );
+    }
+
+    /// Record a time-to-first-token measurement in milliseconds.
+    pub fn observe_ttft(&self, ms: u64) {
+        Self::record(&self.ttft_buckets, &self.ttft_sum, &self.ttft_count, ms);
+    }
+
+    fn render_histogram(
+        out: &mut String,
+        name: &str,
+        help: &str,
+        buckets: &[AtomicU64; NUM_BUCKETS],
+        sum: &AtomicU64,
+        count: &AtomicU64,
+    ) {
+        out.push_str(&format!("# HELP {} {}\n", name, help));
+        out.push_str(&format!("# TYPE {} histogram\n", name));
+        for (bucket, &upper) in buckets.iter().zip(LATENCY_BUCKETS_MS.iter()) {
+            out.push_str(&format!(
+                "{}_bucket{{le=\"{}\"}} {}\n",
+                name,
+                upper,
+                bucket.load(Ordering::Relaxed)
+            ));
+        }
+        out.push_str(&format!(
+            "{}_bucket{{le=\"+Inf\"}} {}\n",
+            name,
+            count.load(Ordering::Relaxed)
+        ));
+        out.push_str(&format!("{}_sum {}\n", name, sum.load(Ordering::Relaxed)));
+        out.push_str(&format!("{}_count {}\n", name, count.load(Ordering::Relaxed)));
+    }
+
     /// Render metrics as plain text (Prometheus text exposition format).
     pub fn render(&self) -> String {
-        format!(
+        let mut out = format!(
             "# HELP novium_requests_total Total HTTP requests.\n\
              # TYPE novium_requests_total counter\n\
              novium_requests_total {}\n\
@@ -99,7 +183,24 @@ impl Metrics {
             self.tokens.load(Ordering::Relaxed),
             self.errors.load(Ordering::Relaxed),
             self.inflight.load(Ordering::Relaxed),
-        )
+        );
+        Self::render_histogram(
+            &mut out,
+            "novium_request_latency_ms",
+            "End-to-end request latency in milliseconds.",
+            &self.request_latency_buckets,
+            &self.request_latency_sum,
+            &self.request_latency_count,
+        );
+        Self::render_histogram(
+            &mut out,
+            "novium_time_to_first_token_ms",
+            "Time to first generated token in milliseconds.",
+            &self.ttft_buckets,
+            &self.ttft_sum,
+            &self.ttft_count,
+        );
+        out
     }
 }
 
@@ -195,6 +296,11 @@ pub struct ChatCompletionRequest {
     pub presence_penalty: Option<f32>,
     pub seed: Option<u64>,
     pub logprobs: Option<usize>,
+    /// OpenAI tool/function definitions. Kept as raw JSON so no new deps are
+    /// required; forwarded to prompt construction by the HTTP layer.
+    pub tools: Option<serde_json::Value>,
+    pub tool_choice: Option<serde_json::Value>,
+    pub response_format: Option<serde_json::Value>,
 }
 
 fn params_from(
@@ -310,6 +416,93 @@ pub struct CompletionResponse {
     pub usage: Usage,
 }
 
+// ---------------------------------------------------------------------------
+// Embeddings (OpenAI-compatible)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct EmbeddingRequest {
+    pub model: String,
+    /// A single string or an array of strings to embed.
+    pub input: serde_json::Value,
+    pub encoding_format: Option<String>,
+    pub dimensions: Option<usize>,
+}
+
+impl EmbeddingRequest {
+    /// Normalize `input` (a string or an array of strings) into a string list.
+    pub fn input_texts(&self) -> anyhow::Result<Vec<String>> {
+        match &self.input {
+            serde_json::Value::String(s) => Ok(vec![s.clone()]),
+            serde_json::Value::Array(items) => items
+                .iter()
+                .map(|value| {
+                    value.as_str().map(str::to_owned).ok_or_else(|| {
+                        anyhow::anyhow!("embedding input array must contain only strings")
+                    })
+                })
+                .collect(),
+            _ => Err(anyhow::anyhow!(
+                "embedding input must be a string or an array of strings"
+            )),
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
+pub struct EmbeddingData {
+    pub object: &'static str,
+    pub index: usize,
+    pub embedding: Vec<f32>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct EmbeddingUsage {
+    pub prompt_tokens: usize,
+    pub total_tokens: usize,
+}
+
+#[derive(Debug, Serialize)]
+pub struct EmbeddingResponse {
+    pub object: &'static str,
+    pub data: Vec<EmbeddingData>,
+    pub model: String,
+    pub usage: EmbeddingUsage,
+}
+
+// ---------------------------------------------------------------------------
+// Error envelope
+// ---------------------------------------------------------------------------
+
+/// OpenAI-compatible error object used for every non-2xx response.
+#[derive(Debug, Clone, Serialize)]
+pub struct ApiError {
+    pub message: String,
+    #[serde(rename = "type")]
+    pub r#type: String,
+    pub code: Option<String>,
+}
+
+impl ApiError {
+    pub fn new(
+        message: impl Into<String>,
+        error_type: impl Into<String>,
+        code: Option<String>,
+    ) -> Self {
+        Self { message: message.into(), r#type: error_type.into(), code }
+    }
+
+    /// Build an error with the conventional OpenAI `type` for an HTTP status.
+    pub fn for_status(status: u16, message: impl Into<String>) -> Self {
+        let kind = match status {
+            400 | 404 | 405 => "invalid_request_error",
+            500 => "server_error",
+            _ => "server_error",
+        };
+        Self::new(message, kind, None)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -373,5 +566,83 @@ mod tests {
         let text = m.render();
         assert!(text.contains("novium_requests_total 3"));
         assert!(text.contains("novium_inflight 0"));
+    }
+
+    #[test]
+    fn embedding_request_parses_string_and_array_inputs() {
+        let single: EmbeddingRequest =
+            serde_json::from_str(r#"{"model":"m","input":"hello"}"#).unwrap();
+        assert_eq!(single.input_texts().unwrap(), vec!["hello"]);
+        assert!(single.encoding_format.is_none());
+        assert!(single.dimensions.is_none());
+
+        let many: EmbeddingRequest = serde_json::from_str(
+            r#"{"model":"m","input":["a","b"],"encoding_format":"float","dimensions":2}"#,
+        )
+        .unwrap();
+        assert_eq!(many.input_texts().unwrap(), vec!["a", "b"]);
+        assert_eq!(many.encoding_format.as_deref(), Some("float"));
+        assert_eq!(many.dimensions, Some(2));
+
+        let bad: EmbeddingRequest =
+            serde_json::from_str(r#"{"model":"m","input":42}"#).unwrap();
+        assert!(bad.input_texts().is_err());
+    }
+
+    #[test]
+    fn embedding_response_serializes_expected_shape() {
+        let response = EmbeddingResponse {
+            object: "list",
+            data: vec![
+                EmbeddingData { object: "embedding", index: 0, embedding: vec![0.1, 0.2] },
+                EmbeddingData { object: "embedding", index: 1, embedding: vec![0.3, 0.4] },
+            ],
+            model: "m".into(),
+            usage: EmbeddingUsage { prompt_tokens: 2, total_tokens: 2 },
+        };
+        let value = serde_json::to_value(response).unwrap();
+        assert_eq!(value["object"], "list");
+        assert_eq!(value["data"].as_array().unwrap().len(), 2);
+        assert_eq!(value["data"][1]["object"], "embedding");
+        assert_eq!(value["data"][1]["index"], 1);
+        assert_eq!(value["data"][1]["embedding"].as_array().unwrap().len(), 2);
+        assert_eq!(value["model"], "m");
+        assert_eq!(value["usage"]["prompt_tokens"], 2);
+        assert_eq!(value["usage"]["total_tokens"], 2);
+    }
+
+    #[test]
+    fn histogram_observations_render_as_prometheus_histogram() {
+        let m = Metrics::default();
+        m.observe_latency(3);
+        m.observe_latency(7);
+        m.observe_ttft(1500);
+
+        let text = m.render();
+        assert!(text.contains("# TYPE novium_request_latency_ms histogram"));
+        assert!(text.contains("novium_request_latency_ms_bucket{le=\"1\"} 0"));
+        assert!(text.contains("novium_request_latency_ms_bucket{le=\"5\"} 1"));
+        assert!(text.contains("novium_request_latency_ms_bucket{le=\"10\"} 2"));
+        assert!(text.contains("novium_request_latency_ms_bucket{le=\"+Inf\"} 2"));
+        assert!(text.contains("novium_request_latency_ms_sum 10"));
+        assert!(text.contains("novium_request_latency_ms_count 2"));
+        assert!(text.contains("# TYPE novium_time_to_first_token_ms histogram"));
+        assert!(text.contains("novium_time_to_first_token_ms_bucket{le=\"1000\"} 0"));
+        assert!(text.contains("novium_time_to_first_token_ms_bucket{le=\"+Inf\"} 1"));
+        assert!(text.contains("novium_time_to_first_token_ms_count 1"));
+    }
+
+    #[test]
+    fn api_error_serializes_with_type_and_code() {
+        let err = ApiError::for_status(404, "not found");
+        let value = serde_json::to_value(err).unwrap();
+        assert_eq!(value["message"], "not found");
+        assert_eq!(value["type"], "invalid_request_error");
+        assert!(value["code"].is_null());
+
+        let server = ApiError::new("boom", "server_error", Some("E500".into()));
+        let value = serde_json::to_value(server).unwrap();
+        assert_eq!(value["type"], "server_error");
+        assert_eq!(value["code"], "E500");
     }
 }

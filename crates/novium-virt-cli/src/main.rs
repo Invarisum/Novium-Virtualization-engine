@@ -102,7 +102,7 @@ async fn main() -> Result<()> {
             engine.tensor_parallel = arg(&args, "--tensor-parallel", "1").parse()?;
             if args.iter().any(|a| a == "--kv-quant") { engine.set_kv_quantized(true)?; }
             let batch = Arc::new(BatchEngine::new(engine, BatchConfig {
-                max_batch, chunk_size: 512, max_wait_ms: 4,
+                max_batch, chunk_size: 512, max_wait_ms: 4, ..BatchConfig::default()
             }));
             batch.clone().run_loop();
             tracing::info!(%addr, max_batch, "OpenAI-compatible API listening");

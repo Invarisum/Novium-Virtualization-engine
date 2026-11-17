@@ -7,7 +7,9 @@
 //! virtual accelerator device (`novium-emu0`) in the mesh. Runtime switch;
 //! disabling removes the device and restores the analytical model.
 use anyhow::Result;
-use novium_virt_core::{DeviceMesh, SlicePlan, Workload};
+use novium_virt_core::{
+    Affinity, DeviceMesh, SlicePlan, SysfsThermalSource, ThermalPolicy, Workload,
+};
 use novium_virt_dma::DmaEngine;
 use novium_virt_kvcache::PagedKvStore;
 use tracing::info;
@@ -25,6 +27,7 @@ pub struct Runtime {
     pub kv_store: PagedKvStore,
     virtual_accelerator: Option<VirtualAccelerator>,
     virtual_accelerator_on: bool,
+    thermal_policy: ThermalPolicy,
 }
 
 impl Runtime {
@@ -39,7 +42,26 @@ impl Runtime {
             kv_store,
             virtual_accelerator: None,
             virtual_accelerator_on: false,
+            thermal_policy: ThermalPolicy::default(),
         }
+    }
+
+    /// Thermal-aware device selection using live sysfs telemetry and the
+    /// currently configured [`ThermalPolicy`]. Falls back to the ordinary
+    /// base scoring on platforms without a thermal telemetry source.
+    pub fn best_device_thermal(&self, flops: f64, bytes: u64, prefer: Affinity) -> Option<usize> {
+        self.mesh.best_for_thermal(
+            flops,
+            bytes,
+            prefer,
+            &SysfsThermalSource,
+            &self.thermal_policy,
+        )
+    }
+
+    /// Replace the policy used by thermal-aware placement.
+    pub fn set_thermal_policy(&mut self, policy: ThermalPolicy) {
+        self.thermal_policy = policy;
     }
 
     /// Runtime toggle: send all emulation through the emulator acting as a
@@ -198,5 +220,93 @@ impl Runtime {
             }
         }
         Ok(migrated)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use novium_virt_core::{Arch, DeviceSpec, ThermalReading, ThermalSource};
+    use std::collections::HashMap;
+
+    /// In-memory telemetry for deterministic placement tests.
+    struct MockThermalSource {
+        readings: HashMap<String, ThermalReading>,
+    }
+
+    impl ThermalSource for MockThermalSource {
+        fn read(&self, device_id: &str) -> Option<ThermalReading> {
+            self.readings.get(device_id).cloned()
+        }
+    }
+
+    fn reading(id: &str, temp_c: f32, power_w: f32, throttled: bool) -> ThermalReading {
+        ThermalReading { device_id: id.to_string(), temp_c, power_w, throttled }
+    }
+
+    fn device(id: &str, tflops: f64) -> DeviceSpec {
+        DeviceSpec::with_network(id, Arch::X86_64, tflops, 1024, 1000.0, 10.0, 0, None, 0)
+    }
+
+    #[test]
+    fn thermal_score_is_monotonic_and_bounded() {
+        let policy = ThermalPolicy { throttle_temp_c: 80.0, max_power_w: 300.0 };
+        let d = device("d0", 1.0);
+
+        let cool = policy.score(&d, Some(&reading("d0", 40.0, 50.0, false)));
+        let warm = policy.score(&d, Some(&reading("d0", 70.0, 50.0, false)));
+        let hot = policy.score(&d, Some(&reading("d0", 100.0, 50.0, false)));
+        let throttled = policy.score(&d, Some(&reading("d0", 100.0, 50.0, true)));
+
+        assert!(cool > warm, "cool {cool} should outscore warm {warm}");
+        assert!(warm > hot, "warm {warm} should outscore hot {hot}");
+        assert!(hot > throttled, "hot {hot} should outscore throttled {throttled}");
+
+        let low_power = policy.score(&d, Some(&reading("d0", 40.0, 100.0, false)));
+        let high_power = policy.score(&d, Some(&reading("d0", 40.0, 600.0, false)));
+        assert!(low_power > high_power, "power cap must reduce the score");
+
+        for s in [cool, warm, hot, throttled, low_power, high_power] {
+            assert!((0.05..=1.0).contains(&s), "score {s} out of range");
+        }
+
+        // Missing readings must not panic and stay in range.
+        let none = policy.score(&d, None);
+        assert!((0.05..=1.0).contains(&none));
+    }
+
+    #[test]
+    fn best_for_thermal_avoids_hot_throttled_device() {
+        // Two identical devices: base scoring is a tie and picks index 0.
+        let mesh = DeviceMesh::new(vec![device("cool0", 1.0), device("hot1", 1.0)]);
+        let flops = 1e12;
+        let bytes = 1_000_000u64;
+        assert_eq!(mesh.best_for(flops, bytes, Affinity::Any), Some(0));
+
+        let policy = ThermalPolicy { throttle_temp_c: 80.0, max_power_w: 300.0 };
+
+        // Device 0 is healthy, device 1 is hot/throttled: healthy one wins.
+        let source = MockThermalSource {
+            readings: HashMap::from([
+                ("cool0".to_string(), reading("cool0", 35.0, 40.0, false)),
+                ("hot1".to_string(), reading("hot1", 105.0, 500.0, true)),
+            ]),
+        };
+        assert_eq!(
+            mesh.best_for_thermal(flops, bytes, Affinity::Any, &source, &policy),
+            Some(0),
+        );
+
+        // Flip the readings: the now-hot device 0 is deselected in favour of 1.
+        let flipped = MockThermalSource {
+            readings: HashMap::from([
+                ("cool0".to_string(), reading("cool0", 105.0, 500.0, true)),
+                ("hot1".to_string(), reading("hot1", 35.0, 40.0, false)),
+            ]),
+        };
+        assert_eq!(
+            mesh.best_for_thermal(flops, bytes, Affinity::Any, &flipped, &policy),
+            Some(1),
+        );
     }
 }

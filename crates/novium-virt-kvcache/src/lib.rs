@@ -512,6 +512,41 @@ impl PagedKvStore {
         Ok(())
     }
 
+    /// Number of cached tokens for a request/layer (8 tokens per block by default).
+    pub fn kv_len(&self, req_id: u64, layer: usize) -> usize {
+        self.tables.get(&(req_id, layer)).map_or(0, |t| t.len()) * 8
+    }
+
+    /// Truncate every layer table for a request to `keep_tokens` tokens,
+    /// freeing the removed blocks. Returns the number of blocks freed.
+    pub fn truncate_request(
+        &mut self,
+        req_id: u64,
+        keep_tokens: usize,
+    ) -> std::result::Result<usize, KvError> {
+        let keep_blocks = (keep_tokens + 7) / 8;
+        let keys: Vec<(u64, usize)> = self.tables.keys()
+            .filter(|(r, _)| *r == req_id)
+            .copied()
+            .collect();
+        let mut freed = 0usize;
+        for key in keys {
+            if let Some(table) = self.tables.get_mut(&key) {
+                while table.blocks.len() > keep_blocks {
+                    let idx = table.blocks.pop().unwrap();
+                    self.pool.free(idx)?;
+                    freed += 1;
+                }
+            }
+        }
+        Ok(freed)
+    }
+
+    /// Free all KV tables for a request.
+    pub fn reset_request(&mut self, req_id: u64) -> std::result::Result<(), KvError> {
+        self.free_request(req_id)
+    }
+
     /// FNV-1a hash of the block ids and block data in `[pos, pos + count)`.
     ///
     /// Returns `None` if the requested table/range is invalid. FNV-1a is used

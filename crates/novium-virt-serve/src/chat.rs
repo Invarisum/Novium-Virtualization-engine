@@ -4,6 +4,8 @@
 //! templates (`system\n...\nuser\n...\nassistant\n`), plus a ChatML variant for
 //! models whose names hint at the `<|im_start|>` format.
 
+use serde_json::Value;
+
 use crate::ChatMessage;
 
 /// Render chat messages into a single prompt string.
@@ -15,6 +17,52 @@ pub fn build_prompt(messages: &[ChatMessage], model: &str) -> String {
     } else {
         render_plain(messages)
     }
+}
+
+/// Render chat messages into a prompt, appending a short instruction block that
+/// describes the supplied tools (OpenAI `tools` JSON) when any are present.
+///
+/// `build_prompt` keeps its original signature; callers that accept tool calls
+/// use this variant instead.
+pub fn build_prompt_with_tools(
+    messages: &[ChatMessage],
+    model: &str,
+    tools_json: Option<&Value>,
+) -> String {
+    let mut prompt = build_prompt(messages, model);
+    if let Some(tools) = tools_json {
+        let block = tools_instruction_block(tools);
+        if !block.is_empty() {
+            prompt.push('\n');
+            prompt.push_str(&block);
+        }
+    }
+    prompt
+}
+
+fn tools_instruction_block(tools: &Value) -> String {
+    let items = match tools.as_array() {
+        Some(items) if !items.is_empty() => items,
+        _ => return String::new(),
+    };
+
+    let mut out = String::from("Available tools:\n");
+    for tool in items {
+        // OpenAI tools are `{"type":"function","function":{...}}`; fall back to
+        // the tool object itself for simpler/older shapes.
+        let function = tool.get("function").unwrap_or(tool);
+        let name = function.get("name").and_then(Value::as_str).unwrap_or("unnamed");
+        let description = function.get("description").and_then(Value::as_str).unwrap_or("");
+        if description.is_empty() {
+            out.push_str(&format!("- {}\n", name));
+        } else {
+            out.push_str(&format!("- {}: {}\n", name, description));
+        }
+    }
+    out.push_str(
+        "When a tool is appropriate, respond with a JSON object containing the tool name and arguments.",
+    );
+    out
 }
 
 fn normalize_role(role: &str) -> &'static str {
@@ -100,5 +148,25 @@ mod tests {
             build_prompt(&[], "chatml-model"),
             "<|im_start|>assistant\n"
         );
+    }
+
+    #[test]
+    fn tools_are_appended_as_an_instruction_block() {
+        let messages = vec![msg("user", "What is the weather?")];
+        let tools: Value = serde_json::from_str(
+            r#"[{"type":"function","function":{"name":"get_weather","description":"Look up the weather","parameters":{}}}]"#,
+        )
+        .unwrap();
+
+        let with_tools = build_prompt_with_tools(&messages, "generic", Some(&tools));
+        assert!(with_tools.contains("Available tools:"));
+        assert!(with_tools.contains("get_weather"));
+        assert!(with_tools.contains("Look up the weather"));
+        // The original prompt content is preserved before the tool block.
+        assert!(with_tools.starts_with(&build_prompt(&messages, "generic")));
+
+        let without = build_prompt_with_tools(&messages, "generic", None);
+        assert_eq!(without, build_prompt(&messages, "generic"));
+        assert!(!without.contains("Available tools:"));
     }
 }

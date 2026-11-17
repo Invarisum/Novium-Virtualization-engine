@@ -136,6 +136,24 @@ cargo run -p novium-virt-cli -- generate --model big.gguf --tiered --ram-cache-m
 cargo run -p novium-virt-cli -- serve --model big.gguf --tiered --ram-cache-mb 4096
 ```
 
+### Parity features
+
+- **Scheduler**: priority queues (`Priority`), deadline/cancel support, KV-token
+  budgets, preemption with resume, goodput stats (`SchedulerStats`).
+- **Guided decoding**: JSON-schema and regex-constrained token masks
+  (`sampling::guided`), applied before softmax in every decode path.
+- **Multi-LoRA**: named adapters with rank/alpha via `engine::lora::LoraRegistry`
+  and `InferenceEngine::set_lora_adapter`.
+- **API**: `/v1/embeddings`, tool/function-call fields, latency + TTFT histograms,
+  typed error envelopes.
+- **PD disaggregation**: `engine::disaggregated::DisaggregatedEngine` runs prefill
+  on one engine, ships KV blocks over TCP/RDMA, and decodes on another;
+  `local_transfer()` covers the single-host case.
+- **Thermal-aware placement**: `ThermalPolicy` + `best_for_thermal()` prefer cool,
+  unthrottled devices using sysfs telemetry on Linux.
+- **Deterministic mode**: `SamplingParams::deterministic(seed)` for reproducible
+  greedy runs and ordered reductions.
+
 ### Performance & scale
 
 - **Fast decode**: fused dequantize-and-accumulate matvec (Q4/Q5/Q8/K,
@@ -155,8 +173,8 @@ cargo run -p novium-virt-cli -- serve --model big.gguf --tiered --ram-cache-mb 4
   `broadcast`, `reduce_scatter`, `barrier`) for multi-node groups.
 
 Not yet at vLLM/llama.cpp parity: CUDA norm/RoPE/SiLU device kernels are still
-stubs (the fused versions are CPU/AVX2), and guided decoding, LoRA, and
-cross-node pipeline parallelism are not implemented.
+stubs (the fused versions are CPU/AVX2), and cross-node pipeline parallelism
+plus distributed collective execution inside inference are not implemented.
 
 ## The "no rewrite" contract
 
