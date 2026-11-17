@@ -1,0 +1,12 @@
+[package]
+name = "novium-virt-router"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+crate-type = ["rlib"]
+
+[dependencies]
+
+[dev-dependencies]

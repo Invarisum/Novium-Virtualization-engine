@@ -2,7 +2,9 @@
 //! GGUF-correct weight layout and sampling.
 
 pub mod batch;
+pub mod decode_opt;
 pub mod disaggregated;
+pub mod expert_parallel;
 pub mod experts;
 pub mod gpu_attention;
 pub mod lora;
@@ -62,6 +64,10 @@ pub struct InferenceEngine {
     pub cluster: Option<ClusterSession>,
     /// Optional CUDA paged-attention accelerator.
     pub gpu_attention: Option<gpu_attention::GpuAttentionBridge>,
+    /// Fuse Q/K/V projections into one GEMM (dequantized weights).
+    pub fused_qkv: bool,
+    /// Sparse MoE expert-parallel configuration (None = dense/local routing).
+    pub expert_parallel: Option<expert_parallel::ExpertParallelConfig>,
 }
 
 /// One decode slot in a continuous batch.
@@ -121,6 +127,7 @@ fn attn_config(model: &Model) -> AttentionConfig {
         rope_theta: c.rope_theta,
         rms_norm_eps: c.rms_norm_eps,
         kv_tokens_per_block: KV_TOKENS_PER_BLOCK,
+        sparse_top_k: c.sparse_top_k,
     }
 }
 
@@ -184,6 +191,8 @@ impl InferenceEngine {
             guided: None,
             cluster: None,
             gpu_attention: None,
+            fused_qkv: false,
+            expert_parallel: None,
         }
     }
 
@@ -347,6 +356,20 @@ impl InferenceEngine {
     fn moe_ffn(&mut self, layer: usize, xn: &[f32], dim: usize, intermediate: usize) -> Result<Vec<f32>> {
         let experts = self.model.config().expert_count.max(1);
         let router = self.matvec_named(&format!("blk.{}.ffn_gate.weight", layer), xn, dim, experts);
+        if let Some(cfg) = self.expert_parallel.clone() {
+            let routes = expert_parallel::route(&router, &cfg)?;
+            let payloads = expert_parallel::dispatch(&[xn.to_vec()], &routes, &cfg)?;
+            let mut results: Vec<(usize, usize, Vec<f32>)> = Vec::new();
+            for &(token_idx, expert_id, ref vec) in &payloads[cfg.rank] {
+                let gate = self.matvec_named(&format!("blk.{}.ffn_gate.{}.weight", layer, expert_id), vec, dim, intermediate);
+                let up = self.matvec_named(&format!("blk.{}.ffn_up.{}.weight", layer, expert_id), vec, dim, intermediate);
+                let hidden: Vec<f32> = gate.iter().zip(up.iter())
+                    .map(|(&g, &u)| (g / (1.0 + (-g).exp())) * u).collect();
+                let down = self.matvec_named(&format!("blk.{}.ffn_down.{}.weight", layer, expert_id), &hidden, intermediate, dim);
+                results.push((token_idx, expert_id, down));
+            }
+            return expert_parallel::combine(&results, &routes, &cfg, dim);
+        }
         let selected = experts::top_k_experts(&router, self.model.config().expert_used_count.max(1));
         let mut weights = Vec::new();
         for (idx, _) in &selected {
@@ -412,9 +435,18 @@ impl InferenceEngine {
             let norm = self.norm_weight(&format!("blk.{}.attn_norm.weight", layer), dim);
             let xn = rms_norm(&x, &norm, eps);
             let layer_name = |s: &str| format!("blk.{}.{}", layer, s);
-            let q = self.matvec_named(&layer_name("attn_q.weight"), &xn, dim, dim);
-            let k = self.matvec_named(&layer_name("attn_k.weight"), &xn, dim, kv_dim);
-            let v = self.matvec_named(&layer_name("attn_v.weight"), &xn, dim, kv_dim);
+            let (q, k, v) = if self.fused_qkv {
+                let qw = cached_weight(&mut self.weight_cache, &self.model, &layer_name("attn_q.weight")).to_vec();
+                let kw = cached_weight(&mut self.weight_cache, &self.model, &layer_name("attn_k.weight")).to_vec();
+                let vw = cached_weight(&mut self.weight_cache, &self.model, &layer_name("attn_v.weight")).to_vec();
+                decode_opt::fused_qkv(&xn, &qw, &kw, &vw, dim, dim, kv_dim)
+            } else {
+                (
+                    self.matvec_named(&layer_name("attn_q.weight"), &xn, dim, dim),
+                    self.matvec_named(&layer_name("attn_k.weight"), &xn, dim, kv_dim),
+                    self.matvec_named(&layer_name("attn_v.weight"), &xn, dim, kv_dim),
+                )
+            };
             if q.is_empty() || k.is_empty() || v.is_empty() {
                 continue;
             }
@@ -465,6 +497,22 @@ impl InferenceEngine {
         let next = sample(&logits, &self.params, &mut self.rng, &[]) as u32;
         self.guided_advance(next);
         Ok(next)
+    }
+
+    /// Enable expert-parallel MoE dispatch/combine for this replica.
+    pub fn enable_expert_parallel(&mut self, world_size: usize, rank: usize) -> Result<()> {
+        let experts = self.model.config().expert_count.max(1);
+        let cfg = expert_parallel::ExpertParallelConfig::new(
+            world_size, rank, experts, self.model.config().expert_used_count.max(1),
+        );
+        cfg.validate()?;
+        self.expert_parallel = Some(cfg);
+        Ok(())
+    }
+
+    /// Enable fused Q/K/V projection (one GEMM instead of three matvecs).
+    pub fn set_fused_qkv(&mut self, enabled: bool) {
+        self.fused_qkv = enabled;
     }
 
     /// Try to enable CUDA paged attention; returns true when a device is usable.

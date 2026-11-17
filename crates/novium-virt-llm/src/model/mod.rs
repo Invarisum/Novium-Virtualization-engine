@@ -140,6 +140,15 @@ pub struct ModelConfig {
     pub ffn_intermediate_size: Option<usize>,
     pub sliding_window: usize,
     pub swa_chunk_size: usize,
+    /// MLA latent ranks (DeepSeek-style); zero disables MLA.
+    pub q_lora_rank: usize,
+    pub kv_lora_rank: usize,
+    pub qk_rope_head_dim: usize,
+    pub qk_nope_head_dim: usize,
+    /// Sparse attention (CSA) blocks/tokens selected per query.
+    pub sparse_top_k: usize,
+    /// Comma-separated per-layer attention kinds (full/sliding/sparse/mla).
+    pub hybrid_pattern: String,
 }
 
 impl Default for ModelConfig {
@@ -166,6 +175,12 @@ impl Default for ModelConfig {
             ffn_intermediate_size: None,
             sliding_window: 0,
             swa_chunk_size: 512,
+            q_lora_rank: 0,
+            kv_lora_rank: 0,
+            qk_rope_head_dim: 0,
+            qk_nope_head_dim: 0,
+            sparse_top_k: 0,
+            hybrid_pattern: String::from("full"),
         }
     }
 }
@@ -238,6 +253,13 @@ impl ModelConfig {
         let sliding_window = count("attention.sliding_window", 0.0);
         let swa_chunk_size = count("swa_chunk_size", 512.0).max(1);
         let max_seq_len = count("context_length", 2048.0);
+        let q_lora_rank = count("attention.q_lora_rank", 0.0);
+        let kv_lora_rank = count("attention.kv_lora_rank", 0.0);
+        let qk_rope_head_dim = count("attention.qk_rope_head_dim", 0.0);
+        let qk_nope_head_dim = count("attention.qk_nope_head_dim", 0.0);
+        let sparse_top_k = count("attention.sparse_top_k", 0.0);
+        let hybrid_pattern = meta_str(metadata, &["nve.attention_pattern".into()])
+            .unwrap_or_else(|| "full".into());
 
         Ok(Self {
             name,
@@ -261,6 +283,12 @@ impl ModelConfig {
             ffn_intermediate_size: ffn,
             sliding_window,
             swa_chunk_size,
+            q_lora_rank,
+            kv_lora_rank,
+            qk_rope_head_dim,
+            qk_nope_head_dim,
+            sparse_top_k,
+            hybrid_pattern,
         })
     }
 }

@@ -663,6 +663,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "novium-virt-router"
+version = "0.1.0"
+
+[[package]]
 name = "novium-virt-runtime"
 version = "0.1.0"
 dependencies = [

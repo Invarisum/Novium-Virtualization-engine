@@ -154,11 +154,29 @@ cargo run -p novium-virt-cli -- serve --model big.gguf --tiered --ram-cache-mb 4
 - **Deterministic mode**: `SamplingParams::deterministic(seed)` for reproducible
   greedy runs and ordered reductions.
 
-### iGPU and remaining gaps
+### DeepInfer-class features
+
+- **Attention**: MLA (latent KV + absorbed queries), explicit MHA/GQA, CSA and
+  CSA2 sparse attention with block/token top-k selection, sliding-window and
+  hybrid per-layer patterns, variable-length FlashAttention.
+- **MoE**: sparse expert-parallel dispatch/combine (`engine::expert_parallel`)
+  with top-k routing and rank-local expert execution.
+- **Speculative**: adaptive γ with acceptance EMA and batched target verification.
+- **Decode**: fused Q/K/V projection (`--fused-qkv`), in-place logit processor,
+  EMA decode stats, early-stop helper.
+- **GEMMs**: FP8 blockwise and MXFP4 DeepGEMM-style kernels with AVX2 dot loops,
+  plus criterion benches (`cargo bench -p novium-virt-kernels --bench sparse_gemm`).
+- **Serving**: `novium-virt-router` load balancer (round-robin, least-inflight,
+  power-of-two, consistent hash, weighted) with health tracking.
+
+### iGPU support
 
 - `Arch::IntegratedGpu` plus `DeviceSpec::integrated()` model AMD APU / Intel
   Iris / Apple M-class shared-memory devices; CUDA/ROCm/oneAPI backends prefer
   managed/SVM allocations for them, and `nve mesh` labels detected iGPUs.
+  MLA metadata (`attention.*_lora_rank`, `qk_*_head_dim`, `nve.attention_pattern`)
+  is parsed into `ModelConfig`; automatic MLA layer dispatch still requires
+  DeepSeek-specific GGUF tensor naming in the loader.
 
 ### Device kernels and distributed inference
 

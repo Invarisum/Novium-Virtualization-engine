@@ -15,6 +15,8 @@ pub struct AttentionConfig {
     pub rms_norm_eps: f32,
     /// Tokens that fit in one KV block (set from the store's block size).
     pub kv_tokens_per_block: usize,
+    /// CSA: number of KV blocks selected per query (0 = dense flash attention).
+    pub sparse_top_k: usize,
 }
 
 impl AttentionConfig {
@@ -119,6 +121,13 @@ pub fn attention_from_kv(
         }
     }
     let table: Vec<usize> = (0..=(tokens / tpb)).collect();
+    if cfg.sparse_top_k > 0 {
+        return Ok(novium_virt_kernels::sparse::sparse_attention_decode(
+            q, &kmat, &vmat, &table, tpb, kv_dim, head_dim,
+            cfg.num_heads, cfg.num_kv_heads, pos, cfg.sparse_top_k,
+            1.0 / (head_dim as f32).sqrt(),
+        ));
+    }
     Ok(novium_virt_kernels::paged_attention_decode(
         q, &kmat, &vmat, &table, tpb, kv_dim, head_dim,
         cfg.num_heads, cfg.num_kv_heads, pos, 1.0 / (head_dim as f32).sqrt(),
@@ -241,6 +250,7 @@ mod tests {
             num_heads: 1, num_kv_heads: 1, head_dim: 2, embedding_dim: 2,
             max_seq_len: 16, rope_theta: 10000.0, rms_norm_eps: 1e-5,
             kv_tokens_per_block: 4,
+            sparse_top_k: 0,
         };
         let mut store = PagedKvStore::new(4, cfg.kv_token_bytes() * 4);
         store.allocate_blocks(1, 0, 1).unwrap();

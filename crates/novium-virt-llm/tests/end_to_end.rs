@@ -122,7 +122,7 @@ fn tiny_gguf_load_generate_and_batch() {
     let mut draft = InferenceEngine::new(draft_model, draft_tok, 256, 0);
     let prompt_tokens = engine.tokenizer.encode("a");
     let spec_out = engine.speculative_decode(&mut draft, &prompt_tokens,
-        &SpeculativeConfig { gamma: 2, max_tokens: 3, temperature: 0.0 }).unwrap();
+        &SpeculativeConfig { gamma: 2, max_tokens: 3, temperature: 0.0, ..SpeculativeConfig::default() }).unwrap();
     assert!(spec_out.len() <= 4);
     engine.kv_store.free_request(1).unwrap();
 

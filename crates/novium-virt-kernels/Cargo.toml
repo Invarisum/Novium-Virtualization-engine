@@ -15,3 +15,7 @@ criterion = "0.5"
 [[bench]]
 name = "gemm"
 harness = false
+
+[[bench]]
+name = "sparse_gemm"
+harness = false

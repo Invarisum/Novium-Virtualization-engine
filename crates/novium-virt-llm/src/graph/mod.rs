@@ -1,6 +1,7 @@
 //! Transformer graph: RMSNorm, RoPE, attention, SwiGLU FFN.
 
 pub mod attention;
+pub mod attention_mla;
 pub mod quant_matvec;
 
 pub use attention::{apply_rope, matvec};
