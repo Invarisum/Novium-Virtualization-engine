@@ -16,7 +16,9 @@
 //! and is fully deterministic, matching a serial reference to well within
 //! `1e-3` for typical activation magnitudes.
 
+use crate::cluster::ClusterSession;
 use anyhow::{anyhow, Result};
+use novium_virt_rdma::collectives;
 
 /// A contiguous slice of a weight matrix owned by one worker.
 ///
@@ -257,6 +259,58 @@ impl TensorParallel {
 
         Ok(out)
     }
+
+    /// Distributed matmul that runs the cross-node collective *inside* the
+    /// inference graph.
+    ///
+    /// The local contribution is computed with [`TensorParallel::matmul`] over
+    /// this rank's `shards`. It is then combined across the cluster with the
+    /// RDMA collectives mounted by `session`:
+    ///
+    /// * [`ShardMode::Columns`] — each rank holds a slice of the input columns
+    ///   and therefore computes a full `[rows, out_dim]` partial. An
+    ///   all-reduce sums the partials; the sum is returned directly.
+    /// * [`ShardMode::Rows`] — each rank computes a `[rows, out_dim]` block of
+    ///   *output rows* (distinct input rows). An all-gather concatenates the
+    ///   blocks in rank order into `[rows * n_ranks, out_dim]`; the caller must
+    ///   interpret the gathered output rows in rank order (rank 0 first, then
+    ///   rank 1, ...).
+    ///
+    /// When there is at most one peer the call is network-free and simply
+    /// returns the local result unchanged.
+    pub fn matmul_distributed(
+        &self,
+        x: &[f32],
+        shards: &[TensorShard],
+        rows: usize,
+        out_dim: usize,
+        session: &ClusterSession,
+    ) -> Result<Vec<f32>> {
+        // 1. Local contribution using the existing, deterministic matmul.
+        let local = self.matmul(x, shards, rows, out_dim)?;
+
+        let peers = &session.config.peers;
+        if peers.len() <= 1 {
+            // No peers: identity path, no network traffic.
+            return Ok(local);
+        }
+
+        let rank = session.config.rank;
+        match self.mode {
+            ShardMode::Columns => {
+                // `local` is already a full [rows, out_dim] partial; sum all
+                // ranks' partials elementwise.
+                collectives::all_reduce(peers, rank, &local)
+            }
+            ShardMode::Rows => {
+                // `local` is this rank's [rows, out_dim] block. all_gather
+                // concatenates every rank's block in rank order, yielding
+                // [rows * n_ranks, out_dim].
+                let gathered = collectives::all_gather(peers, rank, &local)?;
+                Ok(gathered)
+            }
+        }
+    }
 }
 
 /// A description of a device's currently free memory, used for placement.
@@ -323,6 +377,7 @@ pub fn plan_shards(hints: &[PlacementHint], total_weight_bytes: u64) -> Vec<(Str
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cluster::ClusterConfig;
 
     fn sample_weight(out_dim: usize, in_dim: usize) -> Vec<f32> {
         (0..out_dim * in_dim)
@@ -533,5 +588,138 @@ mod tests {
         assert!(plan_shards(&[], 100).is_empty());
         assert!(shard_by_rows(&[], 0, 0, 1).is_empty());
         assert!(shard_by_columns(&[], 0, 0, 1).is_empty());
+    }
+
+    /// Reserve `n` ephemeral loopback ports, release them, then start a real
+    /// `ClusterSession` (which mounts `serve_tcp` + `CollState`) on each. The
+    /// returned order is rank order.
+    fn test_cluster(n: usize) -> Vec<ClusterSession> {
+        let listeners: Vec<_> = (0..n)
+            .map(|_| std::net::TcpListener::bind("127.0.0.1:0").unwrap())
+            .collect();
+        let peers: Vec<String> = listeners
+            .iter()
+            .map(|l| format!("127.0.0.1:{}", l.local_addr().unwrap().port()))
+            .collect();
+        drop(listeners); // free the ports so `serve_tcp` can bind them
+
+        (0..n)
+            .map(|rank| {
+                let config = ClusterConfig {
+                    peers: peers.clone(),
+                    rank,
+                    endpoint: peers[rank].clone(),
+                };
+                ClusterSession::start(config).unwrap()
+            })
+            .collect()
+    }
+
+    /// Run one `matmul_distributed` per rank concurrently and return each
+    /// rank's result (in rank order). Collectives block until all ranks have
+    /// submitted, so the calls must overlap.
+    fn run_distributed(
+        mode: ShardMode,
+        locals: Vec<(Vec<f32>, Vec<TensorShard>, usize, usize)>,
+    ) -> Vec<Vec<f32>> {
+        let sessions = test_cluster(locals.len());
+        let mut threads = Vec::with_capacity(locals.len());
+        for (session, local) in sessions.into_iter().zip(locals) {
+            threads.push(std::thread::spawn(move || {
+                let (x, shards, rows, out_dim) = local;
+                let tp = TensorParallel {
+                    shards: session.config.peers.len(),
+                    mode,
+                };
+                tp.matmul_distributed(&x, &shards, rows, out_dim, &session)
+                    .unwrap()
+            }));
+        }
+        threads
+            .into_iter()
+            .map(|t| t.join().expect("rank panicked"))
+            .collect()
+    }
+
+    #[test]
+    fn distributed_single_rank_is_identity() {
+        let (rows, in_dim, out_dim) = (2usize, 4usize, 5usize);
+        let weights = sample_weight(out_dim, in_dim);
+        let x = sample_input(rows, in_dim);
+        let serial = serial_matmul(&weights, &x, rows, in_dim, out_dim);
+
+        // One peer starts no server; matmul_distributed must not touch the
+        // network and must match the local matmul for both shard modes.
+        let session = ClusterSession::start(ClusterConfig {
+            peers: vec!["127.0.0.1:1".into()],
+            rank: 0,
+            endpoint: "127.0.0.1:1".into(),
+        })
+        .unwrap();
+
+        for mode in [ShardMode::Rows, ShardMode::Columns] {
+            let shards = match mode {
+                ShardMode::Rows => shard_by_rows(&weights, in_dim, out_dim, 1),
+                ShardMode::Columns => shard_by_columns(&weights, in_dim, out_dim, 1),
+            };
+            let tp = TensorParallel { shards: 1, mode };
+            let local = tp.matmul(&x, &shards, rows, out_dim).unwrap();
+            let got = tp
+                .matmul_distributed(&x, &shards, rows, out_dim, &session)
+                .unwrap();
+            assert_close(&got, &local);
+            assert_close(&got, &serial);
+        }
+    }
+
+    #[test]
+    fn distributed_columns_three_ranks_match_serial() {
+        let (rows, in_dim, out_dim) = (2usize, 6usize, 4usize);
+        let weights = sample_weight(out_dim, in_dim);
+        let x = sample_input(rows, in_dim);
+        let serial = serial_matmul(&weights, &x, rows, in_dim, out_dim);
+
+        // Each rank owns one input-column shard and the full input batch, so
+        // its local matmul is a full [rows, out_dim] partial. all-reduce sums
+        // the three partials into the correct full result.
+        let locals: Vec<_> = shard_by_columns(&weights, in_dim, out_dim, 3)
+            .into_iter()
+            .map(|s| (x.clone(), vec![s], rows, out_dim))
+            .collect();
+
+        for got in run_distributed(ShardMode::Columns, locals) {
+            assert_close(&got, &serial);
+        }
+    }
+
+    #[test]
+    fn distributed_rows_three_ranks_match_serial() {
+        let (in_dim, out_dim, per_rank_rows) = (4usize, 5usize, 2usize);
+        let total_rows = per_rank_rows * 3;
+        let weights = sample_weight(out_dim, in_dim);
+        let x = sample_input(total_rows, in_dim);
+        let serial = serial_matmul(&weights, &x, total_rows, in_dim, out_dim);
+
+        // Each rank owns a distinct block of input rows and a shard covering
+        // all output features, so its local matmul is [per_rank_rows, out_dim].
+        let full_shards = shard_by_rows(&weights, in_dim, out_dim, 1);
+        let locals: Vec<_> = (0..3)
+            .map(|rank| {
+                let start = rank * per_rank_rows * in_dim;
+                let end = (rank + 1) * per_rank_rows * in_dim;
+                (
+                    x[start..end].to_vec(),
+                    full_shards.clone(),
+                    per_rank_rows,
+                    out_dim,
+                )
+            })
+            .collect();
+
+        // all_gather concatenates the rank blocks in rank order, reconstructing
+        // the full [total_rows, out_dim] result.
+        for got in run_distributed(ShardMode::Rows, locals) {
+            assert_close(&got, &serial);
+        }
     }
 }

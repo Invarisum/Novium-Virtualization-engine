@@ -1,5 +1,10 @@
 //! ROCm backend via dynamic loading of libamdhip64.so.
 //! Uses HIP API (CUDA-like) with rocBLAS for GEMM.
+//!
+//! Device-native fused kernels (rms_norm / RoPE / SiLU-mul) are CUDA-only for
+//! now — `cuda.rs` embeds PTX JIT kernels. This backend implements those ops
+//! with an equivalent host fallback (D2H -> CPU kernels -> H2D) so they are
+//! never silent no-ops.
 
 use crate::backend::{BackendType, ComputeBackend};
 use crate::buffer::DmaBuf;
@@ -179,36 +184,64 @@ impl ComputeBackend for RocmBackend {
 
     fn rms_norm_f32(
         &self,
-        _input: &DmaBuf,
-        _weight: &DmaBuf,
-        _output: &DmaBuf,
-        _len: usize,
-        _eps: f32,
+        input: &DmaBuf,
+        weight: &DmaBuf,
+        output: &DmaBuf,
+        len: usize,
+        eps: f32,
     ) -> Result<()> {
-        tracing::warn!("rms_norm_f32 not yet implemented for ROCm");
-        Ok(())
+        // Host fallback (device-native kernels are CUDA-only for now).
+        let nbytes = len.saturating_mul(4).min(input.len());
+        let mut in_bytes = vec![0u8; nbytes];
+        self.copy_d2h(input, &mut in_bytes)?;
+        let mut w_bytes = vec![0u8; weight.len()];
+        self.copy_d2h(weight, &mut w_bytes)?;
+        let mut x = bytes_to_f32(&in_bytes);
+        let w = bytes_to_f32(&w_bytes);
+        let dim = if w.is_empty() { x.len() } else { w.len().min(x.len()) };
+        if dim > 0 {
+            for row in 0..(x.len() / dim) {
+                novium_virt_kernels::rmsnorm_inplace(&mut x[row * dim..(row + 1) * dim], &w, eps);
+            }
+        }
+        self.copy_h2d(&f32_to_bytes(&x), output)
     }
 
     fn rope_f32(
         &self,
-        _input: &DmaBuf,
-        _pos: usize,
-        _head_dim: usize,
-        _theta: f32,
+        input: &DmaBuf,
+        pos: usize,
+        head_dim: usize,
+        theta: f32,
     ) -> Result<()> {
-        tracing::warn!("rope_f32 not yet implemented for ROCm");
-        Ok(())
+        // Host fallback (device-native kernels are CUDA-only for now).
+        let mut bytes = vec![0u8; input.len()];
+        self.copy_d2h(input, &mut bytes)?;
+        let mut x = bytes_to_f32(&bytes);
+        novium_virt_kernels::rope_inplace(&mut x, head_dim, pos, theta);
+        self.copy_h2d(&f32_to_bytes(&x), input)
     }
 
     fn silu_mul_f32(
         &self,
-        _gate: &DmaBuf,
-        _up: &DmaBuf,
-        _output: &DmaBuf,
-        _len: usize,
+        gate: &DmaBuf,
+        up: &DmaBuf,
+        output: &DmaBuf,
+        len: usize,
     ) -> Result<()> {
-        tracing::warn!("silu_mul_f32 not yet implemented for ROCm");
-        Ok(())
+        // Host fallback (device-native kernels are CUDA-only for now).
+        let gb = len.saturating_mul(4).min(gate.len());
+        let ub = len.saturating_mul(4).min(up.len());
+        let mut g_bytes = vec![0u8; gb];
+        let mut u_bytes = vec![0u8; ub];
+        self.copy_d2h(gate, &mut g_bytes)?;
+        self.copy_d2h(up, &mut u_bytes)?;
+        let g = bytes_to_f32(&g_bytes);
+        let u = bytes_to_f32(&u_bytes);
+        let n = len.min(g.len()).min(u.len());
+        let mut out = vec![0.0f32; n];
+        novium_virt_kernels::silu_mul_into(&mut out, &g[..n], &u[..n]);
+        self.copy_h2d(&f32_to_bytes(&out), output)
     }
 
     fn synchronize(&self) -> Result<()> {
@@ -251,6 +284,21 @@ impl RocmBackend {
         let c_bytes: Vec<u8> = c_f32.iter().flat_map(|&f| f.to_le_bytes()).collect();
         self.copy_h2d(&c_bytes, c)
     }
+}
+
+fn bytes_to_f32(bytes: &[u8]) -> Vec<f32> {
+    bytes
+        .chunks_exact(4)
+        .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .collect()
+}
+
+fn f32_to_bytes(values: &[f32]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(values.len() * 4);
+    for &v in values {
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+    out
 }
 
 fn rocm_lib_name() -> &'static str {

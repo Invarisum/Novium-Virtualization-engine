@@ -6,6 +6,7 @@ use anyhow::Result;
 use novium_virt_core::{Affinity, Arch, DeviceSpec};
 use serde::{Deserialize, Serialize};
 
+pub mod cluster;
 pub mod tensor_parallel;
 
 

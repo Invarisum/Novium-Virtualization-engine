@@ -20,7 +20,8 @@ use crate::tokenize::Tokenizer;
 use anyhow::Result;
 use novium_virt_core::{Affinity, Arch, DeviceMesh};
 use novium_virt_dma::DmaEngine;
-use novium_virt_execution::tensor_parallel::{shard_by_rows, ShardMode, TensorParallel};
+use novium_virt_execution::cluster::{ClusterConfig, ClusterSession};
+use novium_virt_execution::tensor_parallel::{shard_by_columns, shard_by_rows, ShardMode, TensorParallel};
 use novium_virt_execution::{ExecutionEngine, LayerSpec, ModelGraph};
 use novium_virt_kvcache::PagedKvStore;
 use rand::rngs::StdRng;
@@ -54,6 +55,8 @@ pub struct InferenceEngine {
     pub lora: lora::LoraRegistry,
     /// Guided-decoding state (JSON schema / regex constraints).
     pub guided: Option<GuidedState>,
+    /// Multi-node tensor-parallel session (NVE_PEERS / NVE_RANK).
+    pub cluster: Option<ClusterSession>,
 }
 
 /// One decode slot in a continuous batch.
@@ -156,6 +159,7 @@ impl InferenceEngine {
             kv_quantized: false,
             lora: lora::LoraRegistry::new(),
             guided: None,
+            cluster: None,
         }
     }
 
@@ -408,6 +412,15 @@ impl InferenceEngine {
         Ok(next)
     }
 
+    /// Join the tensor-parallel cluster described by `NVE_PEERS` / `NVE_RANK`.
+    pub fn start_cluster(&mut self) -> Result<()> {
+        let cfg = ClusterConfig::from_env();
+        if cfg.peers.len() > 1 {
+            self.cluster = Some(ClusterSession::start(cfg)?);
+        }
+        Ok(())
+    }
+
     /// Enable packed Q8_0 KV blocks (≈2x KV memory saving).
     pub fn set_kv_quantized(&mut self, enabled: bool) -> Result<()> {
         self.kv_store.set_quantized(enabled);
@@ -440,7 +453,13 @@ impl InferenceEngine {
             out.fill(0.0);
             return Ok(());
         }
-        if self.tensor_parallel > 1 {
+        if let Some(session) = &self.cluster {
+            let n = self.tensor_parallel.max(1);
+            let shards = shard_by_columns(&w, in_dim, out_dim, n);
+            let tp = TensorParallel { shards: n, mode: ShardMode::Columns };
+            let y = tp.matmul_distributed(x, &shards, batch, out_dim, session)?;
+            out.copy_from_slice(&y[..out.len().min(y.len())]);
+        } else if self.tensor_parallel > 1 {
             let shards = shard_by_rows(&w, in_dim, out_dim, self.tensor_parallel);
             let tp = TensorParallel { shards: self.tensor_parallel, mode: ShardMode::Rows };
             let y = tp.matmul(x, &shards, batch, out_dim)?;

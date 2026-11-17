@@ -100,6 +100,7 @@ async fn main() -> Result<()> {
             let mut engine = load_engine(&model_path, args.iter().any(|a| a == "--tiered"),
                 arg(&args, "--ram-cache-mb", "2048").parse()?)?;
             engine.tensor_parallel = arg(&args, "--tensor-parallel", "1").parse()?;
+            engine.start_cluster()?;
             if args.iter().any(|a| a == "--kv-quant") { engine.set_kv_quantized(true)?; }
             let batch = Arc::new(BatchEngine::new(engine, BatchConfig {
                 max_batch, chunk_size: 512, max_wait_ms: 4, ..BatchConfig::default()

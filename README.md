@@ -154,6 +154,15 @@ cargo run -p novium-virt-cli -- serve --model big.gguf --tiered --ram-cache-mb 4
 - **Deterministic mode**: `SamplingParams::deterministic(seed)` for reproducible
   greedy runs and ordered reductions.
 
+### Device kernels and distributed inference
+
+- CUDA backends now load embedded PTX kernels for RMSNorm, RoPE and SiLU-mul at
+  runtime (no `nvcc` required), with a correct host fallback if JIT/launch fails;
+  ROCm/Metal/oneAPI/ASIC backends use host fallbacks instead of silent no-ops.
+- Tensor-parallel matmul runs collectives *inside* the graph: with `NVE_PEERS`
+  and `NVE_RANK`, column shards are all-reduced and row shards all-gathered
+  across nodes via `ClusterSession` / `ClusterConfig`.
+
 ### Performance & scale
 
 - **Fast decode**: fused dequantize-and-accumulate matvec (Q4/Q5/Q8/K,
@@ -172,9 +181,9 @@ cargo run -p novium-virt-cli -- serve --model big.gguf --tiered --ram-cache-mb 4
   `NVE_RDMA_ENDPOINT`) and NCCL-style collectives (`all_reduce`, `all_gather`,
   `broadcast`, `reduce_scatter`, `barrier`) for multi-node groups.
 
-Not yet at vLLM/llama.cpp parity: CUDA norm/RoPE/SiLU device kernels are still
-stubs (the fused versions are CPU/AVX2), and cross-node pipeline parallelism
-plus distributed collective execution inside inference are not implemented.
+Remaining gaps to full parity: device-native fused kernels on ROCm/Metal/oneAPI
+(those backends use correct host fallbacks), full multi-node pipeline parallelism,
+and production-grade GPU paged-attention kernels.
 
 ## The "no rewrite" contract
 

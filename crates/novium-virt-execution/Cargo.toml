@@ -7,6 +7,7 @@ license.workspace = true
 [dependencies]
 novium-virt-core.workspace = true
 novium-virt-kvcache.workspace = true
+novium-virt-rdma.workspace = true
 anyhow.workspace = true
 thiserror.workspace = true
 serde.workspace = true
