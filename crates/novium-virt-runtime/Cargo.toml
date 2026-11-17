@@ -14,4 +14,5 @@ anyhow.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 serde.workspace = true
+serde_json.workspace = true
 libloading = "0.8"

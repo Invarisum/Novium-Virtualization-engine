@@ -521,10 +521,30 @@ dependencies = [
 ]
 
 [[package]]
+name = "novium-context-fabric"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "novium-virt-kvcache",
+ "novium-virt-rdma",
+ "serde",
+ "tracing",
+]
+
+[[package]]
+name = "novium-slice-compiler"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "novium-virt-core",
+]
+
+[[package]]
 name = "novium-virt-cli"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "novium-slice-compiler",
  "novium-virt-core",
  "novium-virt-gpu",
  "novium-virt-kernel",
@@ -678,6 +698,7 @@ dependencies = [
  "novium-virt-kvcache",
  "novium-virt-rdma",
  "serde",
+ "serde_json",
  "tokio",
  "tracing",
 ]

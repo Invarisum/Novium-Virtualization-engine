@@ -1,0 +1,12 @@
+[package]
+name = "novium-context-fabric"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+novium-virt-kvcache = { workspace = true }
+novium-virt-rdma = { workspace = true }
+serde.workspace = true
+anyhow.workspace = true
+tracing.workspace = true

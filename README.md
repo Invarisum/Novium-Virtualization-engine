@@ -154,6 +154,20 @@ cargo run -p novium-virt-cli -- serve --model big.gguf --tiered --ram-cache-mb 4
 - **Deterministic mode**: `SamplingParams::deterministic(seed)` for reproducible
   greedy runs and ordered reductions.
 
+### NVE-only features
+
+- **Shared context fabric** (`novium-context-fabric`): named KV contexts that
+  agents can fork (CoW), merge (byte-averaged), and publish/subscribe across
+  processes and machines over RDMA/TCP.
+- **Deterministic replay manifests** (`runtime::replay`): every request,
+  placement, KV mutation and sampled token is hashed and recorded; a verifier
+  reports the first divergence for bit-exact agent regression runs.
+- **Slice compiler** (`novium-slice-compiler`, `nve compile --workload …`):
+  compiles a plain workload TOML into a costed, shard-aware execution DAG with
+  deadline/power policies and autotuning hints.
+- **Live thermal migration** (`runtime::migration`): hysteresis + rate-limited
+  plans that move a running request off a hot device before it throttles.
+
 ### DeepInfer-class features
 
 - **Attention**: MLA (latent KV + absorbed queries), explicit MHA/GQA, CSA and

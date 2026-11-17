@@ -77,6 +77,27 @@ async fn main() -> Result<()> {
                     info.backend_type, info.total_memory);
             }
         }
+        "compile" => {
+            // NVE-unique: compile a plain workload TOML into a costed slice DAG.
+            let path = arg(&args, "--workload", "examples/llm_slice.toml");
+            let text = std::fs::read_to_string(&path)?;
+            let workload = novium_slice_compiler::WorkloadDecl::from_toml(&text)?;
+            let dag = novium_slice_compiler::compile(
+                &workload,
+                &demo_mesh(),
+                &novium_slice_compiler::PlacementPolicy::default(),
+            )?;
+            println!("workload: {}  critical path: {:.2} ms", workload.name, dag.total_ms());
+            for n in &dag.nodes {
+                println!("  {:10} -> {:12} shard {} {:.2} ms migrate={:?}",
+                    n.phase, n.device_id, n.shard, n.expect_ms, n.migrate_from);
+            }
+            for hint in novium_slice_compiler::autotune_hints(
+                &dag, &novium_slice_compiler::PlacementPolicy::default(),
+            ) {
+                println!("  hint: {} = {} ({})", hint.target, hint.value, hint.reason);
+            }
+        }
         "generate" => {
             let model_path = arg(&args, "--model", "");
             if model_path.is_empty() { return Err(anyhow!("--model <file.gguf> required")); }

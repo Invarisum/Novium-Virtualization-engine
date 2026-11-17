@@ -15,6 +15,8 @@ use novium_virt_kvcache::PagedKvStore;
 use tracing::info;
 
 mod emulator;
+pub mod migration;
+pub mod replay;
 pub use emulator::{VirtualAccelerator, EMU_DEVICE_ID};
 
 const KV_BLOCK_SIZE: usize = 256;
