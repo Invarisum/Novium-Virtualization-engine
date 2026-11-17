@@ -12,6 +12,7 @@ members = [
   "crates/novium-virt-router",
   "crates/novium-context-fabric",
   "crates/novium-slice-compiler",
+  "crates/novium-virt-build-info",
   "crates/novium-virt-gpu",
   "crates/novium-virt-compress",
   "crates/novium-virt-runtime",
@@ -39,6 +40,7 @@ novium-virt-serve = { path = "crates/novium-virt-serve" }
 novium-virt-router = { path = "crates/novium-virt-router" }
 novium-context-fabric = { path = "crates/novium-context-fabric" }
 novium-slice-compiler = { path = "crates/novium-slice-compiler" }
+novium-virt-build-info = { path = "crates/novium-virt-build-info" }
 novium-virt-gpu = { path = "crates/novium-virt-gpu" }
 novium-virt-compress = { path = "crates/novium-virt-compress" }
 novium-virt-runtime = { path = "crates/novium-virt-runtime" }

@@ -540,11 +540,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "novium-virt-build-info"
+version = "0.1.0"
+dependencies = [
+ "serde",
+]
+
+[[package]]
 name = "novium-virt-cli"
 version = "0.1.0"
 dependencies = [
  "anyhow",
  "novium-slice-compiler",
+ "novium-virt-build-info",
  "novium-virt-core",
  "novium-virt-gpu",
  "novium-virt-kernel",
@@ -708,6 +716,7 @@ name = "novium-virt-serve"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "novium-virt-build-info",
  "serde",
  "serde_json",
  "tokio",

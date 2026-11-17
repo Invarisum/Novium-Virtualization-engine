@@ -9,15 +9,31 @@
 
 pub mod chat;
 pub mod http;
+pub mod limits;
+pub mod ratelimit;
+pub mod shutdown;
 
+use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use tokio::net::TcpListener;
 use tokio::sync::mpsc::UnboundedReceiver;
 
 pub use chat::{build_prompt, build_prompt_with_tools};
+pub use limits::{validate_request, ServerLimits};
+pub use ratelimit::{RateLimiter, TokenBucket};
+pub use shutdown::{install_signal_handlers, ConnectionGuard, ShutdownSignal};
+
+/// Process-wide counter used to tag requests and error envelopes. Kept
+/// independent from `AppState::next_id`, which numbers completion ids.
+static REQUEST_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+pub(crate) fn next_request_id() -> String {
+    format!("req-{}", REQUEST_COUNTER.fetch_add(1, Ordering::Relaxed))
+}
 
 // ---------------------------------------------------------------------------
 // Generation interface
@@ -56,6 +72,12 @@ pub trait TextGenerator: Send + Sync + 'static {
         prompt: String,
         params: GenParams,
     ) -> anyhow::Result<UnboundedReceiver<StreamEvent>>;
+
+    /// Readiness probe used by `GET /ready`. Defaults to `true` so existing
+    /// generators keep working unchanged.
+    fn is_ready(&self) -> bool {
+        true
+    }
 
     /// Compute embeddings for a batch of texts.
     ///
@@ -212,28 +234,166 @@ pub(crate) struct AppState {
     pub(crate) generator: Arc<dyn TextGenerator>,
     pub(crate) metrics: Arc<Metrics>,
     pub(crate) next_id: AtomicU64,
+    pub(crate) limits: ServerLimits,
+    pub(crate) shutdown: ShutdownSignal,
+    /// `None` disables rate limiting entirely (the default).
+    pub(crate) rate_limiter: Option<Arc<RateLimiter>>,
+}
+
+fn build_state(
+    generator: Arc<dyn TextGenerator>,
+    limits: ServerLimits,
+    shutdown: ShutdownSignal,
+    rate_limiter: Option<Arc<RateLimiter>>,
+) -> Arc<AppState> {
+    Arc::new(AppState {
+        generator,
+        metrics: Arc::new(Metrics::default()),
+        next_id: AtomicU64::new(1),
+        limits,
+        shutdown,
+        rate_limiter,
+    })
+}
+
+/// Periodically evict idle rate-limit buckets while the server is running.
+fn spawn_limiter_cleanup(state: &Arc<AppState>, shutdown: &ShutdownSignal) {
+    if let Some(limiter) = &state.rate_limiter {
+        let limiter = Arc::clone(limiter);
+        let mut shutdown = shutdown.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = shutdown.changed() => break,
+                    _ = tokio::time::sleep(Duration::from_secs(60)) => limiter.cleanup(),
+                }
+            }
+        });
+    }
+}
+
+/// Bind `addr` and serve requests until the supplied shutdown signal fires.
+///
+/// A connection that cannot be admitted (because `max_connections` is reached)
+/// is answered with `503` and closed without being spawned.
+async fn serve_loop(
+    listener: TcpListener,
+    state: Arc<AppState>,
+    mut shutdown: ShutdownSignal,
+) -> anyhow::Result<()> {
+    loop {
+        tokio::select! {
+            _ = shutdown.changed() => {
+                if shutdown.is_shutdown() {
+                    tracing::info!("shutdown signal received, stopping accept loop");
+                    break;
+                }
+            }
+            accepted = listener.accept() => {
+                let (socket, peer) = accepted?;
+                let state = Arc::clone(&state);
+                tokio::spawn(async move {
+                    let guard = match crate::shutdown::try_admit(
+                        &state.metrics.inflight,
+                        state.limits.max_connections,
+                    ) {
+                        Some(guard) => guard,
+                        None => {
+                            tracing::warn!("connection limit reached, rejecting {}", peer);
+                            http::reject_busy(socket, state.limits.write_timeout_ms).await;
+                            return;
+                        }
+                    };
+                    if let Err(err) = http::handle_connection(socket, &state, peer).await {
+                        tracing::warn!("connection from {} failed: {:#}", peer, err);
+                    }
+                    drop(guard);
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Bind `addr` and serve with explicit limits and shutdown control.
+pub async fn run_server_with_limits(
+    generator: Arc<dyn TextGenerator>,
+    addr: &str,
+    limits: ServerLimits,
+    shutdown: ShutdownSignal,
+) -> anyhow::Result<()> {
+    run_server_with_policy(generator, addr, limits, shutdown, None).await
+}
+
+/// Like [`run_server_with_limits`], but with an optional rate limiter.
+///
+/// Pass `Some(Arc::new(RateLimiter::new(...)))` to enable per-client-IP limiting;
+/// `None` (used by [`run_server`]) leaves it disabled.
+pub async fn run_server_with_policy(
+    generator: Arc<dyn TextGenerator>,
+    addr: &str,
+    limits: ServerLimits,
+    shutdown: ShutdownSignal,
+    rate_limiter: Option<Arc<RateLimiter>>,
+) -> anyhow::Result<()> {
+    limits.validate()?;
+    let listener = TcpListener::bind(addr).await?;
+    let bound_addr = listener.local_addr()?;
+    let state = build_state(generator, limits, shutdown.clone(), rate_limiter);
+    spawn_limiter_cleanup(&state, &shutdown);
+
+    tracing::info!("novium-virt-serve listening on http://{}", bound_addr);
+    serve_loop(listener, state, shutdown).await
 }
 
 /// Bind `addr` and serve requests until the process is stopped. Each accepted
 /// connection is spawned onto the Tokio runtime so requests run concurrently.
 pub async fn run_server(generator: Arc<dyn TextGenerator>, addr: &str) -> anyhow::Result<()> {
+    run_server_with_limits(generator, addr, ServerLimits::default(), ShutdownSignal::new()).await
+}
+
+/// A running server, returned by [`spawn_server`].
+pub struct ServerHandle {
+    /// The actual locally bound address (useful when port `0` was requested).
+    pub addr: SocketAddr,
+    /// Trigger this to stop the server's accept loop gracefully.
+    pub shutdown: ShutdownSignal,
+}
+
+/// Bind a server and run its accept loop on the current Tokio runtime.
+///
+/// Returns the bound address and a shutdown handle, which makes this suitable
+/// for tests and for embedding the HTTP layer in a larger application.
+pub async fn spawn_server(
+    generator: Arc<dyn TextGenerator>,
+    addr: &str,
+    limits: ServerLimits,
+) -> anyhow::Result<ServerHandle> {
+    spawn_server_with_policy(generator, addr, limits, None).await
+}
+
+/// Like [`spawn_server`], but with an optional rate limiter.
+pub async fn spawn_server_with_policy(
+    generator: Arc<dyn TextGenerator>,
+    addr: &str,
+    limits: ServerLimits,
+    rate_limiter: Option<Arc<RateLimiter>>,
+) -> anyhow::Result<ServerHandle> {
+    limits.validate()?;
     let listener = TcpListener::bind(addr).await?;
-    let state = Arc::new(AppState {
-        generator,
-        metrics: Arc::new(Metrics::default()),
-        next_id: AtomicU64::new(1),
+    let bound_addr = listener.local_addr()?;
+    let shutdown = ShutdownSignal::new();
+    let state = build_state(generator, limits, shutdown.clone(), rate_limiter);
+    spawn_limiter_cleanup(&state, &shutdown);
+
+    let loop_shutdown = shutdown.clone();
+    tokio::spawn(async move {
+        if let Err(err) = serve_loop(listener, state, loop_shutdown).await {
+            tracing::error!("server accept loop failed: {:#}", err);
+        }
     });
 
-    tracing::info!("novium-virt-serve listening on http://{}", addr);
-    loop {
-        let (socket, peer) = listener.accept().await?;
-        let state = Arc::clone(&state);
-        tokio::spawn(async move {
-            if let Err(err) = http::handle_connection(socket, state).await {
-                tracing::warn!("connection from {} failed: {:#}", peer, err);
-            }
-        });
-    }
+    Ok(ServerHandle { addr: bound_addr, shutdown })
 }
 
 // ---------------------------------------------------------------------------
@@ -481,6 +641,8 @@ pub struct ApiError {
     #[serde(rename = "type")]
     pub r#type: String,
     pub code: Option<String>,
+    /// Correlates the error with the `X-Request-Id` response header.
+    pub request_id: String,
 }
 
 impl ApiError {
@@ -489,13 +651,20 @@ impl ApiError {
         error_type: impl Into<String>,
         code: Option<String>,
     ) -> Self {
-        Self { message: message.into(), r#type: error_type.into(), code }
+        Self {
+            message: message.into(),
+            r#type: error_type.into(),
+            code,
+            request_id: next_request_id(),
+        }
     }
 
     /// Build an error with the conventional OpenAI `type` for an HTTP status.
     pub fn for_status(status: u16, message: impl Into<String>) -> Self {
         let kind = match status {
-            400 | 404 | 405 => "invalid_request_error",
+            400 | 404 | 405 | 408 | 413 | 431 => "invalid_request_error",
+            429 => "rate_limit_error",
+            503 => "server_error",
             500 => "server_error",
             _ => "server_error",
         };

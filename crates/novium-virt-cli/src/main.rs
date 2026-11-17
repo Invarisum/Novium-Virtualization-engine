@@ -1,5 +1,6 @@
 //! `nve` CLI: mesh demo, generation, and OpenAI-compatible serving.
 use anyhow::{anyhow, Result};
+use novium_virt_core::edge::EdgeProfile;
 use novium_virt_core::{Affinity, Arch, DeviceMesh, DeviceSpec, PhaseSpec, Workload};
 use novium_virt_llm::model::gguf::TokenizerSpec;
 use novium_virt_llm::model::Model;
@@ -43,7 +44,7 @@ fn arg(args: &[String], flag: &str, default: &str) -> String {
         .unwrap_or_else(|| default.to_string())
 }
 
-fn load_engine(path: &str, tiered: bool, ram_mb: u64) -> Result<InferenceEngine> {
+fn load_engine(path: &str, tiered: bool, ram_mb: u64, edge: Option<EdgeProfile>) -> Result<InferenceEngine> {
     let model = if tiered {
         Model::open_tiered(path, ram_mb.saturating_mul(1 << 20), 2)?
     } else {
@@ -56,7 +57,16 @@ fn load_engine(path: &str, tiered: bool, ram_mb: u64) -> Result<InferenceEngine>
             vec![0.0; model.config().vocab_size], 0, 1,
         ),
     };
-    Ok(InferenceEngine::new(model, tokenizer, 4096, 0))
+    let (kv_blocks, kv_block_bytes) = match &edge {
+        Some(p) => (p.kv_blocks, p.kv_block_bytes),
+        None => (4096, 0),
+    };
+    let mut engine = InferenceEngine::new(model, tokenizer, kv_blocks, kv_block_bytes);
+    if let Some(p) = edge {
+        engine.tensor_parallel = p.tensor_parallel;
+        engine.set_kv_quantized(p.quantize_kv)?;
+    }
+    Ok(engine)
 }
 
 #[tokio::main]
@@ -76,6 +86,10 @@ async fn main() -> Result<()> {
                 println!("{:<24} {:<4} {:?} mem={} bytes", info.device_name, kind,
                     info.backend_type, info.total_memory);
             }
+        }
+        "info" => {
+            println!("{}", novium_virt_build_info::display());
+            println!("{:#?}", novium_virt_build_info::BUILD_INFO);
         }
         "compile" => {
             // NVE-unique: compile a plain workload TOML into a costed slice DAG.
@@ -103,9 +117,12 @@ async fn main() -> Result<()> {
             if model_path.is_empty() { return Err(anyhow!("--model <file.gguf> required")); }
             let prompt = arg(&args, "--prompt", "Hello");
             let max_tokens: usize = arg(&args, "--max-tokens", "64").parse()?;
+            let edge = if args.iter().any(|a| a == "--edge") { Some(EdgeProfile::default()) } else { None };
             let mut engine = load_engine(&model_path, args.iter().any(|a| a == "--tiered"),
-                arg(&args, "--ram-cache-mb", "2048").parse()?)?;
-            engine.tensor_parallel = arg(&args, "--tensor-parallel", "1").parse()?;
+                arg(&args, "--ram-cache-mb", "2048").parse()?, edge)?;
+            if !args.iter().any(|a| a == "--edge") {
+                engine.tensor_parallel = arg(&args, "--tensor-parallel", "1").parse()?;
+            }
             if args.iter().any(|a| a == "--kv-quant") { engine.set_kv_quantized(true)?; }
             if args.iter().any(|a| a == "--gpu-attention") { engine.enable_gpu_attention(); }
             if args.iter().any(|a| a == "--fused-qkv") { engine.set_fused_qkv(true); }
@@ -113,7 +130,7 @@ async fn main() -> Result<()> {
             if draft_path.is_empty() {
                 println!("{}", engine.generate(&prompt, max_tokens)?);
             } else {
-                let mut draft = load_engine(&draft_path, false, 2048)?;
+                let mut draft = load_engine(&draft_path, false, 2048, None)?;
                 let tokens = engine.tokenizer.encode(&prompt);
                 let cfg = SpeculativeConfig { max_tokens, ..SpeculativeConfig::default() };
                 let out = engine.speculative_decode(&mut draft, &tokens, &cfg)?;
@@ -124,16 +141,21 @@ async fn main() -> Result<()> {
             let model_path = arg(&args, "--model", "");
             if model_path.is_empty() { return Err(anyhow!("--model <file.gguf> required")); }
             let addr = arg(&args, "--addr", "127.0.0.1:8080");
-            let max_batch: usize = arg(&args, "--max-batch", "32").parse()?;
+            let mut max_batch: usize = arg(&args, "--max-batch", "32").parse()?;
+            let edge = if args.iter().any(|a| a == "--edge") { Some(EdgeProfile::default()) } else { None };
+            if let Some(p) = &edge { max_batch = max_batch.min(p.max_batch); }
             let mut engine = load_engine(&model_path, args.iter().any(|a| a == "--tiered"),
-                arg(&args, "--ram-cache-mb", "2048").parse()?)?;
-            engine.tensor_parallel = arg(&args, "--tensor-parallel", "1").parse()?;
+                arg(&args, "--ram-cache-mb", "2048").parse()?, edge.clone())?;
+            if edge.is_none() {
+                engine.tensor_parallel = arg(&args, "--tensor-parallel", "1").parse()?;
+            }
             engine.start_cluster()?;
             if args.iter().any(|a| a == "--kv-quant") { engine.set_kv_quantized(true)?; }
             if args.iter().any(|a| a == "--gpu-attention") { engine.enable_gpu_attention(); }
             if args.iter().any(|a| a == "--fused-qkv") { engine.set_fused_qkv(true); }
+            let chunk_size = edge.as_ref().map_or(512, |p| p.chunk_size);
             let batch = Arc::new(BatchEngine::new(engine, BatchConfig {
-                max_batch, chunk_size: 512, max_wait_ms: 4, ..BatchConfig::default()
+                max_batch, chunk_size, max_wait_ms: 4, ..BatchConfig::default()
             }));
             batch.clone().run_loop();
             tracing::info!(%addr, max_batch, "OpenAI-compatible API listening");

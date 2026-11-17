@@ -1,4 +1,8 @@
 //! Core types: heterogeneous device mesh, memory-bandwidth fabric, workload IR.
+
+pub mod edge;
+pub use edge::{estimate_kv_bytes, fits_in_memory, EdgeProfile, EdgeTier};
+
 use serde::{Deserialize, Serialize};
 
 /// ISA / accelerator class of one physical node.

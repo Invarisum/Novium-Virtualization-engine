@@ -154,6 +154,18 @@ cargo run -p novium-virt-cli -- serve --model big.gguf --tiered --ram-cache-mb 4
 - **Deterministic mode**: `SamplingParams::deterministic(seed)` for reproducible
   greedy runs and ordered reductions.
 
+### Edge and production readiness
+
+- `EdgeProfile` / `EdgeTier` derive conservative KV, batch, thread, chunk and
+  power budgets from device RAM/TFLOPS/bandwidth; `nve generate|serve --edge`
+  applies them automatically.
+- Git provenance is embedded at build time (`novium-virt-build-info`);
+  `nve info` prints SHA/branch/dirty/timestamp, and `/build` exposes the same
+  JSON from the server.
+- Production HTTP hardening: body/token limits, 413/429 envelopes, read/write
+  timeouts, connection caps, graceful shutdown (`/ready`, `/shutdown`),
+  per-client rate limiting, request IDs and `X-Request-Id` headers.
+
 ### NVE-only features
 
 - **Shared context fabric** (`novium-context-fabric`): named KV contexts that

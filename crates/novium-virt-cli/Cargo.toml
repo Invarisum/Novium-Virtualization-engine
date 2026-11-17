@@ -15,6 +15,7 @@ novium-virt-kernel.workspace = true
 novium-virt-llm.workspace = true
 novium-virt-gpu.workspace = true
 novium-slice-compiler.workspace = true
+novium-virt-build-info.workspace = true
 novium-virt-serve.workspace = true
 anyhow.workspace = true
 tokio.workspace = true
