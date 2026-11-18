@@ -7,6 +7,7 @@ pub mod decode_opt;
 pub mod disaggregated;
 pub mod expert_parallel;
 pub mod experts;
+pub mod fusion;
 pub mod gpu_attention;
 pub mod lora;
 pub mod pipeline;
@@ -70,6 +71,8 @@ pub struct InferenceEngine {
     pub gpu_attention: Option<gpu_attention::GpuAttentionBridge>,
     /// Fuse Q/K/V projections into one GEMM (dequantized weights).
     pub fused_qkv: bool,
+    /// Fuse RMSNorm into projection matvecs (dequantized weights).
+    pub fusion_enabled: bool,
     /// Sparse MoE expert-parallel configuration (None = dense/local routing).
     pub expert_parallel: Option<expert_parallel::ExpertParallelConfig>,
 }
@@ -255,6 +258,7 @@ impl InferenceEngine {
             cluster: None,
             gpu_attention: None,
             fused_qkv: false,
+            fusion_enabled: false,
             expert_parallel: None,
         }
     }
@@ -586,7 +590,31 @@ impl InferenceEngine {
             };
             let norm = self.norm_weight(&layer_name("attn_norm.weight"), dim);
             let xn = rms_norm(&x, &norm, eps);
-            let (q, k, v) = if self.fused_qkv {
+            let (q, k, v) = if self.fusion_enabled {
+                let qw = cached_weight(
+                    &mut self.weight_cache,
+                    &self.model,
+                    &layer_name("attn_q.weight"),
+                )
+                .to_vec();
+                let kw = cached_weight(
+                    &mut self.weight_cache,
+                    &self.model,
+                    &layer_name("attn_k.weight"),
+                )
+                .to_vec();
+                let vw = cached_weight(
+                    &mut self.weight_cache,
+                    &self.model,
+                    &layer_name("attn_v.weight"),
+                )
+                .to_vec();
+                (
+                    fusion::fused_norm_matvec(&x, &norm, &qw, eps, dim, dim),
+                    fusion::fused_norm_matvec(&x, &norm, &kw, eps, dim, kv_dim),
+                    fusion::fused_norm_matvec(&x, &norm, &vw, eps, dim, kv_dim),
+                )
+            } else if self.fused_qkv {
                 let qw = cached_weight(
                     &mut self.weight_cache,
                     &self.model,
@@ -690,6 +718,11 @@ impl InferenceEngine {
         self.fused_qkv = enabled;
     }
 
+    /// Enable fused RMSNorm→projection execution.
+    pub fn set_fusion_enabled(&mut self, enabled: bool) {
+        self.fusion_enabled = enabled;
+    }
+
     /// Try to enable CUDA paged attention; returns true when a device is usable.
     pub fn enable_gpu_attention(&mut self) -> bool {
         if self.gpu_attention.is_none() {
@@ -763,6 +796,17 @@ impl InferenceEngine {
             tracing::warn!("GPU paged attention failed; using CPU fallback");
         }
         attention_from_pages(&q, &kmat, &vmat, &table, &self.attn_cfg, pos)
+    }
+
+    /// Report the fusion opportunities in one transformer layer.
+    pub fn fusion_plan(&self) -> fusion::FusionPlan {
+        let c = self.model.config();
+        fusion::plan_layer(
+            true,
+            c.expert_count > 0,
+            c.embedding_dim,
+            c.intermediate_size,
+        )
     }
 
     /// Join the tensor-parallel cluster described by `NVE_PEERS` / `NVE_RANK`.

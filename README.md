@@ -154,6 +154,14 @@ cargo run -p novium-virt-cli -- serve --model big.gguf --tiered --ram-cache-mb 4
 - **Deterministic mode**: `SamplingParams::deterministic(seed)` for reproducible
   greedy runs and ordered reductions.
 
+### Custom scheduling and fusion
+
+- **Prefill/decode overlap**: `plan_iteration` allocates each tick to decode
+  micro-batches first, then adaptive prefill chunks, so decode always gets a
+  slot — even a very small one — while long prompts are processed.
+- **Dynamic fusion**: `engine::fusion` provides fused RMSNorm→projection and
+  SwiGLU/no-intermediate paths; `--fusion` enables fused norm projections.
+
 ### Model coverage, tooling, and decoding
 
 - `novium-model-registry` maps 27 model families (plus aliases) to

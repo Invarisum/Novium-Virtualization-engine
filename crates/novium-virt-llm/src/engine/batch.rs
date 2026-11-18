@@ -131,6 +131,37 @@ impl Request {
     }
 }
 
+/// Tuning knobs for overlapped prefill/decode scheduling.
+///
+/// Decode is protected from starvation by large prefills: every iteration
+/// emits at least one decode micro-batch, while the remaining token budget
+/// is shared with adaptive prefill chunks.
+#[derive(Debug, Clone)]
+pub struct OverlapConfig {
+    /// Upper bound on the number of decode requests in one micro-batch.
+    pub decode_micro_batch: usize,
+    /// Lower bound for an adaptive prefill chunk.
+    pub prefill_chunk_min: usize,
+    /// Upper bound for an adaptive prefill chunk.
+    pub prefill_chunk_max: usize,
+    /// Tokens reserved each tick for decode (caps decode micro-batches).
+    pub decode_token_reserve: usize,
+    /// Fraction of the remaining budget routed to prefill (0.0..=1.0).
+    pub prefill_share: f64,
+}
+
+impl Default for OverlapConfig {
+    fn default() -> Self {
+        Self {
+            decode_micro_batch: 8,
+            prefill_chunk_min: 64,
+            prefill_chunk_max: 512,
+            decode_token_reserve: 1024,
+            prefill_share: 0.6,
+        }
+    }
+}
+
 pub struct BatchConfig {
     pub max_batch: usize,
     pub chunk_size: usize,
@@ -139,6 +170,8 @@ pub struct BatchConfig {
     pub max_total_tokens: usize,
     /// Maximum prompt tokens prefilled across all requests in one tick.
     pub max_prefill_tokens: usize,
+    /// Overlapped prefill/decode scheduling parameters.
+    pub overlap: OverlapConfig,
 }
 
 impl Default for BatchConfig {
@@ -149,6 +182,7 @@ impl Default for BatchConfig {
             max_wait_ms: 4,
             max_total_tokens: 1 << 20,
             max_prefill_tokens: 8192,
+            overlap: OverlapConfig::default(),
         }
     }
 }
@@ -187,6 +221,117 @@ fn sort_waiting(waiting: &mut VecDeque<Request>) {
     let mut items: Vec<Request> = std::mem::take(waiting).into_iter().collect();
     items.sort_by(|a, b| admission_cmp((a.priority, a.arrival), (b.priority, b.arrival)));
     *waiting = items.into_iter().collect();
+}
+
+/// The deterministic schedule for a single [`BatchEngine::tick`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TickPlan {
+    /// Per-chunk prefill token budgets, in execution order. Their sum is
+    /// always <= the budget handed to [`plan_iteration`].
+    pub prefill_chunks: Vec<usize>,
+    /// Request counts for each decode micro-batch, in execution order.
+    pub decode_micro_batches: Vec<usize>,
+}
+
+/// Append prefill chunks that cover at most `budget` tokens (and at most
+/// `remaining`), with an adaptive chunk size clamped to the configured
+/// `[prefill_chunk_min, prefill_chunk_max]` range. `prefill_share` scales the
+/// chunk target, so a smaller share yields smaller, more frequent chunks.
+fn push_prefill_chunks(out: &mut Vec<usize>, remaining: usize, budget: usize, cfg: &OverlapConfig) {
+    if remaining == 0 || budget == 0 {
+        return;
+    }
+    let min_chunk = cfg.prefill_chunk_min.max(1);
+    let max_chunk = cfg.prefill_chunk_max.max(min_chunk);
+    let share = cfg.prefill_share.clamp(0.0, 1.0);
+    let target = (budget as f64 * share) as usize;
+    let chunk = target.clamp(min_chunk, max_chunk).max(1);
+
+    let mut left = remaining.min(budget);
+    while left > 0 {
+        if left <= max_chunk {
+            // Avoid a tiny trailing chunk by folding it into the previous
+            // chunk when that stays within the configured maximum.
+            if left < min_chunk {
+                if let Some(last) = out.last_mut() {
+                    if last.saturating_add(left) <= max_chunk {
+                        *last += left;
+                        break;
+                    }
+                }
+            }
+            out.push(left);
+            break;
+        }
+        out.push(chunk);
+        left -= chunk;
+    }
+}
+
+/// Pure, deterministic planner for one scheduler iteration.
+///
+/// * When `decode_ready > 0` at least one decode micro-batch is always emitted
+///   (protected decode latency). Its size is
+///   `min(decode_ready, decode_micro_batch)`, shrunk to fit
+///   `decode_token_reserve` but never below a single request — this is the
+///   "decode runs even smaller" behaviour when the budget is tight.
+/// * The rest of the `budget` is split by `prefill_share`: one part funds
+///   adaptive prefill chunks, the other funds further decode micro-batches
+///   (which are additionally capped by the remaining decode token reserve).
+///
+/// The function has no side effects and is safe to unit-test in isolation.
+pub fn plan_iteration(
+    prefill_remaining: usize,
+    decode_ready: usize,
+    cfg: &OverlapConfig,
+    budget: usize,
+) -> TickPlan {
+    let mut plan = TickPlan {
+        prefill_chunks: Vec::new(),
+        decode_micro_batches: Vec::new(),
+    };
+    let micro = cfg.decode_micro_batch.max(1);
+    let reserve = cfg.decode_token_reserve;
+    let share = cfg.prefill_share.clamp(0.0, 1.0);
+
+    if decode_ready == 0 {
+        // No decode work: the entire budget may go to prefill.
+        push_prefill_chunks(&mut plan.prefill_chunks, prefill_remaining, budget, cfg);
+        return plan;
+    }
+
+    // 1) Protected first decode micro-batch: always at least one request.
+    let first = decode_ready.min(micro).min(reserve.max(1)).max(1);
+    plan.decode_micro_batches.push(first);
+
+    // 2) Split what is left between prefill and additional decode.
+    let remaining = budget.saturating_sub(first);
+    let prefill_budget = (remaining as f64 * share) as usize;
+    let mut decode_extra = remaining
+        .saturating_sub(prefill_budget)
+        .min(reserve.saturating_sub(first));
+
+    // 3) Additional decode micro-batches from the decode side of the split.
+    let mut left = decode_ready - first;
+    while left > 0 && decode_extra > 0 {
+        let n = left.min(micro).min(decode_extra);
+        if n == 0 {
+            break;
+        }
+        plan.decode_micro_batches.push(n);
+        left -= n;
+        decode_extra -= n;
+    }
+
+    // 4) Adaptive prefill chunks from the prefill side of the split.
+    push_prefill_chunks(
+        &mut plan.prefill_chunks,
+        prefill_remaining,
+        prefill_budget,
+        cfg,
+    );
+
+    plan
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -367,7 +512,6 @@ impl BatchEngine {
     /// One scheduler iteration. Returns number of tokens processed.
     pub fn tick(&self) -> Result<usize> {
         let max_batch = self.config.max_batch.max(1);
-        let chunk = self.config.chunk_size.max(1);
         let max_total = self.config.max_total_tokens as u64;
         let prefill_cap = self.config.max_prefill_tokens.max(1);
         let mut guard = self.inner.lock().unwrap();
@@ -444,95 +588,88 @@ impl BatchEngine {
         }
 
         let mut produced = 0usize;
-        let mut decode_items: Vec<(u64, DecodeItem)> = Vec::new();
-        let mut prefill_left = prefill_cap;
-        let ids: Vec<u64> = running.keys().copied().collect();
-        for id in ids {
-            let req = running.get_mut(&id).unwrap();
+        let budget = prefill_cap;
+
+        // Snapshot the work available this tick. Decode-ready requests are
+        // ordered by priority then arrival so the most important ones decode
+        // first; request ids are sorted for deterministic execution.
+        let mut ids: Vec<u64> = running.keys().copied().collect();
+        ids.sort_unstable();
+        let mut prefill_remaining = 0usize;
+        let mut decode_ready: Vec<(u64, Priority, u64)> = Vec::new();
+        for &id in &ids {
+            let req = running.get(&id).unwrap();
             match req.phase {
                 Phase::Prefill { next } if next < req.input.len() => {
-                    if prefill_left == 0 {
-                        continue;
-                    }
-                    let end = (next + chunk.min(prefill_left)).min(req.input.len());
-                    let hidden = engine.prefill_chunk(&req.input[next..end], next, req.id)?;
-                    req.hidden = hidden;
-                    req.pos = end;
-                    req.phase = Phase::Prefill { next: end };
-                    let took = end - next;
-                    stats.prefill_tokens += took as u64;
-                    prefill_left -= took;
-                    produced += took;
+                    prefill_remaining += req.input.len() - next;
                 }
-                Phase::Prefill { .. } => {
-                    // Prefill complete: cache the prefix, sample the next token.
-                    if req.input.len() == req.tokens.len() {
-                        let hash = PagedKvStore::hash_tokens(&req.tokens);
-                        let layers = engine.model.config().num_layers;
-                        for layer in 0..layers {
-                            let blocks = engine
-                                .kv_store
-                                .tables
-                                .get(&(req.id, layer))
-                                .map(|t| t.blocks.clone())
-                                .unwrap_or_default();
-                            if !blocks.is_empty() {
-                                engine.kv_store.cache_prefix(hash, layer, blocks)?;
-                            }
-                        }
-                    }
-                    let mut logits = engine.logits(&req.hidden);
-                    engine.mask_logits(&mut logits);
-                    crate::graph::softmax(&mut logits);
-                    req.last =
-                        crate::sampling::sample(&logits, &req.params, &mut engine.rng, &req.input)
-                            as u32;
-                    engine.guided_advance(req.last);
-                    req.generated.push(req.last);
-                    req.input.push(req.last);
-                    req.phase = Phase::Decode {
-                        pos: req.input.len() - 1,
-                    };
-                    let text = engine.tokenizer.decode_piece(&[], &req.generated);
-                    let stopped = req.observe(&text);
-                    let _ = req.tx.send(StreamEvent {
-                        text,
-                        finish: false,
-                        tokens: 1,
-                        logprob: None,
-                    });
-                    if stopped {
-                        req.phase = Phase::Done;
-                    }
-                    produced += 1;
+                Phase::Decode { .. } if req.generated.len() < req.max_tokens => {
+                    decode_ready.push((id, req.priority, req.arrival));
                 }
-                Phase::Decode { pos } => {
-                    if req.generated.len() >= req.max_tokens {
-                        req.phase = Phase::Done;
-                        continue;
-                    }
-                    decode_items.push((
-                        req.id,
-                        DecodeItem {
-                            req_id: req.id,
-                            token: req.last,
-                            pos,
-                            params: req.params.clone(),
-                            history: req.input.clone(),
-                        },
-                    ));
-                }
-                Phase::Done => {}
+                _ => {}
             }
         }
+        decode_ready.sort_by(|a, b| b.1.cmp(&a.1).then(a.2.cmp(&b.2)));
+        let plan = plan_iteration(
+            prefill_remaining,
+            decode_ready.len(),
+            &self.config.overlap,
+            budget,
+        );
 
-        if !decode_items.is_empty() {
+        // --- Decode micro-batches FIRST: protect decode latency --------------
+        let mut cursor = 0usize;
+        for &size in &plan.decode_micro_batches {
+            if cursor >= decode_ready.len() {
+                break;
+            }
+            let take = size.min(decode_ready.len() - cursor);
+            let mut pairs: Vec<(u64, DecodeItem)> = Vec::with_capacity(take);
+            for &(id, _, _) in &decode_ready[cursor..cursor + take] {
+                if let Some(req) = running.get(&id) {
+                    if let Phase::Decode { pos } = req.phase {
+                        pairs.push((
+                            id,
+                            DecodeItem {
+                                req_id: id,
+                                token: req.last,
+                                pos,
+                                params: req.params.clone(),
+                                history: req.input.clone(),
+                            },
+                        ));
+                    }
+                }
+            }
+            cursor += take;
+            if pairs.is_empty() {
+                continue;
+            }
+
             stats.batches += 1;
-            let mut items: Vec<DecodeItem> =
-                decode_items.iter().map(|(_, it)| it.clone()).collect();
-            let next_tokens = engine.decode_batch(&mut items)?;
-            for ((id, _), next) in decode_items.iter().zip(next_tokens) {
-                let req = running.get_mut(id).unwrap();
+            let mut items: Vec<DecodeItem> = pairs.iter().map(|(_, it)| it.clone()).collect();
+            let next_tokens = match engine.decode_batch(&mut items) {
+                Ok(v) => v,
+                Err(e) => {
+                    // A failed micro-batch must not kill the scheduler. Its
+                    // requests simply stay decode-ready for the next tick.
+                    tracing::warn!(
+                        error = %e,
+                        count = pairs.len(),
+                        "decode micro-batch failed; leaving requests for the next tick"
+                    );
+                    continue;
+                }
+            };
+            for ((id, _), next) in pairs.iter().zip(next_tokens.iter()) {
+                let req = match running.get_mut(id) {
+                    Some(r) => r,
+                    None => continue,
+                };
+                if !matches!(req.phase, Phase::Decode { .. }) {
+                    continue;
+                }
+                let next = *next;
                 req.last = next;
                 req.generated.push(next);
                 req.input.push(next);
@@ -556,6 +693,93 @@ impl BatchEngine {
                     || engine.tokenizer.is_special(next)
                 {
                     req.phase = Phase::Done;
+                }
+            }
+            // If decode_batch returned fewer tokens than requested, the
+            // unmatched requests keep their phase and decode again next tick.
+        }
+
+        // --- Prefill chunks: overlap with the decode work just performed -----
+        let mut chunks = plan.prefill_chunks.into_iter();
+        for &id in &ids {
+            let req = match running.get_mut(&id) {
+                Some(r) => r,
+                None => continue,
+            };
+            let next = match req.phase {
+                Phase::Prefill { next } => next,
+                _ => continue,
+            };
+            if next >= req.input.len() {
+                // Prefill complete: cache the prefix, sample the next token.
+                if req.input.len() == req.tokens.len() {
+                    let hash = PagedKvStore::hash_tokens(&req.tokens);
+                    let layers = engine.model.config().num_layers;
+                    for layer in 0..layers {
+                        let blocks = engine
+                            .kv_store
+                            .tables
+                            .get(&(req.id, layer))
+                            .map(|t| t.blocks.clone())
+                            .unwrap_or_default();
+                        if !blocks.is_empty() {
+                            engine.kv_store.cache_prefix(hash, layer, blocks)?;
+                        }
+                    }
+                }
+                let mut logits = engine.logits(&req.hidden);
+                engine.mask_logits(&mut logits);
+                crate::graph::softmax(&mut logits);
+                req.last =
+                    crate::sampling::sample(&logits, &req.params, &mut engine.rng, &req.input)
+                        as u32;
+                engine.guided_advance(req.last);
+                req.generated.push(req.last);
+                req.input.push(req.last);
+                req.phase = Phase::Decode {
+                    pos: req.input.len() - 1,
+                };
+                let text = engine.tokenizer.decode_piece(&[], &req.generated);
+                let stopped = req.observe(&text);
+                let _ = req.tx.send(StreamEvent {
+                    text,
+                    finish: false,
+                    tokens: 1,
+                    logprob: None,
+                });
+                if stopped {
+                    req.phase = Phase::Done;
+                }
+                produced += 1;
+                continue;
+            }
+
+            // Still prefilling: consume as many planned chunks as needed to
+            // finish this request (or until the plan is exhausted).
+            loop {
+                let Some(chunk) = chunks.next() else { break };
+                let chunk = chunk.max(1);
+                let req = match running.get_mut(&id) {
+                    Some(r) => r,
+                    None => break,
+                };
+                let next = match req.phase {
+                    Phase::Prefill { next } => next,
+                    _ => break,
+                };
+                if next >= req.input.len() {
+                    break;
+                }
+                let end = (next + chunk).min(req.input.len());
+                let hidden = engine.prefill_chunk(&req.input[next..end], next, req.id)?;
+                req.hidden = hidden;
+                req.pos = end;
+                req.phase = Phase::Prefill { next: end };
+                let took = end - next;
+                stats.prefill_tokens += took as u64;
+                produced += took;
+                if end >= req.input.len() {
+                    break;
                 }
             }
         }
@@ -731,5 +955,104 @@ mod tests {
             cancel_location(99, &waiting, &running),
             CancelLocation::Missing
         );
+    }
+
+    // --- plan_iteration -----------------------------------------------------
+
+    #[test]
+    fn decode_always_gets_a_slot_even_when_budget_is_tight() {
+        let cfg = OverlapConfig::default();
+        // Zero budget: decode still runs, prefill cannot.
+        let plan = plan_iteration(1_000, 10, &cfg, 0);
+        assert_eq!(plan.decode_micro_batches[0], 8.min(10).min(1024).max(1));
+        assert!(plan.prefill_chunks.is_empty());
+
+        // Reserve smaller than the micro-batch: shrink the first batch to fit.
+        let tight = OverlapConfig {
+            decode_token_reserve: 2,
+            ..OverlapConfig::default()
+        };
+        let plan = plan_iteration(1_000, 10, &tight, 1_000);
+        assert_eq!(plan.decode_micro_batches[0], 2);
+
+        // A zero reserve still emits a single decode request.
+        let zero = OverlapConfig {
+            decode_token_reserve: 0,
+            ..OverlapConfig::default()
+        };
+        let plan = plan_iteration(1_000, 10, &zero, 1_000);
+        assert_eq!(plan.decode_micro_batches[0], 1);
+    }
+
+    #[test]
+    fn prefill_chunks_are_clamped_to_configured_range() {
+        let cfg = OverlapConfig::default(); // min 64, max 512, share 0.6
+
+        // Large budget: chunks saturate the configured maximum.
+        let plan = plan_iteration(100_000, 0, &cfg, 100_000);
+        assert!(!plan.prefill_chunks.is_empty());
+        assert_eq!(plan.prefill_chunks[0], 512);
+        assert!(plan.prefill_chunks.iter().all(|&n| n <= 512));
+
+        // A tiny share drives the adaptive target below the minimum, so the
+        // first chunk is clamped up to prefill_chunk_min.
+        let tiny_share = OverlapConfig {
+            prefill_share: 0.0001,
+            prefill_chunk_min: 128,
+            prefill_chunk_max: 512,
+            ..OverlapConfig::default()
+        };
+        let plan = plan_iteration(10_000, 0, &tiny_share, 10_000);
+        assert_eq!(plan.prefill_chunks[0], 128);
+        assert!(plan
+            .prefill_chunks
+            .iter()
+            .all(|&n| (128..=512).contains(&n)));
+
+        // Prefill never consumes more than the budget.
+        let plan = plan_iteration(10_000, 4, &cfg, 5_000);
+        assert!(plan.prefill_chunks.iter().sum::<usize>() <= 5_000);
+    }
+
+    #[test]
+    fn budget_is_split_between_prefill_and_decode() {
+        let cfg = OverlapConfig::default();
+        let budget = 10_000;
+        let plan = plan_iteration(100_000, 100, &cfg, budget);
+
+        let prefill_sum: usize = plan.prefill_chunks.iter().sum();
+        let decode_sum: usize = plan.decode_micro_batches.iter().sum();
+        assert_eq!(decode_sum, 100); // every decode-ready request is served
+        assert!(prefill_sum <= budget);
+
+        // prefill_share of the budget left after the protected first decode
+        // micro-batch is routed to prefill.
+        let remaining = budget - plan.decode_micro_batches[0];
+        let expected_prefill = (remaining as f64 * cfg.prefill_share) as usize;
+        assert_eq!(prefill_sum, expected_prefill);
+    }
+
+    #[test]
+    fn zero_prefill_routes_only_to_decode() {
+        let cfg = OverlapConfig::default();
+        let plan = plan_iteration(0, 5, &cfg, 1_000);
+        assert!(plan.prefill_chunks.is_empty());
+        assert_eq!(plan.decode_micro_batches, vec![5]);
+
+        let plan = plan_iteration(0, 0, &cfg, 1_000);
+        assert!(plan.prefill_chunks.is_empty());
+        assert!(plan.decode_micro_batches.is_empty());
+    }
+
+    #[test]
+    fn many_decode_requests_split_into_micro_batches() {
+        let cfg = OverlapConfig {
+            decode_micro_batch: 4,
+            decode_token_reserve: 100,
+            ..OverlapConfig::default()
+        };
+        let plan = plan_iteration(0, 10, &cfg, 1_000);
+        assert_eq!(plan.decode_micro_batches, vec![4, 4, 2]);
+        assert_eq!(plan.decode_micro_batches.iter().sum::<usize>(), 10);
     }
 }

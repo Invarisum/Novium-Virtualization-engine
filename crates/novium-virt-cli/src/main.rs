@@ -222,6 +222,9 @@ async fn main() -> Result<()> {
             if args.iter().any(|a| a == "--fused-qkv") {
                 engine.set_fused_qkv(true);
             }
+            if args.iter().any(|a| a == "--fusion") {
+                engine.set_fusion_enabled(true);
+            }
             let draft_path = arg(&args, "--draft", "");
             if draft_path.is_empty() {
                 println!("{}", engine.generate(&prompt, max_tokens)?);
@@ -269,6 +272,9 @@ async fn main() -> Result<()> {
             }
             if args.iter().any(|a| a == "--fused-qkv") {
                 engine.set_fused_qkv(true);
+            }
+            if args.iter().any(|a| a == "--fusion") {
+                engine.set_fusion_enabled(true);
             }
             let chunk_size = edge.as_ref().map_or(512, |p| p.chunk_size);
             let batch = Arc::new(BatchEngine::new(
