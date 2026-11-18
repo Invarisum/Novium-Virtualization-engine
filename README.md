@@ -154,6 +154,17 @@ cargo run -p novium-virt-cli -- serve --model big.gguf --tiered --ram-cache-mb 4
 - **Deterministic mode**: `SamplingParams::deterministic(seed)` for reproducible
   greedy runs and ordered reductions.
 
+### Memory & latency optimizations
+
+- No per-token weight copies in the decode hot path: packed weights are
+  borrowed from the cache, and Q/K/V pages are gathered once per layer.
+- Top-k/top-p sampling uses a bounded min-heap — O(V log k) instead of
+  O(V log V) over 128k vocabularies, with bit-identical results.
+- KV blocks are allocated lazily on first write and their buffers are reclaimed
+  on free — a 4096×256 KiB pool now starts at ~0 bytes instead of 1 GiB.
+- `novium-nano` adds optional Q8_0 KV (≈3.8× smaller), an 8-entry dequantized
+  row cache, and reduced fixed scratch capacities.
+
 ### Bare-metal / WASM backend
 
 `novium-nano` is a genuine `#![no_std]`, allocation-free fixed-shape GGUF

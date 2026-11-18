@@ -177,10 +177,26 @@ pub struct Block {
 }
 
 impl Block {
-    fn new(size: usize) -> Self {
+    fn new(_size: usize) -> Self {
+        // Blocks start completely unallocated. The pool owns the logical
+        // `block_size`; storage is materialized lazily on first mutable
+        // access via `ensure_capacity`.
         Self {
-            data: vec![0u8; size],
+            data: Vec::new(),
             ref_count: 1,
+        }
+    }
+
+    /// Materialize the block's backing storage on first write.
+    ///
+    /// A fresh (or freshly freed) block has an empty buffer, so we resize it
+    /// to `size` zero bytes the first time a mutable reference is handed out.
+    /// Blocks that already hold data (raw bytes or packed Q8_0) are left
+    /// untouched, so quantization's shorter buffers are never expanded back
+    /// to the full logical size.
+    fn ensure_capacity(&mut self, size: usize) {
+        if self.data.is_empty() {
+            self.data.resize(size, 0);
         }
     }
 }
@@ -222,6 +238,12 @@ impl BlockPool {
         }
         block.ref_count -= 1;
         if block.ref_count == 0 {
+            // Reclaim the backing storage so it can be reused by a later
+            // allocation. `shrink_to_fit` trades a reallocation on free for
+            // actually returning the memory (a plain `clear()` would retain
+            // the capacity and defeat the lazy-allocation savings).
+            block.data.clear();
+            block.data.shrink_to_fit();
             self.free_list.push(idx);
         }
         Ok(())
@@ -254,11 +276,26 @@ impl BlockPool {
     }
 
     pub fn get_mut(&mut self, idx: usize) -> Option<&mut Block> {
-        self.blocks.get_mut(idx)
+        let size = self.block_size;
+        self.blocks.get_mut(idx).map(|block| {
+            block.ensure_capacity(size);
+            block
+        })
     }
 
     pub fn block_size(&self) -> usize {
         self.block_size
+    }
+
+    /// Sum of the actual allocated `data` capacities across all blocks.
+    ///
+    /// With lazy allocation this stays near zero until blocks are written and
+    /// drops again when they are freed, exposing the memory savings to callers.
+    pub fn allocated_bytes(&self) -> u64 {
+        self.blocks
+            .iter()
+            .map(|block| block.data.capacity() as u64)
+            .sum()
     }
 
     pub fn total_blocks(&self) -> usize {
@@ -483,6 +520,14 @@ impl PagedKvStore {
 
     pub fn free_count(&self) -> usize {
         self.pool.free_count()
+    }
+
+    /// Actual bytes allocated for block data across the whole pool.
+    ///
+    /// See [`BlockPool::allocated_bytes`]; useful for observing that unused
+    /// blocks consume no backing storage.
+    pub fn allocated_bytes(&self) -> u64 {
+        self.pool.allocated_bytes()
     }
 
     /// Stable FNV-1a hash of a token sequence (prefix-cache key).
@@ -1040,6 +1085,49 @@ mod tests {
             pool.alloc(),
             Err(KvError::PoolExhausted { .. })
         ));
+    }
+
+    #[test]
+    fn test_lazy_block_allocation_reclaims_memory() {
+        // A large pool must not allocate all of its backing storage up front.
+        let mut pool = BlockPool::new(4096, 4096);
+        assert_eq!(pool.total_blocks(), 4096);
+        let initial = pool.allocated_bytes();
+        assert!(
+            initial < 4096,
+            "expected near-zero allocation at construction, got {} bytes",
+            initial
+        );
+
+        // First mutable access materializes exactly one block's storage.
+        let idx = pool.alloc().unwrap();
+        pool.get_mut(idx).unwrap().data[0] = 42;
+        let allocated = pool.allocated_bytes();
+        assert!(
+            allocated >= 4096,
+            "expected at least one block allocated, got {} bytes",
+            allocated
+        );
+        assert!(
+            allocated <= 2 * 4096,
+            "expected roughly one block allocated, got {} bytes",
+            allocated
+        );
+
+        // Freeing the block returns its storage.
+        pool.free(idx).unwrap();
+        let after_free = pool.allocated_bytes();
+        assert!(
+            after_free < allocated,
+            "expected allocation to drop after free: {} vs {}",
+            after_free,
+            allocated
+        );
+        assert!(
+            after_free < 4096,
+            "expected near-zero allocation after free, got {} bytes",
+            after_free
+        );
     }
 
     #[test]

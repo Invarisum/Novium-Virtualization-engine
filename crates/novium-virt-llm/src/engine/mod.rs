@@ -12,7 +12,7 @@ pub mod pipeline;
 pub mod speculative;
 
 use crate::graph::attention::{
-    attention_from_kv, linear_batch, matvec, write_kv, AttentionConfig,
+    attention_from_pages, linear_batch, matvec, write_kv, AttentionConfig,
 };
 use crate::graph::apply_rope;
 use crate::graph::quant_matvec::{quantized_matvec, supports_fast_path};
@@ -277,13 +277,14 @@ impl InferenceEngine {
         }
     }
 
-    fn packed_weight(&mut self, name: &str) -> Option<(GgufTensorType, Vec<u8>)> {
+    fn packed_weight<'a>(&'a mut self, name: &str) -> Option<(GgufTensorType, &'a [u8])> {
         if !self.packed_cache.contains_key(name) {
             let info = self.model.reader().find_tensor(name)?;
             let bytes = self.model.tensor_owned(name)?;
             self.packed_cache.insert(name.to_string(), (info.tensor_type, bytes));
         }
-        self.packed_cache.get(name).cloned()
+        let (typ, bytes) = self.packed_cache.get(name)?;
+        Some((*typ, bytes.as_slice()))
     }
 
     /// Matvec with on-the-fly dequantization when a fast low-bit path exists.
@@ -303,7 +304,7 @@ impl InferenceEngine {
         }
         if let Some((typ, bytes)) = self.packed_weight(name) {
             if supports_fast_path(typ) {
-                return quantized_matvec(input, &bytes, typ, in_dim, out_dim);
+                return quantized_matvec(input, bytes, typ, in_dim, out_dim);
             }
         }
         let w = cached_weight(&mut self.weight_cache, &self.model, name);
@@ -538,26 +539,28 @@ impl InferenceEngine {
         apply_rope(&mut q, self.attn_cfg.head_dim, pos, self.attn_cfg.rope_theta);
         apply_rope(&mut k, self.attn_cfg.head_dim, pos, self.attn_cfg.rope_theta);
         write_kv(&mut self.kv_store, req_id, layer, pos, &self.attn_cfg, &k, v)?;
-        if let Some(bridge) = &self.gpu_attention {
-            let kv_dim = self.attn_cfg.kv_dim();
-            let tokens = pos + 1;
-            let tpb = self.attn_cfg.kv_tokens_per_block.max(1);
-            let mut kmat = vec![0.0f32; tokens * kv_dim];
-            let mut vmat = vec![0.0f32; tokens * kv_dim];
-            for t in 0..tokens {
-                if let Some((kk, vv)) = self.kv_store.get_kv_f32(req_id, layer, t, kv_dim) {
-                    kmat[t * kv_dim..(t + 1) * kv_dim].copy_from_slice(&kk[..kv_dim.min(kk.len())]);
-                    vmat[t * kv_dim..(t + 1) * kv_dim].copy_from_slice(&vv[..kv_dim.min(vv.len())]);
-                }
+        // Gather the KV cache once; both the GPU bridge and the CPU fallback
+        // consume the same pages, so a failed GPU attempt never re-gathers.
+        let kv_dim = self.attn_cfg.kv_dim();
+        let tokens = pos + 1;
+        let tpb = self.attn_cfg.kv_tokens_per_block.max(1);
+        let mut kmat = vec![0.0f32; tokens * kv_dim];
+        let mut vmat = vec![0.0f32; tokens * kv_dim];
+        for t in 0..tokens {
+            if let Some((kk, vv)) = self.kv_store.get_kv_f32(req_id, layer, t, kv_dim) {
+                kmat[t * kv_dim..(t + 1) * kv_dim].copy_from_slice(&kk[..kv_dim.min(kk.len())]);
+                vmat[t * kv_dim..(t + 1) * kv_dim].copy_from_slice(&vv[..kv_dim.min(vv.len())]);
             }
-            let table: Vec<usize> = (0..=(tokens / tpb)).collect();
+        }
+        let table: Vec<usize> = (0..=(tokens / tpb)).collect();
+        if let Some(bridge) = &self.gpu_attention {
             if let Ok(out) = bridge.attention(&q, &kmat, &vmat, &table, tpb, kv_dim,
                 self.attn_cfg.head_dim, self.attn_cfg.num_heads, self.attn_cfg.num_kv_heads, pos) {
                 return Ok(out);
             }
             tracing::warn!("GPU paged attention failed; using CPU fallback");
         }
-        attention_from_kv(&q, &self.kv_store, req_id, layer, pos, &self.attn_cfg)
+        attention_from_pages(&q, &kmat, &vmat, &table, &self.attn_cfg, pos)
     }
 
     /// Join the tensor-parallel cluster described by `NVE_PEERS` / `NVE_RANK`.
@@ -596,24 +599,24 @@ impl InferenceEngine {
         in_dim: usize,
         out_dim: usize,
     ) -> Result<()> {
-        let w = cached_weight(&mut self.weight_cache, &self.model, name).to_vec();
+        let w = cached_weight(&mut self.weight_cache, &self.model, name);
         if w.is_empty() {
             out.fill(0.0);
             return Ok(());
         }
         if let Some(session) = &self.cluster {
             let n = self.tensor_parallel.max(1);
-            let shards = shard_by_columns(&w, in_dim, out_dim, n);
+            let shards = shard_by_columns(w, in_dim, out_dim, n);
             let tp = TensorParallel { shards: n, mode: ShardMode::Columns };
             let y = tp.matmul_distributed(x, &shards, batch, out_dim, session)?;
             out.copy_from_slice(&y[..out.len().min(y.len())]);
         } else if self.tensor_parallel > 1 {
-            let shards = shard_by_rows(&w, in_dim, out_dim, self.tensor_parallel);
+            let shards = shard_by_rows(w, in_dim, out_dim, self.tensor_parallel);
             let tp = TensorParallel { shards: self.tensor_parallel, mode: ShardMode::Rows };
             let y = tp.matmul(x, &shards, batch, out_dim)?;
             out.copy_from_slice(&y);
         } else {
-            linear_batch(x, &w, out, batch, in_dim, out_dim);
+            linear_batch(x, w, out, batch, in_dim, out_dim);
         }
         Ok(())
     }

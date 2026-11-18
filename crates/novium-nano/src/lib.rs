@@ -9,6 +9,17 @@
 //! against the fixed `NANO_MAX_*` capacities at load time, so no allocator is
 //! ever required.
 //!
+//! ## Memory / latency options
+//!
+//! [`NanoEngine::set_kv_quantized`] switches the K/V cache to packed Q8_0,
+//! cutting its footprint ~4x. A tiny direct-mapped scratch cache of
+//! dequantized weight rows avoids repeated dequantization inside matvec
+//! loops; it is invalidated by `reset()`/`load()`. Instance code can read the
+//! active KV footprint via [`KvBytes::kv_bytes`] (dot syntax) or
+//! [`NanoEngine::kv_bytes_active`], while `NanoEngine::kv_bytes()` (the
+//! zero-argument form used by `novium-nano-host`/WASM) keeps reporting the
+//! fixed f32 capacity.
+//!
 //! ## Safety / lifetime contract
 //!
 //! [`NanoEngine::load`] borrows the raw GGUF byte slice and stores raw
@@ -34,7 +45,7 @@ mod loader;
 mod wasm;
 
 pub use engine::NanoEngine;
-pub use engine::{NANO_MAX_DESCS, NANO_MAX_KV, NANO_MAX_SCRATCH, NANO_MAX_WEIGHTS};
+pub use engine::{KvBytes, NANO_MAX_DESCS, NANO_MAX_KV, NANO_MAX_SCRATCH, NANO_MAX_WEIGHTS};
 
 /// Errors returned by the nano engine.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -99,6 +99,36 @@ pub fn apply_attention(
     attention_from_kv(&q, kv_store, req_id, layer, pos, cfg)
 }
 
+/// Multi-head / grouped-query attention over already-gathered K/V pages.
+///
+/// `k_pages` / `v_pages` are dense `[tokens, kv_dim]` row-major buffers and
+/// `table` is the block table expected by the paged kernels. Callers that
+/// already gathered the KV cache (e.g. the GPU bridge) can use this directly
+/// instead of re-gathering through [`attention_from_kv`].
+pub fn attention_from_pages(
+    q: &[f32],
+    k_pages: &[f32],
+    v_pages: &[f32],
+    table: &[usize],
+    cfg: &AttentionConfig,
+    pos: usize,
+) -> Result<Vec<f32>> {
+    let head_dim = cfg.head_dim;
+    let kv_dim = cfg.kv_dim();
+    let tpb = cfg.kv_tokens_per_block.max(1);
+    if cfg.sparse_top_k > 0 {
+        return Ok(novium_virt_kernels::sparse::sparse_attention_decode(
+            q, k_pages, v_pages, table, tpb, kv_dim, head_dim,
+            cfg.num_heads, cfg.num_kv_heads, pos, cfg.sparse_top_k,
+            1.0 / (head_dim as f32).sqrt(),
+        ));
+    }
+    Ok(novium_virt_kernels::paged_attention_decode(
+        q, k_pages, v_pages, table, tpb, kv_dim, head_dim,
+        cfg.num_heads, cfg.num_kv_heads, pos, 1.0 / (head_dim as f32).sqrt(),
+    ))
+}
+
 /// Multi-head / grouped-query attention over cached K/V for positions 0..=pos.
 pub fn attention_from_kv(
     q: &[f32],
@@ -108,7 +138,6 @@ pub fn attention_from_kv(
     pos: usize,
     cfg: &AttentionConfig,
 ) -> Result<Vec<f32>> {
-    let head_dim = cfg.head_dim;
     let kv_dim = cfg.kv_dim();
     let tpb = cfg.kv_tokens_per_block.max(1);
     let tokens = pos + 1;
@@ -121,17 +150,7 @@ pub fn attention_from_kv(
         }
     }
     let table: Vec<usize> = (0..=(tokens / tpb)).collect();
-    if cfg.sparse_top_k > 0 {
-        return Ok(novium_virt_kernels::sparse::sparse_attention_decode(
-            q, &kmat, &vmat, &table, tpb, kv_dim, head_dim,
-            cfg.num_heads, cfg.num_kv_heads, pos, cfg.sparse_top_k,
-            1.0 / (head_dim as f32).sqrt(),
-        ));
-    }
-    Ok(novium_virt_kernels::paged_attention_decode(
-        q, &kmat, &vmat, &table, tpb, kv_dim, head_dim,
-        cfg.num_heads, cfg.num_kv_heads, pos, 1.0 / (head_dim as f32).sqrt(),
-    ))
+    attention_from_pages(q, &kmat, &vmat, &table, cfg, pos)
 }
 
 /// Batched linear op: X[b,in_dim] @ W[out_dim,in_dim]^T -> Y[b,out_dim].

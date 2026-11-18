@@ -10,7 +10,8 @@
 pub mod guided;
 
 use rand::Rng;
-use std::cmp::Ordering;
+use std::cmp::{Ordering, Reverse};
+use std::collections::BinaryHeap;
 
 /// Finite stand-in for `-inf` / `NaN` so all downstream arithmetic stays finite.
 const NEG_SENTINEL: f32 = -1.0e30;
@@ -132,6 +133,67 @@ fn argmax(vals: &[f32], idx: &[usize]) -> usize {
         }
     }
     best
+}
+
+/// Ordering key for bounded top-k selection. "Greater" means a more
+/// desirable candidate: higher logit, and on ties the lower token id. The
+/// tie-break reproduces the stable full-sort semantics this replaces
+/// (the original `candidates` vector is in ascending-id order).
+#[derive(Clone, Copy)]
+struct LogitCandidate {
+    id: usize,
+    logit: f32,
+}
+
+impl PartialEq for LogitCandidate {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other) == Ordering::Equal
+    }
+}
+impl Eq for LogitCandidate {}
+impl PartialOrd for LogitCandidate {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+impl Ord for LogitCandidate {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.logit
+            .partial_cmp(&other.logit)
+            .unwrap_or(Ordering::Equal)
+            .then_with(|| other.id.cmp(&self.id))
+    }
+}
+
+/// Ordering key for bounded logprob selection. Mirrors the full-sort
+/// comparator in [`logprobs`]: higher probability, then higher logprob,
+/// then lower id.
+#[derive(Clone, Copy)]
+struct LogprobCandidate {
+    id: u32,
+    logprob: f32,
+    prob: f32,
+}
+
+impl PartialEq for LogprobCandidate {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other) == Ordering::Equal
+    }
+}
+impl Eq for LogprobCandidate {}
+impl PartialOrd for LogprobCandidate {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+impl Ord for LogprobCandidate {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.prob
+            .partial_cmp(&other.prob)
+            .unwrap_or(Ordering::Equal)
+            .then_with(|| self.logprob.partial_cmp(&other.logprob).unwrap_or(Ordering::Equal))
+            .then_with(|| other.id.cmp(&self.id))
+    }
 }
 
 /// Convenience wrapper: sample without any generation history.
@@ -258,12 +320,33 @@ pub fn sample(
         work[i] = finite(work[i] / temp);
     }
 
-    // 7. top-k (order by logit, which is monotone in probability).
+    // 7. top-k selection (order by logit, which is monotone in probability).
+    //    A strict constraint is resolved with a bounded min-heap so a large
+    //    vocabulary costs O(V log k) instead of O(V log V). With no strict
+    //    constraint (`top_k == 0` or `top_k >= candidates.len()`) the original
+    //    stable full sort is kept unchanged.
     if params.top_k > 0 && candidates.len() > params.top_k {
+        let k = params.top_k;
+        let mut heap: BinaryHeap<Reverse<LogitCandidate>> = BinaryHeap::with_capacity(k);
+        for &i in &candidates {
+            let c = LogitCandidate { id: i, logit: work[i] };
+            if heap.len() < k {
+                heap.push(Reverse(c));
+            } else if let Some(&Reverse(worst)) = heap.peek() {
+                if c > worst {
+                    heap.pop();
+                    heap.push(Reverse(c));
+                }
+            }
+        }
+        let mut selected: Vec<LogitCandidate> = heap.into_iter().map(|Reverse(c)| c).collect();
+        // Descending by logit, ties by ascending id: identical to the stable
+        // full-sort order this path replaces.
+        selected.sort_by(|a, b| b.cmp(a));
+        candidates = selected.into_iter().map(|c| c.id).collect();
+    } else {
         candidates.sort_by(|&a, &b| work[b].partial_cmp(&work[a]).unwrap_or(Ordering::Equal));
-        candidates.truncate(params.top_k);
     }
-    candidates.sort_by(|&a, &b| work[b].partial_cmp(&work[a]).unwrap_or(Ordering::Equal));
     let mut probs = stable_softmax(&work, &candidates);
 
     // 8. top-p (nucleus): keep the shortest prefix reaching `top_p`.
@@ -373,14 +456,31 @@ pub fn logprobs(logits: &[f32], ids: &[u32], top: usize) -> Vec<(u32, f32, f32)>
             }
         })
         .collect();
-    out.sort_by(|a, b| {
-        b.2.partial_cmp(&a.2)
-            .unwrap_or(Ordering::Equal)
-            .then_with(|| b.1.partial_cmp(&a.1).unwrap_or(Ordering::Equal))
-            .then_with(|| a.0.cmp(&b.0))
-    });
     if top > 0 && out.len() > top {
-        out.truncate(top);
+        // Bounded selection of the best `top` entries (O(m log top)); the
+        // comparator below matches the full-sort order exactly.
+        let mut heap: BinaryHeap<Reverse<LogprobCandidate>> = BinaryHeap::with_capacity(top);
+        for (id, logprob, prob) in out {
+            let e = LogprobCandidate { id, logprob, prob };
+            if heap.len() < top {
+                heap.push(Reverse(e));
+            } else if let Some(&Reverse(worst)) = heap.peek() {
+                if e > worst {
+                    heap.pop();
+                    heap.push(Reverse(e));
+                }
+            }
+        }
+        let mut selected: Vec<LogprobCandidate> = heap.into_iter().map(|Reverse(e)| e).collect();
+        selected.sort_by(|a, b| b.cmp(a));
+        out = selected.into_iter().map(|e| (e.id, e.logprob, e.prob)).collect();
+    } else {
+        out.sort_by(|a, b| {
+            b.2.partial_cmp(&a.2)
+                .unwrap_or(Ordering::Equal)
+                .then_with(|| b.1.partial_cmp(&a.1).unwrap_or(Ordering::Equal))
+                .then_with(|| a.0.cmp(&b.0))
+        });
     }
     out
 }
@@ -541,5 +641,226 @@ mod tests {
         greedy.temperature = 0.0;
         let logits = [f32::NAN, f32::INFINITY, -1.0];
         assert_eq!(sample(&logits, &greedy, &mut rng, &[]), 1);
+    }
+
+    /// Local reference implementation: a faithful copy of the original
+    /// sampler that uses the full `sort_by` for top-k. Used only to verify
+    /// that the bounded-selection fast path is exactly equivalent.
+    fn reference_sample(
+        logits: &[f32],
+        params: &SamplingParams,
+        rng: &mut impl Rng,
+        history: &[u32],
+    ) -> usize {
+        let n = logits.len();
+        if n == 0 {
+            return 0;
+        }
+        let mut work: Vec<f32> = logits.iter().map(|&v| finite(v)).collect();
+
+        let forced: Vec<u32> = params
+            .force_tokens
+            .iter()
+            .copied()
+            .filter(|&id| (id as usize) < n)
+            .collect();
+        let mut allowed: Vec<bool> = vec![true; n];
+        if !forced.is_empty() {
+            for a in allowed.iter_mut() {
+                *a = false;
+            }
+            for &id in &forced {
+                allowed[id as usize] = true;
+            }
+        }
+        for &id in &params.bad_words {
+            if (id as usize) < n {
+                allowed[id as usize] = false;
+            }
+        }
+        if !allowed.iter().any(|&a| a) {
+            for a in allowed.iter_mut() {
+                *a = true;
+            }
+        }
+
+        if params.repetition_penalty != 1.0
+            || params.frequency_penalty != 0.0
+            || params.presence_penalty != 0.0
+        {
+            let rep = if params.repetition_penalty.is_finite() && params.repetition_penalty > 0.0 {
+                params.repetition_penalty
+            } else {
+                1.0
+            };
+            let freq = if params.frequency_penalty.is_finite() {
+                params.frequency_penalty
+            } else {
+                0.0
+            };
+            let pres = if params.presence_penalty.is_finite() {
+                params.presence_penalty
+            } else {
+                0.0
+            };
+            let mut counts: Vec<u32> = vec![0; n];
+            for &id in history {
+                if (id as usize) < n {
+                    counts[id as usize] += 1;
+                }
+            }
+            for i in 0..n {
+                let c = counts[i];
+                if c == 0 {
+                    continue;
+                }
+                if i as u32 == EOS_TOKEN_ID && !params.penalize_eos {
+                    continue;
+                }
+                if rep != 1.0 {
+                    work[i] = if work[i] > 0.0 {
+                        work[i] / rep
+                    } else {
+                        work[i] * rep
+                    };
+                }
+                if freq != 0.0 {
+                    work[i] -= freq * c as f32;
+                }
+                if pres != 0.0 {
+                    work[i] -= pres;
+                }
+                work[i] = finite(work[i]);
+            }
+        }
+
+        let mut candidates: Vec<usize> = (0..n).filter(|&i| allowed[i]).collect();
+        if params.temperature <= 0.0 {
+            return argmax(&work, &candidates);
+        }
+        let temp = if params.temperature.is_finite() && params.temperature > 0.0 {
+            params.temperature
+        } else {
+            1.0
+        };
+        for &i in &candidates {
+            work[i] = finite(work[i] / temp);
+        }
+
+        // Full sort: the behaviour the optimized path must reproduce.
+        if params.top_k > 0 && candidates.len() > params.top_k {
+            candidates.sort_by(|&a, &b| work[b].partial_cmp(&work[a]).unwrap_or(Ordering::Equal));
+            candidates.truncate(params.top_k);
+        }
+        candidates.sort_by(|&a, &b| work[b].partial_cmp(&work[a]).unwrap_or(Ordering::Equal));
+        let mut probs = stable_softmax(&work, &candidates);
+
+        if params.top_p < 1.0 {
+            let tp = if params.top_p.is_finite() && params.top_p > 0.0 {
+                params.top_p
+            } else {
+                0.0
+            };
+            let mut cum = 0.0f32;
+            let mut keep = 0usize;
+            for (k, &p) in probs.iter().enumerate() {
+                cum += p;
+                keep = k + 1;
+                if cum >= tp {
+                    break;
+                }
+            }
+            candidates.truncate(keep);
+            probs.truncate(keep);
+        }
+        if params.min_p > 0.0 && params.min_p.is_finite() {
+            if let Some(&max_p) = probs.first() {
+                let threshold = params.min_p * max_p;
+                let mut keep = 0usize;
+                while keep < probs.len() && probs[keep] >= threshold {
+                    keep += 1;
+                }
+                let keep = keep.max(1);
+                candidates.truncate(keep);
+                probs.truncate(keep);
+            }
+        }
+        if params.typical_p > 0.0 && params.typical_p < 1.0 && params.typical_p.is_finite() {
+            probs = stable_softmax(&work, &candidates);
+            let entropy: f32 = -probs
+                .iter()
+                .filter(|&&p| p > 0.0)
+                .map(|&p| p * p.ln())
+                .sum::<f32>();
+            let mut order: Vec<(usize, f32)> = probs
+                .iter()
+                .enumerate()
+                .map(|(k, &p)| (k, (p.max(PROB_EPS).ln() + entropy).abs()))
+                .collect();
+            order.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(Ordering::Equal));
+            let mut cum = 0.0f32;
+            let mut picked: Vec<usize> = Vec::new();
+            for (k, _) in order {
+                picked.push(k);
+                cum += probs[k];
+                if cum >= params.typical_p {
+                    break;
+                }
+            }
+            candidates = picked.into_iter().map(|k| candidates[k]).collect();
+        }
+        let final_probs = stable_softmax(&work, &candidates);
+        let mut r = rng.gen::<f32>();
+        if !r.is_finite() {
+            r = 0.0;
+        }
+        let mut acc = 0.0f32;
+        for (k, &p) in final_probs.iter().enumerate() {
+            acc += p;
+            if r < acc {
+                return candidates[k];
+            }
+        }
+        candidates.last().copied().unwrap_or(0)
+    }
+
+    #[test]
+    fn test_optimized_matches_full_sort_reference() {
+        // Deterministic 4096-entry logits with intentional ties and a strong
+        // top region so top-k/top-p/min-p boundary behaviour is exercised.
+        let logits: Vec<f32> = (0..4096usize)
+            .map(|i| {
+                (i as f32 * 0.618_033_988_7).sin() * 3.0
+                    + ((i % 17) as f32) * 0.05
+                    - 1.5
+            })
+            .collect();
+        let history: Vec<u32> = vec![0, 3, 3, 7, 42, 100, 100, 256];
+        let mut params = SamplingParams {
+            temperature: 0.8,
+            top_k: 40,
+            top_p: 0.9,
+            repetition_penalty: 1.1,
+            ..SamplingParams::default()
+        };
+
+        // Bounded top-k path.
+        for seed in 0..64u64 {
+            let mut opt_rng = StdRng::seed_from_u64(seed);
+            let mut ref_rng = StdRng::seed_from_u64(seed);
+            let opt = sample(&logits, &params, &mut opt_rng, &history);
+            let r = reference_sample(&logits, &params, &mut ref_rng, &history);
+            assert_eq!(opt, r, "bounded top-k mismatch for seed {seed}");
+        }
+
+        // top_k == 0 must keep the unchanged full-sort path.
+        params.top_k = 0;
+        for seed in 0..64u64 {
+            let mut opt_rng = StdRng::seed_from_u64(seed);
+            let mut ref_rng = StdRng::seed_from_u64(seed);
+            let opt = sample(&logits, &params, &mut opt_rng, &history);
+            let r = reference_sample(&logits, &params, &mut ref_rng, &history);
+            assert_eq!(opt, r, "top_k=0 mismatch for seed {seed}");
+        }
     }
 }
