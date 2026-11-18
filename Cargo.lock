@@ -532,6 +532,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "novium-device-fusion"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "novium-virt-core",
+ "serde",
+ "tracing",
+]
+
+[[package]]
 name = "novium-gguf-tools"
 version = "0.1.0"
 dependencies = [
@@ -575,6 +585,7 @@ name = "novium-virt-cli"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "novium-device-fusion",
  "novium-slice-compiler",
  "novium-virt-build-info",
  "novium-virt-core",
@@ -687,6 +698,7 @@ name = "novium-virt-llm"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "novium-device-fusion",
  "novium-model-registry",
  "novium-virt-core",
  "novium-virt-dma",
@@ -725,6 +737,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "libloading",
+ "novium-device-fusion",
  "novium-virt-core",
  "novium-virt-dma",
  "novium-virt-kernel",

@@ -160,6 +160,36 @@ async fn main() -> Result<()> {
                 );
             }
         }
+        "fuse" => {
+            let policy = match arg(&args, "--policy", "balanced").to_lowercase().as_str() {
+                "latency" => novium_device_fusion::FusionPolicy::Latency,
+                "throughput" => novium_device_fusion::FusionPolicy::Throughput,
+                "power" => novium_device_fusion::FusionPolicy::Power,
+                "memory" => novium_device_fusion::FusionPolicy::Memory,
+                "thermal" => novium_device_fusion::FusionPolicy::Thermal,
+                _ => novium_device_fusion::FusionPolicy::Balanced,
+            };
+            let tokens: usize = arg(&args, "--tokens", "4096").parse()?;
+            let kv_mib: u64 = arg(&args, "--kv-mib", "1024").parse()?;
+            let session = novium_device_fusion::fused_from_mesh(
+                &demo_mesh(),
+                policy,
+                tokens,
+                kv_mib.saturating_mul(1 << 20),
+            )?;
+            println!("{}", session.plan.describe());
+            for p in &session.plan.placements {
+                println!(
+                    "  {:10} -> {:12} shards={} offload={} B reason={}",
+                    format!("{:?}", p.role),
+                    p.member_id,
+                    p.shards,
+                    p.offload_mem_bytes,
+                    p.reason
+                );
+            }
+            println!("stats: {:?}", session.stats());
+        }
         "info" => {
             println!("{}", novium_virt_build_info::display());
             println!("{:#?}", novium_virt_build_info::BUILD_INFO);

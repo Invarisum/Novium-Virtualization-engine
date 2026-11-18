@@ -73,6 +73,8 @@ pub struct InferenceEngine {
     pub fused_qkv: bool,
     /// Fuse RMSNorm into projection matvecs (dequantized weights).
     pub fusion_enabled: bool,
+    /// Unified heterogeneous device pool (Device Fusion).
+    pub device_fusion: Option<novium_device_fusion::FusionSession>,
     /// Sparse MoE expert-parallel configuration (None = dense/local routing).
     pub expert_parallel: Option<expert_parallel::ExpertParallelConfig>,
 }
@@ -259,6 +261,7 @@ impl InferenceEngine {
             gpu_attention: None,
             fused_qkv: false,
             fusion_enabled: false,
+            device_fusion: None,
             expert_parallel: None,
         }
     }
@@ -796,6 +799,26 @@ impl InferenceEngine {
             tracing::warn!("GPU paged attention failed; using CPU fallback");
         }
         attention_from_pages(&q, &kmat, &vmat, &table, &self.attn_cfg, pos)
+    }
+
+    /// Enroll the current device mesh into one fused virtual device.
+    pub fn enable_device_fusion(
+        &mut self,
+        policy: novium_device_fusion::FusionPolicy,
+    ) -> Result<()> {
+        let c = self.model.config();
+        let kv_dim = c.num_kv_heads * c.head_dim;
+        let kv_bytes = (c.max_seq_len as u64)
+            .saturating_mul(kv_dim as u64)
+            .saturating_mul(c.num_layers as u64)
+            .saturating_mul(if self.kv_quantized { 1 } else { 8 });
+        self.device_fusion = Some(novium_device_fusion::fused_from_mesh(
+            &self.mesh,
+            policy,
+            c.max_seq_len,
+            kv_bytes,
+        )?);
+        Ok(())
     }
 
     /// Report the fusion opportunities in one transformer layer.

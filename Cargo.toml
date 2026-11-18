@@ -17,6 +17,7 @@ members = [
   "crates/novium-nano-host",
   "crates/novium-model-registry",
   "crates/novium-gguf-tools",
+  "crates/novium-device-fusion",
   "crates/novium-virt-gpu",
   "crates/novium-virt-compress",
   "crates/novium-virt-runtime",
@@ -49,6 +50,7 @@ novium-nano = { path = "crates/novium-nano" }
 novium-nano-host = { path = "crates/novium-nano-host" }
 novium-model-registry = { path = "crates/novium-model-registry" }
 novium-gguf-tools = { path = "crates/novium-gguf-tools" }
+novium-device-fusion = { path = "crates/novium-device-fusion" }
 novium-virt-gpu = { path = "crates/novium-virt-gpu" }
 novium-virt-compress = { path = "crates/novium-virt-compress" }
 novium-virt-runtime = { path = "crates/novium-virt-runtime" }

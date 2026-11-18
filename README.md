@@ -154,6 +154,16 @@ cargo run -p novium-virt-cli -- serve --model big.gguf --tiered --ram-cache-mb 4
 - **Deterministic mode**: `SamplingParams::deterministic(seed)` for reproducible
   greedy runs and ordered reductions.
 
+### Device Fusion (not just tensor parallelism)
+
+`novium-device-fusion` presents the whole heterogeneous mesh — CPU, iGPU,
+dGPU, NPU, ASIC, MCU — as ONE virtual device (`novium-fused0`). It assigns
+prefill, decode, attention, expert and offload roles by policy (latency,
+throughput, power, memory, thermal), computes shared-memory/offload budgets,
+and can shard work when no single member fits. Tensor parallelism is one
+mechanism *inside* a fusion plan, not the feature itself. Use `nve fuse` to
+inspect the plan, or `Runtime::fuse_devices` / `InferenceEngine::enable_device_fusion`.
+
 ### Custom scheduling and fusion
 
 - **Prefill/decode overlap**: `plan_iteration` allocates each tick to decode

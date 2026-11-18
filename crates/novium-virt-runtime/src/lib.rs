@@ -177,6 +177,16 @@ impl Runtime {
         Ok(plan)
     }
 
+    /// Present the device mesh as one fused virtual device.
+    pub fn fuse_devices(
+        &self,
+        policy: novium_device_fusion::FusionPolicy,
+        tokens: usize,
+        kv_bytes: u64,
+    ) -> Result<novium_device_fusion::FusionSession> {
+        novium_device_fusion::fused_from_mesh(&self.mesh, policy, tokens, kv_bytes)
+    }
+
     /// Peers discovered from `NVE_PEERS` / `NVE_RDMA_ENDPOINT`.
     pub fn peers(&self) -> Vec<String> {
         novium_virt_rdma::discover_endpoints()
