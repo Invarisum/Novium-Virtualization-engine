@@ -520,7 +520,8 @@ pub fn rdma_transport() -> Result<RdmaTransport> {
 // ---------------------------------------------------------------------------
 
 /// NCCL-style collectives (all-reduce, all-gather, broadcast, reduce-scatter,
-/// barrier) implemented on top of the framed [`TcpEndpoint`] transport.
+/// barrier, all-to-all) implemented on top of the framed [`TcpEndpoint`]
+/// transport.
 ///
 /// # Topology & protocol
 ///
@@ -569,6 +570,13 @@ pub mod collectives {
     const OP_RS_SUBMIT: u32 = 7; // reduce-scatter: contribute local vector
     const OP_RS_RESULT: u32 = 8; // reduce-scatter: fetch this rank's slice
     const OP_BARRIER: u32 = 9; // barrier: arrive and wait for all ranks
+    const OP_A2A_SUBMIT: u32 = 10; // all-to-all: one (source -> destination) chunk
+    const OP_A2A_RESULT: u32 = 11; // all-to-all: fetch the assembled matrix
+
+    /// Header size of an all-to-all frame: `op`, `rank`, `dest`, `count`
+    /// (u32 each). The extra `dest` field identifies which destination the
+    /// submitted chunk is addressed to.
+    const A2A_HDR: usize = 16;
 
     /// Encode `[op][rank][count][f32; count]` (little-endian).
     fn encode_frame(op: u32, rank: u32, values: &[f32]) -> Vec<u8> {
@@ -604,6 +612,100 @@ pub mod collectives {
             .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
             .collect();
         Ok((op, rank, values))
+    }
+
+    /// Encode an all-to-all frame: `op | rank | dest | count | [f32; count]`.
+    fn encode_a2a_frame(op: u32, rank: u32, dest: u32, values: &[f32]) -> Vec<u8> {
+        debug_assert!(A2A_HDR + values.len() * 4 <= MAX_TCP_FRAME_SIZE);
+        let mut buf = Vec::with_capacity(A2A_HDR + values.len() * 4);
+        buf.extend_from_slice(&op.to_le_bytes());
+        buf.extend_from_slice(&rank.to_le_bytes());
+        buf.extend_from_slice(&dest.to_le_bytes());
+        buf.extend_from_slice(&(values.len() as u32).to_le_bytes());
+        for &v in values {
+            buf.extend_from_slice(&v.to_le_bytes());
+        }
+        buf
+    }
+
+    /// Decode a frame produced by [`encode_a2a_frame`].
+    fn decode_a2a_frame(frame: &[u8]) -> Result<(u32, u32, u32, Vec<f32>)> {
+        if frame.len() < A2A_HDR {
+            anyhow::bail!("all-to-all frame too short: {} bytes", frame.len());
+        }
+        let op = u32::from_le_bytes(frame[0..4].try_into()?);
+        let rank = u32::from_le_bytes(frame[4..8].try_into()?);
+        let dest = u32::from_le_bytes(frame[8..12].try_into()?);
+        let count = u32::from_le_bytes(frame[12..16].try_into()?) as usize;
+        let body = &frame[A2A_HDR..];
+        if body.len() != count * 4 {
+            anyhow::bail!(
+                "all-to-all frame length mismatch: expected {} bytes, got {}",
+                count * 4,
+                body.len()
+            );
+        }
+        let values = body
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect();
+        Ok((op, rank, dest, values))
+    }
+
+    /// Encode an assembled all-to-all matrix as
+    /// `[ncols:u32][ (len:u32, [f32; len]) .. ]`.
+    fn encode_a2a_result(columns: &[Vec<f32>]) -> Vec<u8> {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&(columns.len() as u32).to_le_bytes());
+        for col in columns {
+            buf.extend_from_slice(&(col.len() as u32).to_le_bytes());
+            for &v in col {
+                buf.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+        buf
+    }
+
+    /// Decode a matrix produced by [`encode_a2a_result`].
+    fn decode_a2a_result(frame: &[u8]) -> Result<Vec<Vec<f32>>> {
+        if frame.len() < 4 {
+            anyhow::bail!("all-to-all result too short: {} bytes", frame.len());
+        }
+        let ncols = u32::from_le_bytes(frame[0..4].try_into()?) as usize;
+        let mut columns = Vec::with_capacity(ncols);
+        let mut off = 4;
+        for _ in 0..ncols {
+            if off + 4 > frame.len() {
+                anyhow::bail!("all-to-all result truncated at a column length");
+            }
+            let len = u32::from_le_bytes(frame[off..off + 4].try_into()?) as usize;
+            off += 4;
+            let bytes = len * 4;
+            if off + bytes > frame.len() {
+                anyhow::bail!("all-to-all result truncated at column data");
+            }
+            let col = frame[off..off + bytes]
+                .chunks_exact(4)
+                .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                .collect();
+            off += bytes;
+            columns.push(col);
+        }
+        Ok(columns)
+    }
+
+    /// Assemble the all-to-all matrix: column `d` is the concatenation, in
+    /// source-rank order, of the chunk every rank produced for destination `d`.
+    fn assemble_a2a(matrix: &[Vec<Option<Vec<f32>>>], n: usize) -> Vec<Vec<f32>> {
+        let mut columns = vec![Vec::new(); n];
+        for dest in 0..n {
+            for src in 0..n {
+                if let Some(chunk) = &matrix[src][dest] {
+                    columns[dest].extend_from_slice(chunk);
+                }
+            }
+        }
+        columns
     }
 
     /// Elementwise sum of all submitted vectors (rank order irrelevant).
@@ -665,6 +767,11 @@ pub mod collectives {
         arrived: Vec<bool>,
         /// Number of ranks that have reached the barrier.
         arrived_count: usize,
+        /// All-to-all contributions: `a2a_matrix[src][dest]` holds the chunk
+        /// produced by `src` for destination `dest` (`None` until submitted).
+        a2a_matrix: Vec<Vec<Option<Vec<f32>>>>,
+        /// Number of `(source, destination)` all-to-all chunks submitted.
+        a2a_submitted: usize,
     }
 
     /// Server-side state for a collective coordinator. Create one per
@@ -690,6 +797,8 @@ pub mod collectives {
                     broadcast: None,
                     arrived: vec![false; n],
                     arrived_count: 0,
+                    a2a_matrix: vec![vec![None; n]; n],
+                    a2a_submitted: 0,
                 }),
                 cv: Condvar::new(),
             }
@@ -701,6 +810,35 @@ pub mod collectives {
             state: Arc<Self>,
         ) -> impl Fn(Vec<u8>) -> Result<Vec<u8>> + Send + Sync + 'static {
             move |frame: Vec<u8>| -> Result<Vec<u8>> {
+                // All-to-all frames carry an extra `dest` field, so they use a
+                // wider header. Detect them by op code and dispatch early.
+                if frame.len() >= 4 {
+                    let peek = u32::from_le_bytes(frame[0..4].try_into()?);
+                    if peek == OP_A2A_SUBMIT {
+                        let (_op, sender, dest, values) = decode_a2a_frame(&frame)?;
+                        let rank = sender as usize;
+                        let dest = dest as usize;
+                        let mut inner = state.inner.lock().unwrap();
+                        if rank < state.n
+                            && dest < state.n
+                            && inner.a2a_matrix[rank][dest].is_none()
+                        {
+                            inner.a2a_matrix[rank][dest] = Some(values);
+                            inner.a2a_submitted += 1;
+                            state.cv.notify_all();
+                        }
+                        return Ok(encode_frame(OP_ACK, 0, &[]));
+                    }
+                    if peek == OP_A2A_RESULT {
+                        decode_a2a_frame(&frame)?;
+                        let inner = wait_for(&state.cv, state.inner.lock().unwrap(), |i| {
+                            i.a2a_submitted == state.n * state.n
+                        })?;
+                        let columns = assemble_a2a(&inner.a2a_matrix, state.n);
+                        return Ok(encode_a2a_result(&columns));
+                    }
+                }
+
                 let (op, sender, values) = decode_frame(&frame)?;
                 let rank = sender as usize;
 
@@ -799,8 +937,8 @@ pub mod collectives {
         Ok(inner)
     }
 
-    /// Connect to `addr`, issue one framed request, and return its f32 payload.
-    fn send_request(addr: &str, op: u32, rank: usize, values: &[f32]) -> Result<Vec<f32>> {
+    /// Connect to `addr` with the collective read/write timeouts applied.
+    fn connect_with_timeout(addr: &str) -> Result<TcpEndpoint> {
         let mut ep = TcpEndpoint::connect(addr)?;
         // The `stream` field is private to the parent module, which this child
         // module may access; timeouts guarantee no call can block indefinitely.
@@ -808,6 +946,12 @@ pub mod collectives {
             .set_read_timeout(Some(Duration::from_secs(TIMEOUT_SECS)))?;
         ep.stream
             .set_write_timeout(Some(Duration::from_secs(TIMEOUT_SECS)))?;
+        Ok(ep)
+    }
+
+    /// Connect to `addr`, issue one framed request, and return its f32 payload.
+    fn send_request(addr: &str, op: u32, rank: usize, values: &[f32]) -> Result<Vec<f32>> {
+        let mut ep = connect_with_timeout(addr)?;
         ep.send(&encode_frame(op, rank as u32, values))?;
         let reply = ep.recv()?;
         let (_op, _sender, payload) = decode_frame(&reply)?;
@@ -869,6 +1013,82 @@ pub mod collectives {
         let coord = coordinator(peers, rank)?;
         send_request(coord, OP_BARRIER, rank, &[])?;
         Ok(())
+    }
+
+    /// Submit one `(source -> destination)` all-to-all chunk to the coordinator.
+    fn submit_a2a_chunk(coord: &str, rank: usize, dest: usize, chunk: &[f32]) -> Result<()> {
+        let mut ep = connect_with_timeout(coord)?;
+        ep.send(&encode_a2a_frame(
+            OP_A2A_SUBMIT,
+            rank as u32,
+            dest as u32,
+            chunk,
+        ))?;
+        let reply = ep.recv()?;
+        let (op, _sender, _) = decode_frame(&reply)?;
+        if op != OP_ACK {
+            anyhow::bail!("unexpected all-to-all submit reply op {}", op);
+        }
+        Ok(())
+    }
+
+    /// Fetch the assembled all-to-all matrix from the coordinator.
+    fn fetch_a2a_matrix(coord: &str, rank: usize) -> Result<Vec<Vec<f32>>> {
+        let mut ep = connect_with_timeout(coord)?;
+        ep.send(&encode_a2a_frame(OP_A2A_RESULT, rank as u32, 0, &[]))?;
+        decode_a2a_result(&ep.recv()?)
+    }
+
+    /// True all-to-all collective exchange.
+    ///
+    /// # Semantics
+    ///
+    /// `chunks[i]` is the payload this rank wants to send to rank `i`, so a
+    /// participant supplies exactly one chunk per destination rank. Every rank
+    /// submits all of its chunks to the coordinator (`peers[0]`), which waits
+    /// until all `n * n` `(source, destination)` chunks have arrived and then
+    /// assembles the result matrix:
+    ///
+    /// ```text
+    /// result[d] = chunks[0][d] ++ chunks[1][d] ++ ... ++ chunks[n-1][d]
+    /// ```
+    ///
+    /// Entry `d` of the returned vector is therefore the concatenation, in
+    /// source-rank order, of every chunk addressed to destination `d`. Every
+    /// rank receives the same matrix. For `n == 1` this is the identity
+    /// (`chunks.to_vec()`) and no network I/O is performed. Supplying a number
+    /// of chunks other than `peers.len()` is an error.
+    pub fn all_to_all(peers: &[String], rank: usize, chunks: &[Vec<f32>]) -> Result<Vec<Vec<f32>>> {
+        let coord = coordinator(peers, rank)?;
+        let n = peers.len();
+        if n == 1 {
+            return Ok(chunks.to_vec());
+        }
+        if chunks.len() != n {
+            anyhow::bail!(
+                "all_to_all: rank {} supplied {} chunks, expected {} (one per peer)",
+                rank,
+                chunks.len(),
+                n
+            );
+        }
+        for (dest, chunk) in chunks.iter().enumerate() {
+            submit_a2a_chunk(coord, rank, dest, chunk)?;
+        }
+        fetch_a2a_matrix(coord, rank)
+    }
+
+    /// Variable-length all-to-all (all-to-allv).
+    ///
+    /// `chunks[i]` is the payload for destination `i`; the per-destination
+    /// count is simply `chunks[i].len()`, so this delegates directly to
+    /// [`all_to_all`].
+    pub fn all_to_allv(
+        peers: &[String],
+        rank: usize,
+        chunks: &[Vec<f32>],
+    ) -> Result<Vec<Vec<f32>>> {
+        all_to_all(peers, rank, chunks)
     }
 
     #[cfg(test)]
@@ -978,6 +1198,68 @@ pub mod collectives {
         fn test_barrier_three_ranks() {
             let oks: Vec<bool> = run_all(3, |peers, rank| barrier(&peers, rank).is_ok());
             assert_eq!(oks, vec![true, true, true]);
+        }
+
+        #[test]
+        fn test_all_to_all_three_ranks() {
+            // chunks[src][dest] — the chunk `src` sends to `dest`.
+            let chunks: Vec<Vec<Vec<f32>>> = vec![
+                vec![vec![0.0], vec![1.0, 2.0], vec![3.0]],
+                vec![vec![10.0], vec![11.0], vec![12.0, 13.0]],
+                vec![vec![20.0, 21.0], vec![22.0], vec![23.0]],
+            ];
+            // result[d] = concatenation of every source's chunk for d.
+            let expected: Vec<Vec<f32>> = vec![
+                vec![0.0, 10.0, 20.0, 21.0],
+                vec![1.0, 2.0, 11.0, 22.0],
+                vec![3.0, 12.0, 13.0, 23.0],
+            ];
+            let results: Vec<Vec<Vec<f32>>> = run_all(3, move |peers, rank| {
+                all_to_all(&peers, rank, &chunks[rank]).unwrap()
+            });
+            assert_eq!(results.len(), 3);
+            for matrix in results {
+                assert_eq!(matrix, expected);
+            }
+        }
+
+        #[test]
+        fn test_all_to_allv_delegates() {
+            let chunks: Vec<Vec<Vec<f32>>> = vec![
+                vec![vec![1.0], vec![2.0], vec![3.0]],
+                vec![vec![4.0, 5.0], vec![6.0], vec![7.0]],
+                vec![vec![8.0], vec![9.0], vec![10.0, 11.0]],
+            ];
+            let chunks_for_v = chunks.clone();
+            let via_v: Vec<Vec<Vec<f32>>> = run_all(3, move |peers, rank| {
+                all_to_allv(&peers, rank, &chunks_for_v[rank]).unwrap()
+            });
+            let via_a2a: Vec<Vec<Vec<f32>>> = run_all(3, move |peers, rank| {
+                all_to_all(&peers, rank, &chunks[rank]).unwrap()
+            });
+            assert_eq!(via_v, via_a2a);
+        }
+
+        #[test]
+        fn test_all_to_all_single_rank_identity() {
+            let chunks: Vec<Vec<f32>> = vec![vec![1.5, -2.5, 3.0]];
+            let expected = chunks.clone();
+            let results: Vec<Vec<Vec<f32>>> = run_all(1, move |peers, rank| {
+                all_to_all(&peers, rank, &chunks).unwrap()
+            });
+            assert_eq!(results[0], expected);
+        }
+
+        #[test]
+        fn test_all_to_all_rejects_wrong_chunk_count() {
+            let peers = vec![
+                "127.0.0.1:1".to_string(),
+                "127.0.0.1:2".to_string(),
+                "127.0.0.1:3".to_string(),
+            ];
+            // Two chunks for three peers is malformed.
+            let chunks = vec![vec![1.0], vec![2.0]];
+            assert!(all_to_all(&peers, 0, &chunks).is_err());
         }
 
         #[test]

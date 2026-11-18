@@ -19,6 +19,9 @@ members = [
   "crates/novium-gguf-tools",
   "crates/novium-device-fusion",
   "crates/novium-transport",
+  "crates/novium-multimodal",
+  "crates/novium-parallel",
+  "crates/novium-swap",
   "crates/novium-virt-gpu",
   "crates/novium-virt-compress",
   "crates/novium-virt-runtime",
@@ -53,6 +56,9 @@ novium-model-registry = { path = "crates/novium-model-registry" }
 novium-gguf-tools = { path = "crates/novium-gguf-tools" }
 novium-device-fusion = { path = "crates/novium-device-fusion" }
 novium-transport = { path = "crates/novium-transport" }
+novium-multimodal = { path = "crates/novium-multimodal" }
+novium-parallel = { path = "crates/novium-parallel" }
+novium-swap = { path = "crates/novium-swap" }
 novium-virt-gpu = { path = "crates/novium-virt-gpu" }
 novium-virt-compress = { path = "crates/novium-virt-compress" }
 novium-virt-runtime = { path = "crates/novium-virt-runtime" }

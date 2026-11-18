@@ -2,6 +2,7 @@
 //! GGUF-correct weight layout and sampling.
 
 pub mod batch;
+pub mod batching;
 pub mod beam;
 pub mod decode_opt;
 pub mod disaggregated;
@@ -10,6 +11,7 @@ pub mod experts;
 pub mod fusion;
 pub mod gpu_attention;
 pub mod lora;
+pub mod out_of_order;
 pub mod pipeline;
 pub mod sliding;
 pub mod speculative;

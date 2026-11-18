@@ -104,6 +104,53 @@ pub static FAMILIES: &[&str] = &[
     "stablelm",
     "yi",
     "internlm",
+    // Ternary / 1-bit families.
+    "bitnet",
+    "bitnet_b1_58",
+    "ternary",
+    // MoE families.
+    "qwen2moe",
+    "qwen3moe",
+    "deepseek",
+    "deepseek_v2",
+    "deepseek_v3",
+    "llama4",
+    "olmoe",
+    "mixtral8x7b",
+    "jamba",
+    // Dense language families.
+    "mistral3",
+    "ministral",
+    "phi4",
+    "gemma3",
+    "nemotron",
+    "mamba2",
+    "rwkv6",
+    "rwkv7",
+    // Encoder-only / encoder-decoder families.
+    "xlm_roberta",
+    "roberta",
+    "albert",
+    "distilbert",
+    "electra",
+    "t5_v1_1",
+    "flan_t5",
+    "bart",
+    "mbart",
+    // Vision / audio / multimodal families.
+    "fasterrcnn",
+    "stable_diffusion",
+    "flux",
+    "whisper",
+    "wav2vec2",
+    "encodec",
+    "musicgen",
+    "llava_phi3",
+    "llava_qwen",
+    "gemma3_vision",
+    "qwen2_5vl",
+    "internvl",
+    "idefics2",
 ];
 
 /// Lowercase and fold hyphens to underscores so `command-r` and `command_r`
@@ -204,7 +251,7 @@ fn build_registry() -> Vec<ArchSpec> {
         ),
         spec!(
             "qwen3",
-            &["qwen3moe", "qwen3_moe"],
+            &["qwen3base", "qwen3-base"],
             Gqa,
             "qwen3",
             false,
@@ -222,7 +269,7 @@ fn build_registry() -> Vec<ArchSpec> {
         ),
         spec!(
             "gemma2",
-            &["gemma_2", "gemma-2", "gemma3", "gemma_3"],
+            &["gemma_2", "gemma-2"],
             SlidingWindow,
             "gemma2",
             false,
@@ -249,7 +296,7 @@ fn build_registry() -> Vec<ArchSpec> {
         ),
         spec!(
             "mixtral",
-            &["mixtral8x7b", "mistral_moe", "mistral-moe"],
+            &["mistral_moe", "mistral-moe", "mixtral-moe"],
             Gqa,
             "mixtral",
             true,
@@ -258,13 +305,7 @@ fn build_registry() -> Vec<ArchSpec> {
         ),
         spec!(
             "deepseek2",
-            &[
-                "deepseekv2",
-                "deepseek_v2",
-                "deepseek_v3",
-                "deepseekv3",
-                "deepseek3"
-            ],
+            &["deepseek-v2-legacy", "deepseek2-legacy"],
             Mla,
             "deepseek2",
             true,
@@ -309,7 +350,7 @@ fn build_registry() -> Vec<ArchSpec> {
         ),
         spec!(
             "bert",
-            &["bert-base", "roberta", "nomic-bert", "nomic_bert"],
+            &["bert-base", "nomic-bert", "nomic_bert"],
             Dense,
             "bert",
             false,
@@ -318,7 +359,7 @@ fn build_registry() -> Vec<ArchSpec> {
         ),
         spec!(
             "t5",
-            &["t5-small", "flan-t5", "flan_t5", "t5_encoder_decoder"],
+            &["t5-small", "t5_encoder_decoder"],
             Dense,
             "t5",
             false,
@@ -364,7 +405,7 @@ fn build_registry() -> Vec<ArchSpec> {
         ),
         spec!(
             "mamba",
-            &["mamba2", "ssm"],
+            &["ssm", "mamba-1"],
             Linear,
             "mamba",
             false,
@@ -415,6 +456,393 @@ fn build_registry() -> Vec<ArchSpec> {
             "internlm",
             false,
             false,
+            true
+        ),
+        // ---- ternary / 1-bit language models ----
+        spec!(
+            "bitnet",
+            &["bitnet1", "bitnet-1bit", "bitnetb1"],
+            Dense,
+            "bitnet",
+            false,
+            false,
+            true
+        ),
+        spec!(
+            "bitnet_b1_58",
+            &["bitnetb158", "bitnet-b1.58", "bitnet1_58"],
+            Dense,
+            "bitnet_b1_58",
+            false,
+            false,
+            true
+        ),
+        spec!(
+            "ternary",
+            &["tq", "tq1_0", "tq2_0", "ternary_weights"],
+            Dense,
+            "ternary",
+            false,
+            false,
+            false
+        ),
+        // ---- mixture-of-experts families ----
+        spec!(
+            "qwen2moe",
+            &["qwen2_moe", "qwen2-moe", "qwen1_5moe"],
+            Gqa,
+            "qwen2moe",
+            true,
+            false,
+            true
+        ),
+        spec!(
+            "qwen3moe",
+            &["qwen3_moe", "qwen3-moe"],
+            Gqa,
+            "qwen3moe",
+            true,
+            false,
+            true
+        ),
+        spec!(
+            "deepseek",
+            &["deepseek1", "deepseek-llm"],
+            Mla,
+            "deepseek",
+            false,
+            false,
+            true
+        ),
+        spec!(
+            "deepseek_v2",
+            &["deepseekv2", "deepseek2-v2", "deepseek-v2"],
+            Mla,
+            "deepseek_v2",
+            true,
+            false,
+            true
+        ),
+        spec!(
+            "deepseek_v3",
+            &["deepseekv3", "deepseek3", "deepseek-v3"],
+            Mla,
+            "deepseek_v3",
+            true,
+            false,
+            true
+        ),
+        spec!(
+            "llama4",
+            &["llama-4", "llama4moe", "llama4_scout", "llama4-maverick"],
+            Hybrid,
+            "llama4",
+            true,
+            false,
+            true
+        ),
+        spec!(
+            "olmoe",
+            &["olmo_e", "olmo-moe", "olmoe-1b"],
+            Gqa,
+            "olmoe",
+            true,
+            false,
+            true
+        ),
+        spec!(
+            "mixtral8x7b",
+            &["mixtral-8x7b", "mixtral_8x7b", "mixtral-8x22b"],
+            Gqa,
+            "mixtral8x7b",
+            true,
+            false,
+            true
+        ),
+        spec!(
+            "jamba",
+            &["jamba1_5", "jamba-1.5", "jamba1.5"],
+            Hybrid,
+            "jamba",
+            true,
+            false,
+            true
+        ),
+        // ---- additional dense language families ----
+        spec!(
+            "mistral3",
+            &["mistral-3", "mistral3large"],
+            Gqa,
+            "mistral3",
+            false,
+            false,
+            true
+        ),
+        spec!(
+            "ministral",
+            &["ministral3", "ministral-8b"],
+            Gqa,
+            "ministral",
+            false,
+            false,
+            true
+        ),
+        spec!(
+            "phi4",
+            &["phi-4", "phi4mini"],
+            Gqa,
+            "phi4",
+            false,
+            false,
+            true
+        ),
+        spec!(
+            "gemma3",
+            &["gemma_3", "gemma-3"],
+            Gqa,
+            "gemma3",
+            false,
+            false,
+            true
+        ),
+        spec!(
+            "nemotron",
+            &["nemotron3", "nemotron-4"],
+            Gqa,
+            "nemotron",
+            false,
+            false,
+            true
+        ),
+        spec!(
+            "mamba2",
+            &["mamba-2", "ssm2"],
+            Linear,
+            "mamba2",
+            false,
+            false,
+            false
+        ),
+        spec!(
+            "rwkv6",
+            &["rwkv-6", "rwkv6world"],
+            Linear,
+            "rwkv6",
+            false,
+            false,
+            false
+        ),
+        spec!(
+            "rwkv7",
+            &["rwkv-7", "rwkv7world"],
+            Linear,
+            "rwkv7",
+            false,
+            false,
+            false
+        ),
+        // ---- encoder-only / encoder-decoder families ----
+        spec!(
+            "xlm_roberta",
+            &["xlm-roberta", "xlmr"],
+            Dense,
+            "xlm_roberta",
+            false,
+            false,
+            false
+        ),
+        spec!(
+            "roberta",
+            &["roberta-base", "roberta_large"],
+            Dense,
+            "roberta",
+            false,
+            false,
+            false
+        ),
+        spec!(
+            "albert",
+            &["albert-base", "albert_v2"],
+            Dense,
+            "albert",
+            false,
+            false,
+            false
+        ),
+        spec!(
+            "distilbert",
+            &["distil-bert", "distilbert-base"],
+            Dense,
+            "distilbert",
+            false,
+            false,
+            false
+        ),
+        spec!(
+            "electra",
+            &["electra-base", "google-electra"],
+            Dense,
+            "electra",
+            false,
+            false,
+            false
+        ),
+        spec!(
+            "t5_v1_1",
+            &["t5v1_1", "t5-v1.1", "t5.1.1"],
+            Dense,
+            "t5_v1_1",
+            false,
+            false,
+            false,
+            t5_names()
+        ),
+        spec!(
+            "flan_t5",
+            &["flan-t5", "flant5"],
+            Dense,
+            "flan_t5",
+            false,
+            false,
+            false,
+            t5_names()
+        ),
+        spec!(
+            "bart",
+            &["bart-base", "bart-large"],
+            Dense,
+            "bart",
+            false,
+            false,
+            false,
+            t5_names()
+        ),
+        spec!(
+            "mbart",
+            &["mbart-large", "m-bart"],
+            Dense,
+            "mbart",
+            false,
+            false,
+            false,
+            t5_names()
+        ),
+        // ---- vision / audio / multimodal families ----
+        spec!(
+            "fasterrcnn",
+            &["faster-rcnn", "faster_rcnn"],
+            Dense,
+            "fasterrcnn",
+            false,
+            true,
+            false
+        ),
+        spec!(
+            "stable_diffusion",
+            &["stable-diffusion", "sd", "sdxl"],
+            Dense,
+            "stable_diffusion",
+            false,
+            true,
+            false
+        ),
+        spec!(
+            "flux",
+            &["flux1", "flux-schnell", "blackforestlabs-flux"],
+            Dense,
+            "flux",
+            false,
+            true,
+            false
+        ),
+        spec!(
+            "whisper",
+            &["whisper-large", "whisper_v3"],
+            Dense,
+            "whisper",
+            false,
+            false,
+            false
+        ),
+        spec!(
+            "wav2vec2",
+            &["wav2vec-2", "wav2vec"],
+            Dense,
+            "wav2vec2",
+            false,
+            false,
+            false
+        ),
+        spec!(
+            "encodec",
+            &["en-codec", "encodec_24khz"],
+            Dense,
+            "encodec",
+            false,
+            false,
+            false
+        ),
+        spec!(
+            "musicgen",
+            &["music-gen", "musicgen-large"],
+            Dense,
+            "musicgen",
+            false,
+            false,
+            false
+        ),
+        spec!(
+            "llava_phi3",
+            &["llava-phi3", "llava_phi_3"],
+            Gqa,
+            "llava_phi3",
+            false,
+            true,
+            true
+        ),
+        spec!(
+            "llava_qwen",
+            &["llava-qwen", "llava_qwen2"],
+            Gqa,
+            "llava_qwen",
+            false,
+            true,
+            true
+        ),
+        spec!(
+            "gemma3_vision",
+            &["gemma3-vision", "gemma3_vl", "gemma-3-vision"],
+            Gqa,
+            "gemma3_vision",
+            false,
+            true,
+            true
+        ),
+        spec!(
+            "qwen2_5vl",
+            &["qwen2.5vl", "qwen2.5-vl", "qwen2_5_vl"],
+            Gqa,
+            "qwen2_5vl",
+            false,
+            true,
+            true
+        ),
+        spec!(
+            "internvl",
+            &["internvl2", "internvl-2", "internvl2_5"],
+            Gqa,
+            "internvl",
+            false,
+            true,
+            true
+        ),
+        spec!(
+            "idefics2",
+            &["idefics-2", "idefics2_8b"],
+            Gqa,
+            "idefics2",
+            false,
+            true,
             true
         ),
     ]

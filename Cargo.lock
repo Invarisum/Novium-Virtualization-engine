@@ -555,6 +555,15 @@ name = "novium-model-registry"
 version = "0.1.0"
 
 [[package]]
+name = "novium-multimodal"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "novium-virt-kernels",
+ "serde",
+]
+
+[[package]]
 name = "novium-nano"
 version = "0.1.0"
 
@@ -567,11 +576,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "novium-parallel"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "novium-virt-core",
+ "serde",
+]
+
+[[package]]
 name = "novium-slice-compiler"
 version = "0.1.0"
 dependencies = [
  "anyhow",
  "novium-virt-core",
+]
+
+[[package]]
+name = "novium-swap"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "novium-virt-core",
+ "tracing",
 ]
 
 [[package]]

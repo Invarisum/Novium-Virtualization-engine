@@ -378,6 +378,45 @@ pub fn dot_f32(x: &[f32], y: &[f32]) -> f32 {
     acc
 }
 
+/// Dequantize one ternary weight (`-1`, `0` or `+1`) as `scale * value`.
+#[inline]
+pub fn dequant_ternary(value: i8, scale: f32) -> f32 {
+    (value as f32) * scale
+}
+
+/// Dot product of one ternary weight row with a f32 input vector.
+///
+/// `weights_ternary` stores one byte per weight (`-1`/`0`/`+1`). `scales`
+/// follows the GGUF-style dequant rule `dequant = scale * value`:
+/// * `scales.len() == 1`: a single scale for the whole row. Zeros are skipped
+///   and the accumulated input values are scaled once at the end.
+/// * `scales.len() >= weights.len()`: one scale per weight. The row is
+///   dequantized into a scratch buffer and the SIMD [`dot_f32`] kernel is used.
+/// * empty `scales`: unit scale.
+pub fn ternary_dot(weights_ternary: &[i8], scales: &[f32], input: &[f32]) -> f32 {
+    let n = weights_ternary.len().min(input.len());
+    if n == 0 {
+        return 0.0;
+    }
+    if scales.len() == 1 {
+        let scale = scales[0];
+        let mut acc = 0.0f32;
+        for k in 0..n {
+            let value = weights_ternary[k];
+            if value != 0 {
+                acc += (value as f32) * input[k];
+            }
+        }
+        return acc * scale;
+    }
+    let mut deq = Vec::with_capacity(n);
+    for k in 0..n {
+        let scale = scales.get(k).copied().unwrap_or(1.0);
+        deq.push(dequant_ternary(weights_ternary[k], scale));
+    }
+    dot_f32(&deq, &input[..n])
+}
+
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
 unsafe fn dot_f32_avx2(x: &[f32], y: &[f32]) -> f32 {
@@ -720,6 +759,33 @@ mod tests {
         for i in 0..m * n {
             assert!((c_scalar[i] - c_simd[i]).abs() < 1e-3);
         }
+    }
+
+    #[test]
+    fn test_ternary_dot_uniform_scale() {
+        let w = [1i8, 0, -1, 1, -1, 0, 1, 1];
+        let x = [1.5f32, 2.0, 0.5, -3.0, 4.0, 1.0, 0.25, 2.0];
+        let expected: f32 = w
+            .iter()
+            .zip(x.iter())
+            .map(|(&a, &b)| (a as f32) * b * 0.5)
+            .sum();
+        assert!((ternary_dot(&w, &[0.5], &x) - expected).abs() < 1e-5);
+        assert!((ternary_dot(&w, &[], &x) - expected / 0.5).abs() < 1e-5);
+    }
+
+    #[test]
+    fn test_ternary_dot_per_weight_scales() {
+        let w = [1i8, -1, 0, 1, -1, 1, 0, -1, 1, 1, -1, 0, 1, -1, 1, 1];
+        let x: Vec<f32> = (0..w.len()).map(|i| 0.125 * i as f32 - 0.5).collect();
+        let s: Vec<f32> = (0..w.len()).map(|i| 0.25 + 0.05 * i as f32).collect();
+        let expected: f32 = w
+            .iter()
+            .zip(x.iter())
+            .zip(s.iter())
+            .map(|((&a, &b), &c)| (a as f32) * c * b)
+            .sum();
+        assert!((ternary_dot(&w, &s, &x) - expected).abs() < 1e-4);
     }
 }
 

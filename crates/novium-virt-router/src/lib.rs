@@ -19,7 +19,9 @@ mod balancer;
 mod consistent;
 mod health;
 
-pub use balancer::{BalancerStats, LoadBalancer};
+pub use balancer::{
+    BalancerStats, ExpertBalanceError, ExpertBalanceStats, ExpertBalancer, ExpertLoad, LoadBalancer,
+};
 pub use consistent::{
     build_ring, hash_ring_key, lookup, ring_index, virtual_node_key, VIRTUAL_NODES,
 };

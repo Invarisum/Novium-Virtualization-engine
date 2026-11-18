@@ -1,6 +1,7 @@
 //! Policy-based load balancing over a set of inference replicas.
 
 use std::cmp::Ordering;
+use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
 
 use crate::consistent::{hash_ring_key, ring_index};
@@ -231,6 +232,252 @@ impl LoadBalancer {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Expert-parallel-aware load balancing
+// ---------------------------------------------------------------------------
+
+/// Error returned by [`ExpertBalancer`] operations.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExpertBalanceError {
+    pub message: String,
+}
+
+impl std::fmt::Display for ExpertBalanceError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for ExpertBalanceError {}
+
+/// Result alias used by the expert-balancer API.
+pub type Result<T> = std::result::Result<T, ExpertBalanceError>;
+
+fn expert_err<T>(message: impl Into<String>) -> Result<T> {
+    Err(ExpertBalanceError {
+        message: message.into(),
+    })
+}
+
+/// Per-expert load snapshot used by [`ExpertBalancer`].
+///
+/// An expert may be replicated on several ranks; each entry describes one
+/// replica with its current token load, its token capacity and its observed
+/// latency.
+#[derive(Debug, Clone)]
+pub struct ExpertLoad {
+    pub expert: usize,
+    pub rank: usize,
+    pub tokens: u64,
+    pub capacity: u64,
+    pub latency_ms: f64,
+}
+
+/// Statistics returned by [`ExpertBalancer::stats`].
+#[derive(Debug, Clone)]
+pub struct ExpertBalanceStats {
+    /// Number of distinct expert ids.
+    pub experts: usize,
+    /// Number of distinct ranks hosting at least one expert replica.
+    pub ranks: usize,
+    /// Tokens currently placed on a replica (sum of assigned experts).
+    pub total_tokens: u64,
+    /// Smallest per-rank token load.
+    pub min_load: u64,
+    /// Largest per-rank token load.
+    pub max_load: u64,
+    /// Spread between the largest and smallest per-rank load.
+    pub gap: u64,
+    /// Number of experts that currently have an assignment.
+    pub assignments: usize,
+    /// Per-rank token loads, in ascending rank order (matches the ranks
+    /// represented in the expert set).
+    pub per_rank: Vec<u64>,
+}
+
+/// Expert-parallel-aware load balancer.
+///
+/// Tracks a set of expert replicas (each pinned to a rank, with a token load,
+/// a capacity and an observed latency) and routes tokens for an expert to the
+/// least-loaded replica that still has capacity. Every expert starts assigned
+/// to its own `rank`; [`ExpertBalancer::assign`] may re-place it on any rank
+/// that hosts a replica of that expert.
+pub struct ExpertBalancer {
+    experts: Vec<ExpertLoad>,
+    assignments: HashMap<usize, usize>,
+}
+
+impl ExpertBalancer {
+    /// Build a balancer from the given expert replicas. Each expert starts
+    /// assigned to the rank of its first replica.
+    pub fn new(experts: Vec<ExpertLoad>) -> Self {
+        let mut assignments = HashMap::new();
+        for e in &experts {
+            // First replica wins: that is where the expert's tokens live.
+            assignments.entry(e.expert).or_insert(e.rank);
+        }
+        Self {
+            experts,
+            assignments,
+        }
+    }
+
+    /// Token load placed on `rank`: the sum of the tokens of the experts that
+    /// are currently assigned to it (considering only replicas on that rank).
+    fn rank_load(&self, rank: usize) -> u64 {
+        self.experts
+            .iter()
+            .filter(|e| e.rank == rank && self.assignments.get(&e.expert) == Some(&rank))
+            .map(|e| e.tokens)
+            .sum()
+    }
+
+    /// `rank_load(rank)` while ignoring `expert`, for re-placing that expert.
+    fn rank_load_without(&self, rank: usize, expert: usize) -> u64 {
+        self.experts
+            .iter()
+            .filter(|e| {
+                e.rank == rank
+                    && e.expert != expert
+                    && self.assignments.get(&e.expert) == Some(&rank)
+            })
+            .map(|e| e.tokens)
+            .sum()
+    }
+
+    /// Route `tokens` for `expert` to the least-loaded replica that can hold
+    /// them. Returns the rank chosen.
+    ///
+    /// Eligible candidates are the distinct ranks hosting a replica of
+    /// `expert`. A candidate is feasible when `current_load + tokens <=
+    /// capacity` for its replica. Among feasible candidates the one with the
+    /// smallest resulting load wins; ties break on lower latency and then on
+    /// lower rank, making the choice fully deterministic.
+    pub fn assign(&mut self, expert: usize, tokens: u64) -> Result<usize> {
+        let mut candidates: Vec<(usize, u64, f64)> = Vec::new(); // (rank, capacity, latency)
+        let mut seen = HashSet::new();
+        for e in &self.experts {
+            if e.expert == expert && seen.insert(e.rank) {
+                candidates.push((e.rank, e.capacity, e.latency_ms));
+            }
+        }
+        if candidates.is_empty() {
+            return expert_err(format!("no rank hosts expert {}", expert));
+        }
+
+        // (resulting load, latency, rank) — the tuple ordering implements the
+        // least-loaded rule with deterministic tie-breaks.
+        let mut best: Option<(u64, f64, usize)> = None;
+        for (rank, capacity, latency) in candidates {
+            let base = self.rank_load_without(rank, expert);
+            let resulting = match base.checked_add(tokens) {
+                Some(v) => v,
+                None => return expert_err(format!("token load overflow for expert {}", expert)),
+            };
+            if resulting > capacity {
+                continue;
+            }
+            let key = (
+                resulting,
+                if latency.is_finite() {
+                    latency
+                } else {
+                    f64::INFINITY
+                },
+                rank,
+            );
+            if best.map_or(true, |b| key < b) {
+                best = Some(key);
+            }
+        }
+
+        let (_, _, rank) = match best {
+            Some(v) => v,
+            None => {
+                return expert_err(format!(
+                    "no rank has capacity for expert {} with {} tokens",
+                    expert, tokens
+                ));
+            }
+        };
+
+        // Move the expert's token load from its previous replica (if any) to
+        // the chosen one.
+        for e in &mut self.experts {
+            if e.expert == expert {
+                e.tokens = 0;
+            }
+        }
+        if let Some(e) = self
+            .experts
+            .iter_mut()
+            .find(|e| e.expert == expert && e.rank == rank)
+        {
+            e.tokens = tokens;
+        }
+        self.assignments.insert(expert, rank);
+        Ok(rank)
+    }
+
+    /// Reassign experts to reduce the min/max per-rank load gap.
+    ///
+    /// Experts are re-placed largest-first (first-fit decreasing) using
+    /// [`ExpertBalancer::assign`], so a replica is only moved to another rank
+    /// that hosts it and has capacity. Returns the resulting gap
+    /// (`max_load - min_load`).
+    pub fn rebalance(&mut self) -> u64 {
+        let mut plan: Vec<(usize, u64)> = self
+            .experts
+            .iter()
+            .filter(|e| self.assignments.get(&e.expert) == Some(&e.rank))
+            .map(|e| (e.expert, e.tokens))
+            .collect();
+        plan.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+        for (expert, tokens) in plan {
+            // Keep the existing placement when no feasible replica exists.
+            let _ = self.assign(expert, tokens);
+        }
+        self.stats().gap
+    }
+
+    /// Snapshot of the current balancing state.
+    pub fn stats(&self) -> ExpertBalanceStats {
+        let mut ranks: Vec<usize> = self.experts.iter().map(|e| e.rank).collect();
+        ranks.sort_unstable();
+        ranks.dedup();
+        let per_rank: Vec<u64> = ranks.iter().map(|&r| self.rank_load(r)).collect();
+
+        let mut expert_ids: Vec<usize> = self.experts.iter().map(|e| e.expert).collect();
+        expert_ids.sort_unstable();
+        expert_ids.dedup();
+
+        let total_tokens: u64 = self
+            .experts
+            .iter()
+            .filter(|e| self.assignments.get(&e.expert) == Some(&e.rank))
+            .map(|e| e.tokens)
+            .sum();
+        let min_load = per_rank.iter().copied().min().unwrap_or(0);
+        let max_load = per_rank.iter().copied().max().unwrap_or(0);
+
+        ExpertBalanceStats {
+            experts: expert_ids.len(),
+            ranks: ranks.len(),
+            total_tokens,
+            min_load,
+            max_load,
+            gap: max_load - min_load,
+            assignments: self.assignments.len(),
+            per_rank,
+        }
+    }
+
+    /// The (possibly updated) expert replicas.
+    pub fn loads(&self) -> &[ExpertLoad] {
+        &self.experts
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -396,5 +643,105 @@ mod tests {
         let ids = pick_ids(&balancer, 200);
         assert!(ids.iter().all(|id| id != "a"));
         assert_eq!(balancer.stats().healthy, 3);
+    }
+
+    // --- ExpertBalancer -----------------------------------------------------
+
+    fn expert(
+        expert: usize,
+        rank: usize,
+        tokens: u64,
+        capacity: u64,
+        latency_ms: f64,
+    ) -> ExpertLoad {
+        ExpertLoad {
+            expert,
+            rank,
+            tokens,
+            capacity,
+            latency_ms,
+        }
+    }
+
+    #[test]
+    fn expert_capacity_limits() {
+        let mut b = ExpertBalancer::new(vec![expert(0, 0, 0, 10, 1.0)]);
+        assert_eq!(b.assign(0, 6).unwrap(), 0);
+        // Remaining capacity is 4, so 11 cannot be placed.
+        assert!(b.assign(0, 11).is_err());
+        // An expert with no replica anywhere is rejected too.
+        assert!(b.assign(9, 1).is_err());
+    }
+
+    #[test]
+    fn expert_least_loaded_assignment() {
+        let mut b = ExpertBalancer::new(vec![
+            expert(0, 0, 80, 1000, 5.0),
+            expert(1, 1, 10, 1000, 5.0),
+            expert(2, 0, 0, 1000, 1.0),
+            expert(2, 1, 0, 1000, 1.0),
+        ]);
+        // Rank 0 carries 80 tokens, rank 1 only 10 -> expert 2 lands on rank 1.
+        assert_eq!(b.stats().per_rank, vec![80, 10]);
+        assert_eq!(b.assign(2, 5).unwrap(), 1);
+        assert_eq!(b.stats().per_rank, vec![80, 15]);
+    }
+
+    #[test]
+    fn expert_rebalance_reduces_gap() {
+        let mut b = ExpertBalancer::new(vec![
+            expert(0, 0, 90, 1000, 1.0),
+            expert(0, 1, 0, 1000, 1.0),
+            expert(1, 0, 10, 1000, 1.0),
+            expert(1, 1, 0, 1000, 1.0),
+            expert(2, 0, 0, 1000, 1.0),
+            expert(2, 1, 0, 1000, 1.0),
+        ]);
+        let before = b.stats().gap;
+        assert_eq!(before, 100);
+        let after = b.rebalance();
+        assert!(after < before, "gap {after} should be below {before}");
+        assert_eq!(after, b.stats().gap);
+    }
+
+    #[test]
+    fn expert_assignment_is_deterministic() {
+        fn run() -> Vec<usize> {
+            let mut b = ExpertBalancer::new(vec![
+                expert(0, 0, 0, 100, 1.0),
+                expert(0, 1, 0, 100, 1.0),
+                expert(1, 0, 0, 100, 1.0),
+                expert(1, 1, 0, 100, 1.0),
+            ]);
+            vec![b.assign(0, 5).unwrap(), b.assign(1, 5).unwrap()]
+        }
+        let first = run();
+        assert_eq!(first, run());
+        assert_eq!(first, vec![0, 1]);
+    }
+
+    #[test]
+    fn expert_overflow_error() {
+        // Plain capacity rejection with an oversized token count.
+        let mut small = ExpertBalancer::new(vec![expert(0, 0, 0, 10, 1.0)]);
+        assert!(small.assign(0, u64::MAX).is_err());
+
+        // Genuine u64 overflow when accumulating onto an existing rank load.
+        let mut b = ExpertBalancer::new(vec![
+            expert(0, 0, 0, u64::MAX, 1.0),
+            expert(1, 0, 10, 1000, 1.0),
+            expert(0, 1, 0, 5, 1.0),
+        ]);
+        assert!(b.assign(0, u64::MAX).is_err());
+    }
+
+    #[test]
+    fn expert_loads_reflect_assignments() {
+        let mut b = ExpertBalancer::new(vec![expert(0, 0, 0, 50, 2.5)]);
+        assert_eq!(b.loads().len(), 1);
+        b.assign(0, 7).unwrap();
+        assert_eq!(b.loads()[0].tokens, 7);
+        assert_eq!(b.loads()[0].latency_ms, 2.5);
+        assert_eq!(b.stats().total_tokens, 7);
     }
 }

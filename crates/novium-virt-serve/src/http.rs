@@ -30,6 +30,9 @@ use crate::{
 
 const MAX_HEADER: usize = 64 * 1024;
 const HEADER_TERM: &[u8] = b"\r\n\r\n";
+/// How long the WebSocket endpoint waits for an optional prompt message from
+/// the client before falling back to the default prompt.
+const WS_PROMPT_WAIT_MS: u64 = 200;
 
 // ---------------------------------------------------------------------------
 // Parsed request
@@ -40,6 +43,18 @@ struct Request {
     method: String,
     path: String,
     body: Vec<u8>,
+    /// Lower-cased header names mapped to their trimmed values. Retained so
+    /// the WebSocket upgrade can validate the `Sec-WebSocket-Key` header.
+    headers: Vec<(String, String)>,
+}
+
+impl Request {
+    fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(n, _)| n.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.as_str())
+    }
 }
 
 /// A parse failure that should be returned to the client as an HTTP error,
@@ -97,13 +112,17 @@ async fn read_request<R: AsyncRead + Unpin>(
     let target = parts.next().unwrap_or("").to_string();
 
     let mut content_length = 0usize;
+    let mut headers = Vec::new();
     for line in lines {
         if let Some((name, value)) = line.split_once(':') {
-            if name.trim().eq_ignore_ascii_case("content-length") {
-                content_length = value.trim().parse().map_err(|_| {
+            let name = name.trim();
+            let value = value.trim();
+            if name.eq_ignore_ascii_case("content-length") {
+                content_length = value.parse().map_err(|_| {
                     ReadFailure::Reject(400, "invalid Content-Length header".to_owned())
                 })?;
             }
+            headers.push((name.to_ascii_lowercase(), value.to_string()));
         }
     }
     if content_length > max_body {
@@ -126,7 +145,12 @@ async fn read_request<R: AsyncRead + Unpin>(
 
     let body = buf[header_end..header_end + content_length].to_vec();
     let path = target.split('?').next().unwrap_or(&target).to_string();
-    Ok(Some(Request { method, path, body }))
+    Ok(Some(Request {
+        method,
+        path,
+        body,
+        headers,
+    }))
 }
 
 fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
@@ -221,6 +245,14 @@ pub(crate) async fn handle_connection(
     };
 
     state.metrics.requests.fetch_add(1, Ordering::Relaxed);
+
+    // A WebSocket upgrade takes over the socket: it writes the raw 101
+    // handshake and then streams text frames, so it bypasses the usual
+    // request/response pipeline.
+    if request.method == "GET" && request.path == "/ws" && state.ws_enabled {
+        return handle_ws_upgrade(&mut socket, &request, state, &request_id).await;
+    }
+
     let started = Instant::now();
     let mut response = dispatch(&request, state, &peer).await;
     response.set_request_id(&request_id);
@@ -239,6 +271,102 @@ pub(crate) async fn handle_connection(
         .metrics
         .observe_latency(started.elapsed().as_millis() as u64);
     result
+}
+
+/// Perform the RFC 6455 upgrade on `GET /ws`, then stream generation events
+/// back as JSON text frames followed by a final `{"done":true}` frame.
+async fn handle_ws_upgrade(
+    socket: &mut TcpStream,
+    request: &Request,
+    state: &Arc<AppState>,
+    request_id: &str,
+) -> Result<()> {
+    let upgrade = request.header("upgrade").unwrap_or("");
+    let connection = request.header("connection").unwrap_or("");
+    let handshake_error = if !upgrade.eq_ignore_ascii_case("websocket") {
+        Some("websocket upgrade required")
+    } else if !connection
+        .split(',')
+        .any(|v| v.trim().eq_ignore_ascii_case("upgrade"))
+    {
+        Some("websocket upgrade required")
+    } else if request.header("sec-websocket-key").is_none() {
+        Some("missing Sec-WebSocket-Key header")
+    } else {
+        None
+    };
+
+    if let Some(message) = handshake_error {
+        let mut response = error(400, message);
+        response.set_request_id(request_id);
+        return send_with_timeout(socket, response, request_id, state.limits.write_timeout_ms)
+            .await;
+    }
+
+    let key = request.header("sec-websocket-key").unwrap_or("");
+    let handshake = match crate::ws::handshake_response(key) {
+        Ok(bytes) => bytes,
+        Err(err) => {
+            let mut response = error(400, format!("invalid websocket handshake: {err}"));
+            response.set_request_id(request_id);
+            return send_with_timeout(socket, response, request_id, state.limits.write_timeout_ms)
+                .await;
+        }
+    };
+
+    socket.write_all(&handshake).await?;
+    socket.flush().await?;
+
+    // An optional first text message supplies the prompt; clients that only
+    // want to consume the stream may omit it.
+    let prompt = match tokio::time::timeout(
+        Duration::from_millis(WS_PROMPT_WAIT_MS),
+        crate::ws::recv_text(socket),
+    )
+    .await
+    {
+        Ok(Ok(text)) if !text.trim().is_empty() => text,
+        _ => "Hello".to_string(),
+    };
+
+    let started = Instant::now();
+    let mut rx = match state
+        .generator
+        .generate_stream(prompt, GenParams::default())
+    {
+        Ok(rx) => rx,
+        Err(err) => {
+            let body = json!({ "error": format!("generation failed: {err}") }).to_string();
+            crate::ws::send_text(socket, &body).await?;
+            return Ok(());
+        }
+    };
+
+    let mut first = true;
+    while let Some(event) = rx.recv().await {
+        if first {
+            state
+                .metrics
+                .observe_ttft(started.elapsed().as_millis() as u64);
+            first = false;
+        }
+        state
+            .metrics
+            .tokens
+            .fetch_add(event.tokens as u64, Ordering::Relaxed);
+        let text = serde_json::to_string(&json!({
+            "text": event.text,
+            "finish": event.finish,
+            "tokens": event.tokens,
+        }))?;
+        crate::ws::send_text(socket, &text).await?;
+        if event.finish {
+            break;
+        }
+    }
+    crate::ws::send_text(socket, r#"{"done":true}"#).await?;
+    socket.flush().await?;
+    Ok(())
 }
 
 /// Best-effort `503` for a connection rejected by admission control.
@@ -285,14 +413,35 @@ async fn dispatch(request: &Request, state: &Arc<AppState>, peer: &SocketAddr) -
             serde_json::to_value(novium_virt_build_info::BUILD_INFO)
                 .unwrap_or_else(|_| json!({ "version": "unknown" })),
         ),
-        ("GET", "/health") => Response::json(200, json!({ "status": "ok" })),
+        ("GET", "/health") => {
+            if let Some(health) = &state.health {
+                let snapshot = health.snapshot();
+                let status = if snapshot.live { 200 } else { 503 };
+                Response::json(
+                    status,
+                    serde_json::to_value(snapshot).unwrap_or_else(|_| json!({ "status": "error" })),
+                )
+            } else {
+                Response::json(200, json!({ "status": "ok" }))
+            }
+        }
         ("GET", "/ready") => {
-            if state.shutdown.is_shutdown() || !state.generator.is_ready() {
+            if let Some(health) = &state.health {
+                let snapshot = health.snapshot();
+                let ready = snapshot.ready && !state.shutdown.is_shutdown();
+                let status = if ready { 200 } else { 503 };
+                Response::json(
+                    status,
+                    serde_json::to_value(snapshot)
+                        .unwrap_or_else(|_| json!({ "status": "not_ready" })),
+                )
+            } else if state.shutdown.is_shutdown() || !state.generator.is_ready() {
                 error(503, "service is not ready")
             } else {
                 Response::json(200, json!({ "status": "ready" }))
             }
         }
+        ("GET", "/ws") => error(404, "websocket support is disabled"),
         ("POST", "/shutdown") => {
             // Manual shutdown hook: the primary mechanism on Windows, where no
             // POSIX signal handlers are installed.
@@ -340,6 +489,7 @@ fn is_known_path(path: &str) -> bool {
         "/health"
             | "/build"
             | "/ready"
+            | "/ws"
             | "/shutdown"
             | "/v1/models"
             | "/v1/completions"
@@ -1069,6 +1219,8 @@ mod tests {
             limits,
             shutdown: ShutdownSignal::new(),
             rate_limiter: limiter,
+            health: None,
+            ws_enabled: false,
         })
     }
 
@@ -1077,6 +1229,7 @@ mod tests {
             method: "POST".into(),
             path: path.into(),
             body: body.as_bytes().to_vec(),
+            headers: Vec::new(),
         }
     }
 
@@ -1085,6 +1238,7 @@ mod tests {
             method: "GET".into(),
             path: path.into(),
             body: Vec::new(),
+            headers: Vec::new(),
         }
     }
 
@@ -1403,6 +1557,8 @@ mod tests {
             limits: ServerLimits::default(),
             shutdown: ShutdownSignal::new(),
             rate_limiter: None,
+            health: None,
+            ws_enabled: false,
         })
     }
 
@@ -1503,5 +1659,53 @@ mod tests {
             }
             _ => panic!("expected JSON response"),
         }
+    }
+
+    #[tokio::test]
+    async fn health_and_ready_use_health_state_when_provided() {
+        let health = Arc::new(crate::health::HealthState::new());
+        let state: Arc<AppState> = Arc::new(AppState {
+            generator: Arc::new(Mock),
+            metrics: Arc::new(Metrics::default()),
+            next_id: AtomicU64::new(1),
+            limits: ServerLimits::default(),
+            shutdown: ShutdownSignal::new(),
+            rate_limiter: None,
+            health: Some(Arc::clone(&health)),
+            ws_enabled: false,
+        });
+
+        let response = dispatch(&get("/health"), &state, &peer()).await;
+        assert_eq!(response.status_code(), 200);
+
+        health.set_live(false);
+        assert_eq!(
+            dispatch(&get("/health"), &state, &peer())
+                .await
+                .status_code(),
+            503
+        );
+
+        health.set_ready(false);
+        assert_eq!(
+            dispatch(&get("/ready"), &state, &peer())
+                .await
+                .status_code(),
+            503
+        );
+
+        health.set_live(true);
+        health.set_ready(true);
+        assert_eq!(
+            dispatch(&get("/ready"), &state, &peer())
+                .await
+                .status_code(),
+            200
+        );
+    }
+
+    #[test]
+    fn ws_path_is_registered_as_known() {
+        assert!(is_known_path("/ws"));
     }
 }

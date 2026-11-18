@@ -154,6 +154,23 @@ cargo run -p novium-virt-cli -- serve --model big.gguf --tiered --ram-cache-mb 4
 - **Deterministic mode**: `SamplingParams::deterministic(seed)` for reproducible
   greedy runs and ordered reductions.
 
+### Breadth: models, memory, parallelism, serving
+
+- 69 architecture families in the registry (MoE, vision, audio, Mamba/RWKV,
+  encoder-decoder, diffusion), ternary/BitNet quantization and zero-skipping
+  ternary matvec; multimodal vision/audio→token embedding fusion.
+- All quant families: Q4/Q5/Q8, K-quants, IQ, MXFP4/NVFP4, FP8, TQ1/TQ2.
+- Memory: GPU KV pool, lazy KV blocks, Q8_0 KV, SSD/RAM/device virtual memory
+  with LRU spill, async swap manager with CPU offload tiering, prefix/prompt cache.
+- Parallelism: TP/PP/DP/EP/CP in one planner, all-to-all collective, expert-parallel
+  load balancer, expert-parallel MoE routing across ranks.
+- Batching: static, continuous, chunked-prefill, iteration-level, selective,
+  micro-batch, speculative-assist, beam-parallel, plus out-of-order multi-step
+  scheduling with dependency gating.
+- Serving: HTTP chat/completions/embeddings/messages/rerank, WebSocket streaming,
+  binary `NVP1` protocol, structured health endpoints.
+- Kernel fusion, batch invariance helpers, grammar/JSON/regex guided decoding.
+
 ### Device Fusion (not just tensor parallelism)
 
 `novium-device-fusion` presents the whole heterogeneous mesh — CPU, iGPU,

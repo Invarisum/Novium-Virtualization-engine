@@ -32,6 +32,48 @@ const ALL_FAMILIES: &[&str] = &[
     "stablelm",
     "yi",
     "internlm",
+    "bitnet",
+    "bitnet_b1_58",
+    "ternary",
+    "qwen2moe",
+    "qwen3moe",
+    "deepseek",
+    "deepseek_v2",
+    "deepseek_v3",
+    "llama4",
+    "olmoe",
+    "mixtral8x7b",
+    "jamba",
+    "mistral3",
+    "ministral",
+    "phi4",
+    "gemma3",
+    "nemotron",
+    "mamba2",
+    "rwkv6",
+    "rwkv7",
+    "xlm_roberta",
+    "roberta",
+    "albert",
+    "distilbert",
+    "electra",
+    "t5_v1_1",
+    "flan_t5",
+    "bart",
+    "mbart",
+    "fasterrcnn",
+    "stable_diffusion",
+    "flux",
+    "whisper",
+    "wav2vec2",
+    "encodec",
+    "musicgen",
+    "llava_phi3",
+    "llava_qwen",
+    "gemma3_vision",
+    "qwen2_5vl",
+    "internvl",
+    "idefics2",
 ];
 
 #[test]
@@ -52,13 +94,28 @@ fn aliases_resolve_to_canonical_family() {
         ("qwen2.5", "qwen2"),
         ("gemma-2", "gemma2"),
         ("phi-3", "phi3"),
-        ("deepseek_v3", "deepseek2"),
+        ("deepseekv3", "deepseek_v3"),
         ("qwen2-vl", "qwen2vl"),
         ("LLAVA", "llava"),
         ("command-r", "command_r"),
-        ("mamba2", "mamba"),
+        ("ssm", "mamba"),
+        ("ssm2", "mamba2"),
         ("qwen3.5", "qwen3_5"),
         ("internlm2_5", "internlm"),
+        ("tq", "ternary"),
+        ("bitnet-1bit", "bitnet"),
+        ("bitnetb158", "bitnet_b1_58"),
+        ("qwen2_moe", "qwen2moe"),
+        ("qwen3-moe", "qwen3moe"),
+        ("deepseekv2", "deepseek_v2"),
+        ("llama-4", "llama4"),
+        ("jamba1_5", "jamba"),
+        ("rwkv-7", "rwkv7"),
+        ("roberta-base", "roberta"),
+        ("flan-t5", "flan_t5"),
+        ("gemma3-vision", "gemma3_vision"),
+        ("qwen2.5-vl", "qwen2_5vl"),
+        ("idefics-2", "idefics2"),
     ];
     for (alias, canonical) in cases {
         let spec = lookup(alias).unwrap_or_else(|| panic!("alias {alias} did not resolve"));
@@ -144,11 +201,52 @@ fn resolve_moe_expert_tensors() {
         mla.get("expert_down").map(String::as_str),
         Some("blk.1.ffn_down.0.weight")
     );
+    let mla3 = resolve("deepseek_v3", 1, Some(0)).expect("deepseek_v3 should resolve");
+    assert_eq!(
+        mla3.get("expert_gate").map(String::as_str),
+        Some("blk.1.ffn_gate.0.weight")
+    );
+
+    // Every declared MoE family exposes the expert roles.
+    for arch in [
+        "qwen2moe",
+        "qwen3moe",
+        "deepseek_v2",
+        "deepseek_v3",
+        "llama4",
+        "olmoe",
+        "mixtral8x7b",
+        "jamba",
+    ] {
+        let spec = lookup(arch).expect("MoE family should resolve");
+        assert!(spec.supports_moe, "{arch} should support MoE");
+        let roles = resolve(arch, 0, Some(3)).expect("MoE tensors should resolve");
+        assert_eq!(
+            roles.get("expert_up").map(String::as_str),
+            Some("blk.0.ffn_up.3.weight"),
+            "{arch}"
+        );
+        assert!(roles.contains_key("expert_router"), "{arch}");
+    }
 }
 
 #[test]
 fn resolve_vision_family() {
-    for arch in ["llava", "qwen2vl", "qwen3vl", "pixtral"] {
+    for arch in [
+        "llava",
+        "qwen2vl",
+        "qwen3vl",
+        "pixtral",
+        "llava_phi3",
+        "llava_qwen",
+        "gemma3_vision",
+        "qwen2_5vl",
+        "internvl",
+        "idefics2",
+        "fasterrcnn",
+        "stable_diffusion",
+        "flux",
+    ] {
         let spec = lookup(arch).expect("vision family should resolve");
         assert!(spec.supports_vision, "{arch} should support vision");
         let roles = resolve(arch, 0, None).expect("vision family tensors should resolve");
@@ -222,4 +320,77 @@ fn attention_styles_are_recorded() {
         lookup("mixtral").unwrap().attention,
         AttentionStyle::Gqa
     ));
+
+    // MLA for every deepseek* family, Linear for SSM families, Hybrid for
+    // jamba / llama4 / qwen3_5.
+    for arch in ["deepseek", "deepseek_v2", "deepseek_v3"] {
+        assert_eq!(
+            lookup(arch).unwrap().attention,
+            AttentionStyle::Mla,
+            "{arch}"
+        );
+    }
+    for arch in ["mamba2", "rwkv6", "rwkv7"] {
+        assert_eq!(
+            lookup(arch).unwrap().attention,
+            AttentionStyle::Linear,
+            "{arch}"
+        );
+    }
+    for arch in ["jamba", "llama4", "qwen3_5"] {
+        assert_eq!(
+            lookup(arch).unwrap().attention,
+            AttentionStyle::Hybrid,
+            "{arch}"
+        );
+    }
+    for arch in ["bitnet", "bitnet_b1_58", "ternary"] {
+        let spec = lookup(arch).unwrap();
+        assert_eq!(spec.attention, AttentionStyle::Dense, "{arch}");
+        assert!(!spec.supports_moe && !spec.supports_vision, "{arch}");
+    }
+}
+
+#[test]
+fn registry_has_broad_coverage() {
+    assert!(
+        supported_families().len() >= 55,
+        "expected at least 55 families, got {}",
+        supported_families().len()
+    );
+    assert_eq!(supported_families().len(), ALL_FAMILIES.len());
+
+    // Every family keeps the canonical dense transformer tensor templates
+    // (encoder-decoder families prefix them with `encoder.`).
+    let encoder_decoder = ["t5", "t5_v1_1", "flan_t5", "bart", "mbart"];
+    for family in ALL_FAMILIES {
+        let roles = resolve(family, 7, None).unwrap_or_else(|| panic!("{family} unresolved"));
+        let expected = if encoder_decoder.contains(family) {
+            "encoder.blk.7.attn_q.weight"
+        } else {
+            "blk.7.attn_q.weight"
+        };
+        assert_eq!(
+            roles.get("q").map(String::as_str),
+            Some(expected),
+            "{family} should use canonical dense templates"
+        );
+    }
+}
+
+#[test]
+fn encoder_decoder_families_use_encoder_templates() {
+    for arch in ["t5", "t5_v1_1", "flan_t5", "bart", "mbart"] {
+        let roles = resolve(arch, 0, None).expect("encoder-decoder family should resolve");
+        assert_eq!(
+            roles.get("q").map(String::as_str),
+            Some("encoder.blk.0.attn_q.weight"),
+            "{arch}"
+        );
+        assert_eq!(
+            roles.get("final_norm").map(String::as_str),
+            Some("encoder.output_norm.weight"),
+            "{arch}"
+        );
+    }
 }

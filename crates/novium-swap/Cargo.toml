@@ -1,0 +1,10 @@
+[package]
+name = "novium-swap"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+tracing.workspace = true
+novium-virt-core.workspace = true

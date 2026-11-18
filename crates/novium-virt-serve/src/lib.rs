@@ -9,12 +9,15 @@
 //! buffered responses and chunked SSE streaming.
 
 pub mod chat;
+pub mod health;
 pub mod http;
 pub mod limits;
+pub mod proto;
 pub mod ratelimit;
 pub mod reasoning;
 pub mod shutdown;
 pub mod tools;
+pub mod ws;
 
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -27,11 +30,13 @@ use tokio::net::TcpListener;
 use tokio::sync::mpsc::UnboundedReceiver;
 
 pub use chat::{build_prompt, build_prompt_with_tools};
+pub use health::{HealthSnapshot, HealthState};
 pub use limits::{validate_request, ServerLimits};
 pub use ratelimit::{RateLimiter, TokenBucket};
 pub use reasoning::{strip_tags, ReasoningParser};
 pub use shutdown::{install_signal_handlers, ConnectionGuard, ShutdownSignal};
 pub use tools::{extract_tool_calls, tool_prompt, ToolCall};
+pub use ws::{accept_handshake, recv_text, send_text};
 
 /// Process-wide counter used to tag requests and error envelopes. Kept
 /// independent from `AppState::next_id`, which numbers completion ids.
@@ -243,6 +248,11 @@ pub(crate) struct AppState {
     pub(crate) shutdown: ShutdownSignal,
     /// `None` disables rate limiting entirely (the default).
     pub(crate) rate_limiter: Option<Arc<RateLimiter>>,
+    /// When present, `/health` and `/ready` report this state; otherwise the
+    /// built-in probes are used so existing callers are unaffected.
+    pub(crate) health: Option<Arc<crate::health::HealthState>>,
+    /// Whether the `GET /ws` WebSocket upgrade endpoint is enabled.
+    pub(crate) ws_enabled: bool,
 }
 
 fn build_state(
@@ -251,6 +261,17 @@ fn build_state(
     shutdown: ShutdownSignal,
     rate_limiter: Option<Arc<RateLimiter>>,
 ) -> Arc<AppState> {
+    build_state_with_backends(generator, limits, shutdown, rate_limiter, None, false)
+}
+
+fn build_state_with_backends(
+    generator: Arc<dyn TextGenerator>,
+    limits: ServerLimits,
+    shutdown: ShutdownSignal,
+    rate_limiter: Option<Arc<RateLimiter>>,
+    health: Option<Arc<crate::health::HealthState>>,
+    ws_enabled: bool,
+) -> Arc<AppState> {
     Arc::new(AppState {
         generator,
         metrics: Arc::new(Metrics::default()),
@@ -258,6 +279,8 @@ fn build_state(
         limits,
         shutdown,
         rate_limiter,
+        health,
+        ws_enabled,
     })
 }
 
@@ -285,6 +308,7 @@ async fn serve_loop(
     listener: TcpListener,
     state: Arc<AppState>,
     mut shutdown: ShutdownSignal,
+    binary_enabled: bool,
 ) -> anyhow::Result<()> {
     loop {
         tokio::select! {
@@ -298,6 +322,25 @@ async fn serve_loop(
                 let (socket, peer) = accepted?;
                 let state = Arc::clone(&state);
                 tokio::spawn(async move {
+                    // When the binary backend is enabled, sniff the first four
+                    // bytes so NVP1 clients can share the HTTP port. `peek`
+                    // does not consume the bytes, so HTTP handling is unchanged.
+                    if binary_enabled {
+                        let mut magic = [0u8; 4];
+                        if let Ok(n) = socket.peek(&mut magic).await {
+                            if n == magic.len() && &magic == crate::proto::MAGIC {
+                                if let Err(err) = crate::proto::serve_connection(
+                                    socket,
+                                    Arc::clone(&state.generator),
+                                )
+                                .await
+                                {
+                                    tracing::warn!("binary connection from {peer} failed: {err:#}");
+                                }
+                                return;
+                            }
+                        }
+                    }
                     let guard = match crate::shutdown::try_admit(
                         &state.metrics.inflight,
                         state.limits.max_connections,
@@ -348,7 +391,7 @@ pub async fn run_server_with_policy(
     spawn_limiter_cleanup(&state, &shutdown);
 
     tracing::info!("novium-virt-serve listening on http://{}", bound_addr);
-    serve_loop(listener, state, shutdown).await
+    serve_loop(listener, state, shutdown, false).await
 }
 
 /// Bind `addr` and serve requests until the process is stopped. Each accepted
@@ -399,12 +442,150 @@ pub async fn spawn_server_with_policy(
 
     let loop_shutdown = shutdown.clone();
     tokio::spawn(async move {
-        if let Err(err) = serve_loop(listener, state, loop_shutdown).await {
+        if let Err(err) = serve_loop(listener, state, loop_shutdown, false).await {
             tracing::error!("server accept loop failed: {:#}", err);
         }
     });
 
     Ok(ServerHandle {
+        addr: bound_addr,
+        shutdown,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Additional serving backends (WebSocket / binary)
+// ---------------------------------------------------------------------------
+
+/// Bind `addr` and serve HTTP, optionally with the WebSocket upgrade endpoint
+/// and the NVP1 binary backend enabled on the same port.
+///
+/// Binary clients are detected by the `NVP1` magic at the start of a
+/// connection; all other connections are handled as ordinary HTTP/1.1.
+pub async fn run_server_with_backends(
+    generator: Arc<dyn TextGenerator>,
+    addr: &str,
+    limits: ServerLimits,
+    shutdown: ShutdownSignal,
+    enable_ws: bool,
+    enable_binary: bool,
+) -> anyhow::Result<()> {
+    let health = Arc::new(HealthState::new());
+    run_server_with_health(
+        generator,
+        addr,
+        limits,
+        shutdown,
+        health,
+        enable_ws,
+        enable_binary,
+    )
+    .await
+}
+
+/// Like [`run_server_with_backends`], but with a caller-supplied health state
+/// that the embedding application can update at runtime.
+pub async fn run_server_with_health(
+    generator: Arc<dyn TextGenerator>,
+    addr: &str,
+    limits: ServerLimits,
+    shutdown: ShutdownSignal,
+    health: Arc<HealthState>,
+    enable_ws: bool,
+    enable_binary: bool,
+) -> anyhow::Result<()> {
+    limits.validate()?;
+    let listener = TcpListener::bind(addr).await?;
+    let bound_addr = listener.local_addr()?;
+    let state = build_state_with_backends(
+        generator,
+        limits,
+        shutdown.clone(),
+        None,
+        Some(health),
+        enable_ws,
+    );
+    spawn_limiter_cleanup(&state, &shutdown);
+
+    tracing::info!(
+        "novium-virt-serve listening on http://{} (ws={}, binary={})",
+        bound_addr,
+        enable_ws,
+        enable_binary
+    );
+    serve_loop(listener, state, shutdown, enable_binary).await
+}
+
+/// Spawn a backend-enabled HTTP server on the current Tokio runtime.
+///
+/// Returns the bound address and a shutdown handle, mirroring [`spawn_server`].
+pub async fn spawn_server_with_backends(
+    generator: Arc<dyn TextGenerator>,
+    addr: &str,
+    limits: ServerLimits,
+    enable_ws: bool,
+    enable_binary: bool,
+) -> anyhow::Result<ServerHandle> {
+    limits.validate()?;
+    let listener = TcpListener::bind(addr).await?;
+    let bound_addr = listener.local_addr()?;
+    let shutdown = ShutdownSignal::new();
+    let state = build_state_with_backends(
+        generator,
+        limits,
+        shutdown.clone(),
+        None,
+        Some(Arc::new(HealthState::new())),
+        enable_ws,
+    );
+    spawn_limiter_cleanup(&state, &shutdown);
+
+    let loop_shutdown = shutdown.clone();
+    tokio::spawn(async move {
+        if let Err(err) = serve_loop(listener, state, loop_shutdown, enable_binary).await {
+            tracing::error!("backend server accept loop failed: {:#}", err);
+        }
+    });
+
+    Ok(ServerHandle {
+        addr: bound_addr,
+        shutdown,
+    })
+}
+
+/// Spawn an HTTP server with the `GET /ws` WebSocket upgrade endpoint enabled.
+pub async fn spawn_ws_server(
+    generator: Arc<dyn TextGenerator>,
+    addr: &str,
+    limits: ServerLimits,
+) -> anyhow::Result<ServerHandle> {
+    spawn_server_with_backends(generator, addr, limits, true, false).await
+}
+
+/// Handle for a standalone NVP1 binary server started by [`spawn_binary_server`].
+pub struct BinaryServerHandle {
+    /// The actual locally bound address (useful when port `0` was requested).
+    pub addr: SocketAddr,
+    /// Trigger this to stop the server's accept loop gracefully.
+    pub shutdown: ShutdownSignal,
+}
+
+/// Bind a dedicated listener for the NVP1 binary protocol and run its accept
+/// loop on the current Tokio runtime.
+pub async fn spawn_binary_server(
+    generator: Arc<dyn TextGenerator>,
+    addr: &str,
+) -> anyhow::Result<BinaryServerHandle> {
+    let listener = TcpListener::bind(addr).await?;
+    let bound_addr = listener.local_addr()?;
+    let shutdown = ShutdownSignal::new();
+    let loop_shutdown = shutdown.clone();
+    tokio::spawn(async move {
+        if let Err(err) = crate::proto::serve_listener(listener, generator, loop_shutdown).await {
+            tracing::error!("binary server accept loop failed: {:#}", err);
+        }
+    });
+    Ok(BinaryServerHandle {
         addr: bound_addr,
         shutdown,
     })

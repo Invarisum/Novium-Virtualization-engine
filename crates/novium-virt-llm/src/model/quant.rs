@@ -3,6 +3,7 @@
 
 use crate::model::gguf::GgufTensorType;
 use anyhow::{bail, Result};
+use novium_virt_kernels::ternary_dot;
 use std::collections::HashMap;
 
 // ---------------------------------------------------------------------------
@@ -743,6 +744,77 @@ pub fn dequantize_with_sidecar(
     }
     out.truncate(num_elements);
     Ok(out)
+}
+
+// ---------------------------------------------------------------------------
+// ternary (-1/0/+1) weights
+// ---------------------------------------------------------------------------
+
+/// Quantize `x` to ternary weights plus per-element dequantization scales.
+///
+/// Values whose magnitude is at or below `threshold` become `0` (with a zero
+/// scale); otherwise the weight is the sign and the scale is `|x|`, so
+/// `scale * weight` reconstructs the original value exactly. This is the
+/// tooling counterpart of the GGUF TQ1_0/TQ2_0 ternary formats.
+pub fn quantize_ternary(x: &[f32], threshold: f32) -> (Vec<i8>, Vec<f32>) {
+    let threshold = threshold.abs();
+    let mut weights = Vec::with_capacity(x.len());
+    let mut scales = Vec::with_capacity(x.len());
+    for &value in x {
+        if value > threshold {
+            weights.push(1);
+            scales.push(value);
+        } else if value < -threshold {
+            weights.push(-1);
+            scales.push(-value);
+        } else {
+            weights.push(0);
+            scales.push(0.0);
+        }
+    }
+    (weights, scales)
+}
+
+/// Fast matrix-vector product for ternary weights.
+///
+/// `weights_ternary` is row-major `[out_dim, in_dim]` with one `i8` per weight
+/// (`-1`/`0`/`+1`); dequantization is `scale * value`. `scales` may be:
+/// * one scale per weight (`scales.len() >= out_dim * in_dim`, as produced by
+///   [`quantize_ternary`]),
+/// * one scale per output row (`scales.len() == out_dim`), or
+/// * a single broadcast scale (`scales.len() == 1` / empty means unit scale).
+///
+/// Rows shorter than `in_dim` are zero padded; missing inputs read as zero.
+pub fn ternary_matvec(
+    weights_ternary: &[i8],
+    scales: &[f32],
+    input: &[f32],
+    in_dim: usize,
+    out_dim: usize,
+) -> Vec<f32> {
+    let mut out = vec![0.0f32; out_dim];
+    if in_dim == 0 || out_dim == 0 {
+        return out;
+    }
+    let per_row = scales.len() == out_dim;
+    let per_weight = scales.len() >= out_dim.saturating_mul(in_dim);
+
+    for o in 0..out_dim {
+        let base = o.saturating_mul(in_dim).min(weights_ternary.len());
+        let end = base.saturating_add(in_dim).min(weights_ternary.len());
+        let row = &weights_ternary[base..end];
+        let x = &input[..row.len().min(input.len())];
+        let row_scales: &[f32] = if per_row {
+            &scales[o..o + 1]
+        } else if per_weight {
+            &scales[base..base + row.len()]
+        } else {
+            // Broadcast (len 1 / empty) or a scale vector shared by all rows.
+            scales
+        };
+        out[o] = ternary_dot(row, row_scales, x);
+    }
+    out
 }
 
 // ---- quantization lookup tables ----
@@ -4891,5 +4963,102 @@ mod tests {
             let e = dequantize(t, &[0u8; 16], 32).unwrap_err();
             assert!(e.to_string().contains("retired"));
         }
+    }
+
+    #[test]
+    fn test_quantize_ternary_roundtrip() {
+        let x = [0.9f32, -0.25, 0.0, -1.5, 0.05, 2.0, -0.8, 0.3];
+        let (weights, scales) = quantize_ternary(&x, 0.2);
+        assert_eq!(weights, [1i8, -1, 0, -1, 0, 1, -1, 1]);
+        for i in 0..x.len() {
+            if weights[i] != 0 {
+                // dequant = scale * sign reconstructs x for active weights.
+                assert!((scales[i] * weights[i] as f32 - x[i]).abs() < 1e-6);
+            } else {
+                // Sub-threshold values are intentionally zeroed.
+                assert_eq!(scales[i], 0.0);
+                assert!(x[i].abs() <= 0.2);
+            }
+        }
+        assert_eq!(scales[2], 0.0);
+        assert_eq!(scales[4], 0.0);
+    }
+
+    #[test]
+    fn test_ternary_matvec_matches_f32_reference() {
+        let (out_dim, in_dim) = (7usize, 33usize);
+        let mut state = 12345u32;
+        let mut next = || {
+            state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+            state
+        };
+        let mut weights = Vec::with_capacity(out_dim * in_dim);
+        let mut scales = Vec::with_capacity(out_dim * in_dim);
+        for _ in 0..out_dim * in_dim {
+            let r = next();
+            let value = match r % 5 {
+                0 => -1i8,
+                1 => 0,
+                _ => 1,
+            };
+            weights.push(value);
+            scales.push(((r >> 8) % 1000) as f32 * 0.001 + 0.01);
+        }
+        let input: Vec<f32> = (0..in_dim)
+            .map(|_| ((next() >> 8) % 2000) as f32 * 0.001 - 1.0)
+            .collect();
+
+        let got = ternary_matvec(&weights, &scales, &input, in_dim, out_dim);
+        assert_eq!(got.len(), out_dim);
+        for o in 0..out_dim {
+            let expected: f32 = (0..in_dim)
+                .map(|k| weights[o * in_dim + k] as f32 * scales[o * in_dim + k] * input[k])
+                .sum();
+            assert!(
+                (got[o] - expected).abs() < 1e-4,
+                "row {o}: got {} want {}",
+                got[o],
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn test_ternary_matvec_row_and_broadcast_scales() {
+        let (out_dim, in_dim) = (3usize, 4usize);
+        let weights = [1i8, -1, 0, 1, -1, 1, 1, 0, 0, 1, -1, 1];
+        let input = [1.0f32, 2.0, 3.0, 4.0];
+        let row_scales = [0.5f32, 1.5, 2.0];
+
+        let got = ternary_matvec(&weights, &row_scales, &input, in_dim, out_dim);
+        for o in 0..out_dim {
+            let expected: f32 = row_scales[o]
+                * (0..in_dim)
+                    .map(|k| weights[o * in_dim + k] as f32 * input[k])
+                    .sum::<f32>();
+            assert!((got[o] - expected).abs() < 1e-5, "row {o}");
+        }
+
+        let broadcast = ternary_matvec(&weights, &[0.5], &input, in_dim, out_dim);
+        for o in 0..out_dim {
+            let expected: f32 = 0.5
+                * (0..in_dim)
+                    .map(|k| weights[o * in_dim + k] as f32 * input[k])
+                    .sum::<f32>();
+            assert!((broadcast[o] - expected).abs() < 1e-5, "row {o}");
+        }
+    }
+
+    #[test]
+    fn test_ternary_matvec_empty_guards() {
+        assert!(ternary_matvec(&[], &[], &[], 0, 3)
+            .iter()
+            .all(|&v| v == 0.0));
+        assert!(ternary_matvec(&[1], &[1.0], &[2.0], 0, 2)
+            .iter()
+            .all(|&v| v == 0.0));
+        // Short weight/input slices are zero padded instead of panicking.
+        let got = ternary_matvec(&[1, -1], &[1.0], &[3.0, 4.0, 5.0], 3, 1);
+        assert_eq!(got, vec![-1.0]);
     }
 }
