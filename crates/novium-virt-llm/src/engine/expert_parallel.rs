@@ -1,4 +1,4 @@
-//! Sparse MoE expert-parallel (EP) dispatch/combine, DeepInfer-style.
+//! Sparse MoE expert-parallel (EP) dispatch/combine with top-k routing.
 //!
 //! Experts are sharded contiguously across ranks: an expert `e` lives on
 //! `e / experts_per_rank`. For every token the top-k router selects experts

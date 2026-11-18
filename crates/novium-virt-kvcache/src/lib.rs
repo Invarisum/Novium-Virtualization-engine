@@ -1,4 +1,4 @@
-//! Paged KV-cache engine: vLLM-style block pool with copy-on-write sharing.
+//! Paged KV-cache engine: block pool with copy-on-write sharing.
 //!
 //! Manages fixed-size blocks of KV-cache memory across layers, enabling
 //! prefix caching and zero-copy block migration between devices.
@@ -1208,7 +1208,7 @@ mod tests {
         let h = store.hash_blocks(1, 0, 0, 2).unwrap();
         store.cache_prefix(h, 0, blocks.clone()).unwrap();
 
-        // Share the same prefix into a second request (vLLM-style reuse).
+        // Share the same prefix into a second request (prefix reuse).
         store.share_block(1, 0, 0, 2, 0).unwrap();
         store.share_block(1, 0, 1, 2, 0).unwrap();
         assert_eq!(store.get_block(2, 0, 0).unwrap().data[0], 11);

@@ -1,4 +1,4 @@
-//! BPE tokenizer for text-to-token conversion (llama.cpp / GPT-2 semantics).
+//! BPE tokenizer for text-to-token conversion (subword pre-tokenization semantics).
 //!
 //! The vocabulary, merge table, special tokens and byte-fallback table are all
 //! derived from GGUF `tokenizer.ggml.*` metadata via [`TokenizerSpec`].
@@ -340,7 +340,7 @@ fn is_number(c: char) -> bool {
     c.is_numeric()
 }
 
-/// Length (in chars) of a GPT-2 style contraction starting at `chars[i]`.
+/// Length (in chars) of a subword contraction starting at `chars[i]`.
 fn contraction_len(chars: &[char], i: usize) -> Option<usize> {
     if chars.get(i) != Some(&'\'') {
         return None;
@@ -354,7 +354,7 @@ fn contraction_len(chars: &[char], i: usize) -> Option<usize> {
     None
 }
 
-/// GPT-2 style pre-tokenization implemented manually:
+/// Subword BPE pre-tokenization implemented manually:
 /// `'s|'t|'re|'ve|'m|'ll|'d| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)|\s+`
 fn pre_tokenize(text: &str) -> Vec<String> {
     let chars: Vec<char> = text.chars().collect();

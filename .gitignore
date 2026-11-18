@@ -27,6 +27,9 @@ __pycache__/
 *.egg-info/
 .venv/
 venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
 
 # Editor / OS caches (project config folders are kept)
 .DS_Store
@@ -46,5 +49,21 @@ Thumbs.db
 .env.*
 !.env.example
 
-# Test / scratch output
+# Model weights and large binaries (never commit checkpoints)
+*.gguf
+*.ggml
+*.safetensors
+*.onnx
+*.pt
+*.pth
+*.bin
+*.wasm
+*.exe
+*.out
+
+# Test / coverage output
 nve-tiny-*.gguf
+coverage/
+.coverage
+*.profraw
+*.profdata

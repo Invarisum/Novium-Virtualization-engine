@@ -1,6 +1,6 @@
 //! Named, shareable KV contexts built on top of the paged KV-cache store.
 //!
-//! vLLM-style prefix caches are local to one engine instance. A
+//! Prefix caches in single-instance engines stay local to one process. A
 //! [`ContextFabric`] makes KV state a first-class, named object: contexts can
 //! be *forked* (blocks shared copy-on-write), *merged* (bytes averaged into a
 //! fresh set of blocks), *published* over RDMA/TCP and *subscribed* on another

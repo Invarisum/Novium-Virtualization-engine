@@ -1,4 +1,4 @@
-//! DeepSeek-style Multi-head Latent Attention (MLA), explicit MHA/GQA helpers,
+//! Multi-head Latent Attention (MLA), explicit MHA/GQA helpers,
 //! and hybrid attention scheduling.
 //!
 //! # Layout conventions (important)
@@ -36,7 +36,7 @@
 use anyhow::Result;
 use novium_virt_kernels::dot_f32;
 
-/// Configuration for DeepSeek-style Multi-head Latent Attention.
+/// Configuration for Multi-head Latent Attention.
 #[derive(Debug, Clone)]
 pub struct MlaConfig {
     pub num_heads: usize,
@@ -207,7 +207,7 @@ pub fn mla_attention(
     Ok(out)
 }
 
-/// Build the absorbed projection matrices for the DeepSeek MLA trick.
+/// Build the absorbed projection matrices for latent attention.
 ///
 /// # Input layout
 ///
@@ -289,7 +289,7 @@ pub enum AttentionKind {
     Mha,
     /// Grouped-query attention (several query heads share a KV head).
     Gqa,
-    /// DeepSeek-style multi-head latent attention.
+    /// Multi-head latent attention.
     Mla,
     /// Full attention restricted to the last `window` tokens (inclusive).
     Sliding { window: usize },

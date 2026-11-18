@@ -10,7 +10,7 @@
 //! ## Performance features
 //!
 //! - **Optional Q8_0 KV cache.** [`NanoEngine::set_kv_quantized`] switches the
-//!   K/V cache from `f32` (4 bytes/value) to packed GGML Q8_0 blocks (34 bytes
+//!   K/V cache from `f32` (4 bytes/value) to packed Q8_0 blocks (34 bytes
 //!   per 32 values, ~1.06 bytes/value), cutting its live footprint ~4x.
 //! - **Dequantized-row scratch cache.** A tiny direct-mapped cache holds the
 //!   most recently dequantized weight rows so repeated matvec reads of the
@@ -45,9 +45,9 @@ pub const NANO_MAX_SCRATCH: usize = 1 << 8;
 /// f32 representation (`NANO_MAX_KV * 4`) or the packed Q8_0 representation.
 const KV_RAW_BYTES: usize = NANO_MAX_KV * 4;
 
-/// Number of values in one GGML quantized block.
+/// Number of values in one quantized block.
 const Q_BLOCK: usize = 32;
-/// Byte size of one GGML Q8_0 block.
+/// Byte size of one packed Q8_0 block.
 const Q8_BLOCK_BYTES: usize = 34;
 
 /// Byte footprint of one K/V cache in the active format.

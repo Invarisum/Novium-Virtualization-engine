@@ -14,7 +14,7 @@ e.g. LLM **prefill → GPU cluster**, **decode/token-gen → edge NPU** — with
 | DMA transfers | `novium-virt-dma` + `cxx/nve_dma.cc` — async descriptor rings, bandwidth governor |
 | Fabric / scale-out | `novium-virt-rdma` — RDMA verbs abstraction w/ TCP fallback so it runs everywhere today, verbs on IB/RoCE hosts |
 | PCIe drivers | `novium-virt-kernel::pcie` — BAR enumeration, MSI-X affinity, link-speed query (lspci/sysfs on Linux, stub on Windows) |
-| KV-cache engine | `novium-virt-kvcache` — vLLM-style paged attention block pool, copy-on-write sharing, per-layer block tables, zero-copy migration |
+| KV-cache engine | `novium-virt-kvcache` — paged attention block pool, copy-on-write sharing, per-layer block tables, zero-copy migration |
 
 ## Layout
 
@@ -34,7 +34,7 @@ Novium Virtualization engine/
   crates/novium-virt-gpu/     # CUDA/ROCm/Metal/oneAPI backend registry
   crates/novium-virt-execution/ # layer partitioning + CPU tensor-parallel shards
   crates/novium-virt-llm/     # GGUF loader, BPE tokenizer, transformer, batching, tiering
-  crates/novium-virt-serve/   # OpenAI-compatible HTTP API + SSE streaming
+  crates/novium-virt-serve/   # HTTP chat/completions API + SSE streaming
   crates/novium-virt-runtime/ # auto-slicer: prefill vs decode routing, no-rewrite API
   crates/novium-virt-cli/     # `nve` CLI: mesh, generate, serve
   python/novium_virt/         # Python bindings (ctypes over C ABI)
@@ -54,7 +54,7 @@ $env:PATH = "C:\msys64\ucrt64\bin;$env:PATH"
 cargo test --workspace
 ```
 
-## LLM inference and OpenAI-compatible serving
+## LLM inference and HTTP serving
 
 The `novium-virt-llm` crate is a working GGUF inference engine; `novium-virt-serve`
 exposes it over HTTP. Features:
@@ -75,7 +75,7 @@ exposes it over HTTP. Features:
 # one-shot generation
 cargo run -p novium-virt-cli -- generate --model model.gguf --prompt "Hello" --max-tokens 64
 
-# OpenAI-compatible API on :8080 (chat/completions, completions, models, health, metrics)
+# HTTP API on :8080 (chat/completions, completions, models, health, metrics)
 cargo run -p novium-virt-cli -- serve --model model.gguf --addr 127.0.0.1:8080 --max-batch 32
 
 curl http://127.0.0.1:8080/v1/chat/completions -H "Content-Type: application/json" `
@@ -122,7 +122,7 @@ Python: `plan(wl, virtual_accelerator=True)` or `NVE_VIRTUAL_ACCELERATOR=1`.
 Shipped: GGUF v2/v3 + all quant dequantizers, real BPE tokenizer, multi-arch
 config metadata, full transformer prefill/decode, paged KV with prefix cache,
 continuous batching with chunked prefill and streaming, full sampler,
-OpenAI-compatible HTTP API, metrics, and an end-to-end synthetic-GGUF test.
+HTTP chat/completions API, metrics, and an end-to-end synthetic-GGUF test.
 
 ### Tiered layer serving (AirLLM-style)
 
@@ -205,7 +205,7 @@ cargo run -p novium-nano-host -- model.gguf 32
 - **Live thermal migration** (`runtime::migration`): hysteresis + rate-limited
   plans that move a running request off a hot device before it throttles.
 
-### DeepInfer-class features
+### Advanced attention, MoE, and decoding features
 
 - **Attention**: MLA (latent KV + absorbed queries), explicit MHA/GQA, CSA and
   CSA2 sparse attention with block/token top-k selection, sliding-window and
@@ -227,7 +227,7 @@ cargo run -p novium-nano-host -- model.gguf 32
   managed/SVM allocations for them, and `nve mesh` labels detected iGPUs.
   MLA metadata (`attention.*_lora_rank`, `qk_*_head_dim`, `nve.attention_pattern`)
   is parsed into `ModelConfig`; automatic MLA layer dispatch still requires
-  DeepSeek-specific GGUF tensor naming in the loader.
+  model-specific GGUF tensor naming in the loader.
 
 ### Device kernels and distributed inference
 
@@ -245,7 +245,7 @@ cargo run -p novium-nano-host -- model.gguf 32
 - **Fast prefill**: tiled FlashAttention with online softmax, plus fused
   RMSNorm / RoPE / SiLU-mul kernels.
 - **Batching**: continuous batching, chunked prefill, Q8_0 quantized KV
-  (`--kv-quant`), LRU prefix cache, OpenAI-compatible SSE streaming.
+  (`--kv-quant`), LRU prefix cache, SSE streaming.
 - **Speculative decoding**: draft proposes γ tokens, target verifies in one
   pass and replays KV on rejection — `nve generate --draft draft.gguf`.
 - **Tensor parallelism**: `--tensor-parallel N` shards projections across N CPU

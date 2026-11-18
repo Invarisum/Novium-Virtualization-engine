@@ -381,7 +381,7 @@ fn handle_embeddings(request: &Request, state: &Arc<AppState>) -> Response {
     };
 
     // `dimensions` optionally truncates each returned vector. `encoding_format`
-    // is accepted for OpenAI compatibility; float arrays are always returned.
+    // is accepted by the chat API; float arrays are always returned.
     if let Some(dimensions) = parsed.dimensions {
         for embedding in &mut embeddings {
             embedding.truncate(dimensions);
@@ -876,7 +876,7 @@ mod tests {
     }
 
     #[test]
-    fn sse_chunks_follow_openai_delta_format() {
+    fn sse_chunks_follow_delta_format() {
         let ctx = StreamCtx {
             id: "chatcmpl-1".into(),
             created: 0,

@@ -20,7 +20,7 @@ pub fn build_prompt(messages: &[ChatMessage], model: &str) -> String {
 }
 
 /// Render chat messages into a prompt, appending a short instruction block that
-/// describes the supplied tools (OpenAI `tools` JSON) when any are present.
+/// describes the supplied tools (JSON tool definitions) when any are present.
 ///
 /// `build_prompt` keeps its original signature; callers that accept tool calls
 /// use this variant instead.
@@ -48,7 +48,7 @@ fn tools_instruction_block(tools: &Value) -> String {
 
     let mut out = String::from("Available tools:\n");
     for tool in items {
-        // OpenAI tools are `{"type":"function","function":{...}}`; fall back to
+        // Tool definitions are `{"type":"function","function":{...}}`; fall back to
         // the tool object itself for simpler/older shapes.
         let function = tool.get("function").unwrap_or(tool);
         let name = function.get("name").and_then(Value::as_str).unwrap_or("unnamed");

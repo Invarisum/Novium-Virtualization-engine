@@ -1,4 +1,4 @@
-//! `nve` CLI: mesh demo, generation, and OpenAI-compatible serving.
+//! `nve` CLI: mesh demo, generation, and HTTP serving.
 use anyhow::{anyhow, Result};
 use novium_virt_core::edge::EdgeProfile;
 use novium_virt_core::{Affinity, Arch, DeviceMesh, DeviceSpec, PhaseSpec, Workload};
@@ -158,7 +158,7 @@ async fn main() -> Result<()> {
                 max_batch, chunk_size, max_wait_ms: 4, ..BatchConfig::default()
             }));
             batch.clone().run_loop();
-            tracing::info!(%addr, max_batch, "OpenAI-compatible API listening");
+            tracing::info!(%addr, max_batch, "HTTP API listening");
             novium_virt_serve::run_server(batch, &addr).await?;
         }
         _ => {

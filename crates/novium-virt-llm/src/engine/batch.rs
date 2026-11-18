@@ -1,7 +1,7 @@
 //! Continuous batching scheduler: chunked prefill, iteration-level decode,
 //! streaming responses and prefix-cache aware request admission.
 //!
-//! Scheduler policies mirror vLLM: priority/arrival ordered admission, a KV
+//! Scheduler policies: priority/arrival ordered admission, a KV
 //! token budget with preemption, per-tick prefill budgeting, deadlines and
 //! request cancellation.
 

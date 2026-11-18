@@ -1,4 +1,4 @@
-//! OpenAI-compatible HTTP serving layer for the Novium LLM engine.
+//! HTTP serving layer for the Novium LLM engine.
 //!
 //! A tiny, dependency-free HTTP/1.1 server built directly on `tokio::net::TcpListener`.
 //! It exposes `/health`, `/v1/models`, `/v1/completions`, `/v1/chat/completions`,
@@ -39,7 +39,7 @@ pub(crate) fn next_request_id() -> String {
 // Generation interface
 // ---------------------------------------------------------------------------
 
-/// Sampling / generation parameters, mirroring the common OpenAI knobs plus a
+/// Sampling / generation parameters, covering the usual generation controls plus a
 /// few extras (`top_k`, `min_p`, `repetition_penalty`).
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
 pub struct GenParams {
@@ -397,7 +397,7 @@ pub async fn spawn_server_with_policy(
 }
 
 // ---------------------------------------------------------------------------
-// OpenAI-style request / response models
+// Request / response models
 // ---------------------------------------------------------------------------
 
 /// A JSON field that accepts either a single value or a list of values.
@@ -456,7 +456,7 @@ pub struct ChatCompletionRequest {
     pub presence_penalty: Option<f32>,
     pub seed: Option<u64>,
     pub logprobs: Option<usize>,
-    /// OpenAI tool/function definitions. Kept as raw JSON so no new deps are
+    /// Tool/function definitions. Kept as raw JSON so no new deps are
     /// required; forwarded to prompt construction by the HTTP layer.
     pub tools: Option<serde_json::Value>,
     pub tool_choice: Option<serde_json::Value>,
@@ -481,7 +481,7 @@ fn params_from(
         top_p,
         min_p: None,
         max_tokens,
-        // OpenAI's frequency/presence penalties are approximated by the
+        // Frequency/presence penalties are approximated by the
         // generator's repetition penalty when no native field is supplied.
         repetition_penalty: frequency_penalty
             .or(presence_penalty)
@@ -554,7 +554,7 @@ pub struct Choice {
     pub finish_reason: Option<String>,
     pub logprobs: Option<serde_json::Value>,
     /// Chat responses use `message` instead of `text`; included here when the
-    /// request was a chat completion so the payload is OpenAI compatible.
+    /// request was a chat completion so the payload has the standard chat shape.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub message: Option<ChatMessageResponse>,
 }
@@ -577,7 +577,7 @@ pub struct CompletionResponse {
 }
 
 // ---------------------------------------------------------------------------
-// Embeddings (OpenAI-compatible)
+// Embeddings
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Deserialize)]
@@ -634,7 +634,7 @@ pub struct EmbeddingResponse {
 // Error envelope
 // ---------------------------------------------------------------------------
 
-/// OpenAI-compatible error object used for every non-2xx response.
+/// HTTP error object used for every non-2xx response.
 #[derive(Debug, Clone, Serialize)]
 pub struct ApiError {
     pub message: String,
@@ -659,7 +659,7 @@ impl ApiError {
         }
     }
 
-    /// Build an error with the conventional OpenAI `type` for an HTTP status.
+    /// Build an error with the conventional `type` for an HTTP status.
     pub fn for_status(status: u16, message: impl Into<String>) -> Self {
         let kind = match status {
             400 | 404 | 405 | 408 | 413 | 431 => "invalid_request_error",

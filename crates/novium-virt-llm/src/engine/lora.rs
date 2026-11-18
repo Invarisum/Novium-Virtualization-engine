@@ -1,4 +1,4 @@
-//! vLLM-style multi-LoRA: named adapters applied as low-rank weight deltas.
+//! Multi-LoRA: named adapters applied as low-rank weight deltas.
 
 use std::collections::HashMap;
 

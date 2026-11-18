@@ -1,4 +1,4 @@
-//! Dequantization helpers for the GGML tensor types supported by nano.
+//! Dequantization helpers for the quantizedtensor types supported by nano.
 //!
 //! All byte order is little-endian, matching GGUF on-disk layout.
 
@@ -83,7 +83,7 @@ pub fn bf16_to_f32(b: u16) -> f32 {
     f32::from_bits((b as u32) << 16)
 }
 
-/// Dequantize one GGML Q4_0 block (18 bytes) into 32 floats.
+/// Dequantize one quantizedQ4_0 block (18 bytes) into 32 floats.
 ///
 /// Layout: 2 bytes of little-endian f16 scale, then 16 bytes holding 32
 /// 4-bit values (low nibble first). Each nibble is signed in `[-8, 7]` and
@@ -101,7 +101,7 @@ pub fn dequant_q4_0_block(block: &[u8; 18], dst: &mut [f32; 32]) {
     }
 }
 
-/// Dequantize one GGML Q8_0 block (34 bytes) into 32 floats.
+/// Dequantize one quantizedQ8_0 block (34 bytes) into 32 floats.
 ///
 /// Layout: 2 bytes of little-endian f16 scale, then 32 signed bytes.
 pub fn dequant_q8_0_block(block: &[u8; 34], dst: &mut [f32; 32]) {
@@ -113,7 +113,7 @@ pub fn dequant_q8_0_block(block: &[u8; 34], dst: &mut [f32; 32]) {
     }
 }
 
-/// Quantize 32 floats into one GGML Q8_0 block (34 bytes).
+/// Quantize 32 floats into one quantizedQ8_0 block (34 bytes).
 ///
 /// The per-block scale is `amax / 127` stored as f16; the quantization then
 /// uses that *rounded* scale so dequantization reproduces the values as
@@ -159,7 +159,7 @@ pub fn quantize_q8_0_block(src: &[f32; 32], dst: &mut [u8; 34]) {
     }
 }
 
-/// Dequantize `dst.len()` elements of the given GGML type from `src`,
+/// Dequantize `dst.len()` elements of the given quantizedtype from `src`,
 /// starting at flat element index `start_elem`.
 ///
 /// Element-granular starting offsets let callers dequantize a single weight
@@ -268,7 +268,7 @@ pub fn dequant_slice(
     }
 }
 
-/// Dequantize `dst.len()` elements of the given GGML type from `src`.
+/// Dequantize `dst.len()` elements of the given quantizedtype from `src`.
 ///
 /// `dst.len()` is treated as the exact element count to produce. For
 /// quantized blocks this allows a sliced row whose element count is not a

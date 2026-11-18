@@ -140,7 +140,7 @@ pub struct ModelConfig {
     pub ffn_intermediate_size: Option<usize>,
     pub sliding_window: usize,
     pub swa_chunk_size: usize,
-    /// MLA latent ranks (DeepSeek-style); zero disables MLA.
+    /// MLA latent ranks; zero disables MLA.
     pub q_lora_rank: usize,
     pub kv_lora_rank: usize,
     pub qk_rope_head_dim: usize,

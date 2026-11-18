@@ -1,4 +1,4 @@
-//! Guided / constrained decoding for the sampling loop (vLLM-style).
+//! Guided / constrained decoding for the sampling loop.
 //!
 //! This module exposes two constraint modes and a token-level mask that can be
 //! applied directly to a logit vector before sampling:

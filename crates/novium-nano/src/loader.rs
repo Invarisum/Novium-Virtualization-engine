@@ -81,7 +81,7 @@ fn skip_value(bytes: &[u8], cur: &mut usize, typ: u32) -> NanoResult<()> {
     }
 }
 
-/// Byte length of a tensor of `elements` elements for a supported GGML type.
+/// Byte length of a tensor of `elements` elements for a supported quantized type.
 fn tensor_byte_len(typ: u32, elements: usize) -> NanoResult<usize> {
     match typ {
         0 => elements.checked_mul(4).ok_or(NanoError::BufferTooSmall),

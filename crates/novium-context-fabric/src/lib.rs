@@ -3,7 +3,7 @@
 //! NVE's shared context fabric: named KV contexts that agents can fork, merge
 //! and publish across processes and machines.
 //!
-//! vLLM prefix caches are instance-local. Here KV state is a first-class,
+//! Prefix caches in single-instance engines are local. Here KV state is a first-class,
 //! shareable object: a [`ContextFabric`] owns a paged block pool plus a
 //! name-to-context directory. [`ContextId`]s identify contexts,
 //! [`SharedContext`] records their shape and handle count, and

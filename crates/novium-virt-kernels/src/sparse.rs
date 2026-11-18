@@ -1,4 +1,4 @@
-//! DeepInfer-style sparse attention kernels.
+//! Sparse attention kernels with block- and token-level selection.
 //!
 //! The K/V layout is the same flat paged layout used by
 //! [`crate::paged_attention_decode`]:

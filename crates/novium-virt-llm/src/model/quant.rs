@@ -1,5 +1,5 @@
-//! GGML block dequantizers matching llama.cpp reference implementations.
-//! Lookup tables are transcribed from upstream `ggml-common.h` (MIT).
+//! Quantized GGUF block dequantizers.
+//! Lookup tables follow the published quantized-block specification.
 
 use crate::model::gguf::GgufTensorType;
 use anyhow::{bail, Result};
@@ -742,7 +742,7 @@ pub fn dequantize_with_sidecar(
     Ok(out)
 }
 
-// ---- ggml lookup tables (from ggml-common.h) ----
+// ---- quantization lookup tables ----
 
 const KMASK_IQ2XS: [u8; 8] = [
     1, 2, 4, 8, 16, 32, 64, 128,
