@@ -1,0 +1,13 @@
+[package]
+name = "novium-nano-host"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "nve-nano"
+path = "src/main.rs"
+
+[dependencies]
+novium-nano.workspace = true
+anyhow.workspace = true

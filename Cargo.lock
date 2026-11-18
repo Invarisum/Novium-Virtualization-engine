@@ -532,6 +532,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "novium-nano"
+version = "0.1.0"
+
+[[package]]
+name = "novium-nano-host"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "novium-nano",
+]
+
+[[package]]
 name = "novium-slice-compiler"
 version = "0.1.0"
 dependencies = [

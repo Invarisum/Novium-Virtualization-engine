@@ -154,6 +154,20 @@ cargo run -p novium-virt-cli -- serve --model big.gguf --tiered --ram-cache-mb 4
 - **Deterministic mode**: `SamplingParams::deterministic(seed)` for reproducible
   greedy runs and ordered reductions.
 
+### Bare-metal / WASM backend
+
+`novium-nano` is a genuine `#![no_std]`, allocation-free fixed-shape GGUF
+inference engine for MCUs and WebAssembly: GGUF v2/v3 parsing from a byte slice,
+F32/F16/BF16/Q4_0/Q8_0 weights, libm-free math (rsqrt/exp/sin/cos), fixed KV
+cache, and a greedy transformer decode loop. `novium-nano-host` provides std
+file loading and the `nve-nano` CLI. The `wasm` feature exports a flat-memory
+API (`nano_init`, `nano_infer`, `nano_reset`, `nano_kv_bytes`) over a 64/128/1/1/64/256/64 geometry.
+
+```powershell
+./scripts/build-nano-wasm.ps1   # or build-nano-wasm.sh on Linux/macOS
+cargo run -p novium-nano-host -- model.gguf 32
+```
+
 ### Edge and production readiness
 
 - `EdgeProfile` / `EdgeTier` derive conservative KV, batch, thread, chunk and
