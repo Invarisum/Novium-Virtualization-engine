@@ -106,7 +106,10 @@ pub fn top_k_experts(router_logits: &[f32], k: usize) -> Vec<(usize, f32)> {
         .iter()
         .map(|&i| router_logits[i])
         .fold(f32::NEG_INFINITY, f32::max);
-    let exps: Vec<f32> = idx.iter().map(|&i| (router_logits[i] - max).exp()).collect();
+    let exps: Vec<f32> = idx
+        .iter()
+        .map(|&i| (router_logits[i] - max).exp())
+        .collect();
     let sum: f32 = exps.iter().sum();
     if !sum.is_finite() || sum <= 0.0 {
         let uniform = 1.0 / idx.len() as f32;
@@ -148,11 +151,19 @@ pub fn moe_ffn(
         return Ok(Vec::new());
     }
     if input.len() % dim != 0 {
-        bail!("moe_ffn: input length {} not divisible by dim {}", input.len(), dim);
+        bail!(
+            "moe_ffn: input length {} not divisible by dim {}",
+            input.len(),
+            dim
+        );
     }
     let tokens = input.len() / dim;
     if router_logits.len() % tokens != 0 {
-        bail!("moe_ffn: router_logits length {} not divisible by {} tokens", router_logits.len(), tokens);
+        bail!(
+            "moe_ffn: router_logits length {} not divisible by {} tokens",
+            router_logits.len(),
+            tokens
+        );
     }
     let num_experts = router_logits.len() / tokens;
     let need = dim
@@ -172,7 +183,11 @@ pub fn moe_ffn(
                 bail!("moe_ffn: expert {} weight buffers must be {} f32", e, need);
             }
             if matches!(placement.get(e), Some(ExpertDevice::Cpu)) {
-                tracing::debug!(expert = e, token = t, "MoE expert executed on CPU (RAM-resident)");
+                tracing::debug!(
+                    expert = e,
+                    token = t,
+                    "MoE expert executed on CPU (RAM-resident)"
+                );
             }
             let g = matvec(token, &ew.gate, dim, intermediate);
             let u = matvec(token, &ew.up, dim, intermediate);
@@ -213,7 +228,12 @@ mod tests {
         let plan = p.plan();
         assert_eq!(
             plan,
-            vec![ExpertDevice::Gpu, ExpertDevice::Cpu, ExpertDevice::Cpu, ExpertDevice::Gpu]
+            vec![
+                ExpertDevice::Gpu,
+                ExpertDevice::Cpu,
+                ExpertDevice::Cpu,
+                ExpertDevice::Gpu
+            ]
         );
         let s = p.stats(&plan);
         assert_eq!(s.gpu_experts, 2);

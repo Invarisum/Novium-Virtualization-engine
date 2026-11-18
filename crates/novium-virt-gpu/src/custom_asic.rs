@@ -97,7 +97,14 @@ impl ComputeBackend for CustomAsicBackend {
     fn copy_h2d(&self, host: &[u8], device: &DmaBuf) -> Result<()> {
         let copy_fn: Symbol<unsafe extern "C" fn(u64, u64, *const u8, usize) -> i32> =
             unsafe { self.lib.get(b"nve_asic_copy_h2d") }?;
-        let result = unsafe { copy_fn(self.ctx(), device.as_ptr() as u64, host.as_ptr(), host.len()) };
+        let result = unsafe {
+            copy_fn(
+                self.ctx(),
+                device.as_ptr() as u64,
+                host.as_ptr(),
+                host.len(),
+            )
+        };
         if result != 0 {
             anyhow::bail!("ASIC copy H2D failed with error {}", result);
         }
@@ -107,7 +114,14 @@ impl ComputeBackend for CustomAsicBackend {
     fn copy_d2h(&self, device: &DmaBuf, host: &mut [u8]) -> Result<()> {
         let copy_fn: Symbol<unsafe extern "C" fn(u64, *mut u8, u64, usize) -> i32> =
             unsafe { self.lib.get(b"nve_asic_copy_d2h") }?;
-        let result = unsafe { copy_fn(self.ctx(), host.as_mut_ptr(), device.as_ptr() as u64, host.len()) };
+        let result = unsafe {
+            copy_fn(
+                self.ctx(),
+                host.as_mut_ptr(),
+                device.as_ptr() as u64,
+                host.len(),
+            )
+        };
         if result != 0 {
             anyhow::bail!("ASIC copy D2H failed with error {}", result);
         }
@@ -123,9 +137,8 @@ impl ComputeBackend for CustomAsicBackend {
         b: &DmaBuf,
         c: &DmaBuf,
     ) -> Result<()> {
-        let gemm_fn: Symbol<
-            unsafe extern "C" fn(u64, i32, i32, i32, u64, u64, u64) -> i32,
-        > = unsafe { self.lib.get(b"nve_asic_gemm_f32") }?;
+        let gemm_fn: Symbol<unsafe extern "C" fn(u64, i32, i32, i32, u64, u64, u64) -> i32> =
+            unsafe { self.lib.get(b"nve_asic_gemm_f32") }?;
         let result = unsafe {
             gemm_fn(
                 self.ctx(),
@@ -159,7 +172,11 @@ impl ComputeBackend for CustomAsicBackend {
         self.copy_d2h(weight, &mut w_bytes)?;
         let mut x = bytes_to_f32(&in_bytes);
         let w = bytes_to_f32(&w_bytes);
-        let dim = if w.is_empty() { x.len() } else { w.len().min(x.len()) };
+        let dim = if w.is_empty() {
+            x.len()
+        } else {
+            w.len().min(x.len())
+        };
         if dim > 0 {
             for row in 0..(x.len() / dim) {
                 novium_virt_kernels::rmsnorm_inplace(&mut x[row * dim..(row + 1) * dim], &w, eps);
@@ -168,13 +185,7 @@ impl ComputeBackend for CustomAsicBackend {
         self.copy_h2d(&f32_to_bytes(&x), output)
     }
 
-    fn rope_f32(
-        &self,
-        input: &DmaBuf,
-        pos: usize,
-        head_dim: usize,
-        theta: f32,
-    ) -> Result<()> {
+    fn rope_f32(&self, input: &DmaBuf, pos: usize, head_dim: usize, theta: f32) -> Result<()> {
         // Host fallback (device-native kernels are CUDA-only for now).
         let mut bytes = vec![0u8; input.len()];
         self.copy_d2h(input, &mut bytes)?;
@@ -183,13 +194,7 @@ impl ComputeBackend for CustomAsicBackend {
         self.copy_h2d(&f32_to_bytes(&x), input)
     }
 
-    fn silu_mul_f32(
-        &self,
-        gate: &DmaBuf,
-        up: &DmaBuf,
-        output: &DmaBuf,
-        len: usize,
-    ) -> Result<()> {
+    fn silu_mul_f32(&self, gate: &DmaBuf, up: &DmaBuf, output: &DmaBuf, len: usize) -> Result<()> {
         // Host fallback (device-native kernels are CUDA-only for now).
         let gb = len.saturating_mul(4).min(gate.len());
         let ub = len.saturating_mul(4).min(up.len());

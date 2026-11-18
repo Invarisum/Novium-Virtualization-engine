@@ -494,10 +494,9 @@ impl Schema {
 
     fn object_prop(&self, key: &str) -> Option<&Schema> {
         match &self.kind {
-            SchemaKind::Object { properties, .. } => properties
-                .iter()
-                .find(|(k, _)| k == key)
-                .map(|(_, s)| s),
+            SchemaKind::Object { properties, .. } => {
+                properties.iter().find(|(k, _)| k == key).map(|(_, s)| s)
+            }
             _ => None,
         }
     }
@@ -893,10 +892,7 @@ impl JsonMachine {
     }
 
     fn number_continue(&mut self, ch: char) -> bool {
-        let int_only = self
-            .schema
-            .as_ref()
-            .map_or(false, |s| s.is_integer_only());
+        let int_only = self.schema.as_ref().map_or(false, |s| s.is_integer_only());
         let state = self.num.as_mut().unwrap();
         let next = match *state {
             NumState::Sign => {
@@ -976,11 +972,7 @@ impl JsonMachine {
             let kind = self.str_kind.take().unwrap();
             if kind == StrKind::Key {
                 let top = self.frames.last_mut().unwrap();
-                if let Some(keys) = top
-                    .schema
-                    .as_ref()
-                    .and_then(|s| s.object_keys())
-                {
+                if let Some(keys) = top.schema.as_ref().and_then(|s| s.object_keys()) {
                     if !keys.iter().any(|k| k == &text) {
                         return false;
                     }
@@ -1311,7 +1303,9 @@ impl RegexParser {
     }
 
     fn parse_atom(&mut self) -> Result<Ast> {
-        let c = self.next().ok_or_else(|| anyhow!("unexpected end of regex"))?;
+        let c = self
+            .next()
+            .ok_or_else(|| anyhow!("unexpected end of regex"))?;
         match c {
             '(' => {
                 if self.peek() == Some('?') {
@@ -1410,7 +1404,9 @@ impl RegexParser {
         if c != '\\' {
             return Ok(ClassItem::Char(c));
         }
-        let e = self.next().ok_or_else(|| anyhow!("trailing backslash in class"))?;
+        let e = self
+            .next()
+            .ok_or_else(|| anyhow!("trailing backslash in class"))?;
         Ok(match e {
             'd' => ClassItem::Digit,
             'D' => ClassItem::NotDigit,
@@ -1765,7 +1761,10 @@ mod tests {
 
         state.advance(":");
         let m = state.mask(&v);
-        assert!(allowed(&m, &v, "\""), "a string value must start with a quote");
+        assert!(
+            allowed(&m, &v, "\""),
+            "a string value must start with a quote"
+        );
         assert!(!allowed(&m, &v, "42"));
         assert!(!allowed(&m, &v, "true"));
 
@@ -1803,8 +1802,7 @@ mod tests {
 
     #[test]
     fn regex_digits_accept_reject() {
-        let mut state =
-            GuidedState::new(&GuidedMode::Regex(r"\d{3}-\d{2}".to_string())).unwrap();
+        let mut state = GuidedState::new(&GuidedMode::Regex(r"\d{3}-\d{2}".to_string())).unwrap();
         let v = vocab(&["123", "12", "12a", "-", "45", "4", "4x", "456", "7890"]);
 
         let m = state.mask(&v);
@@ -1846,7 +1844,10 @@ mod tests {
         state.advance("cat");
         let m = state.mask(&v);
         assert!(allowed(&m, &v, "1"));
-        assert!(!allowed(&m, &v, "cat12"), "a second 'cat' cannot extend the digit state");
+        assert!(
+            !allowed(&m, &v, "cat12"),
+            "a second 'cat' cannot extend the digit state"
+        );
         assert!(!allowed(&m, &v, "x"));
 
         state.advance("12");

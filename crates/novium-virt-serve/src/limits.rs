@@ -42,12 +42,30 @@ impl Default for ServerLimits {
 impl ServerLimits {
     /// Validate that the configured values are usable.
     pub fn validate(&self) -> Result<()> {
-        ensure!(self.max_body_bytes > 0, "max_body_bytes must be greater than zero");
-        ensure!(self.max_connections > 0, "max_connections must be greater than zero");
-        ensure!(self.read_timeout_ms > 0, "read_timeout_ms must be greater than zero");
-        ensure!(self.write_timeout_ms > 0, "write_timeout_ms must be greater than zero");
-        ensure!(self.max_prompt_tokens > 0, "max_prompt_tokens must be greater than zero");
-        ensure!(self.max_max_tokens > 0, "max_max_tokens must be greater than zero");
+        ensure!(
+            self.max_body_bytes > 0,
+            "max_body_bytes must be greater than zero"
+        );
+        ensure!(
+            self.max_connections > 0,
+            "max_connections must be greater than zero"
+        );
+        ensure!(
+            self.read_timeout_ms > 0,
+            "read_timeout_ms must be greater than zero"
+        );
+        ensure!(
+            self.write_timeout_ms > 0,
+            "write_timeout_ms must be greater than zero"
+        );
+        ensure!(
+            self.max_prompt_tokens > 0,
+            "max_prompt_tokens must be greater than zero"
+        );
+        ensure!(
+            self.max_max_tokens > 0,
+            "max_max_tokens must be greater than zero"
+        );
         ensure!(self.max_batch > 0, "max_batch must be greater than zero");
         Ok(())
     }

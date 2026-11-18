@@ -65,7 +65,10 @@ async fn read_request<R: AsyncRead + Unpin>(
             break pos + HEADER_TERM.len();
         }
         if buf.len() > MAX_HEADER {
-            return Err(ReadFailure::Reject(431, "HTTP headers too large".to_owned()));
+            return Err(ReadFailure::Reject(
+                431,
+                "HTTP headers too large".to_owned(),
+            ));
         }
         let n = timeout(read_timeout, socket.read(&mut tmp))
             .await
@@ -75,7 +78,10 @@ async fn read_request<R: AsyncRead + Unpin>(
             if buf.is_empty() {
                 return Ok(None); // clean client disconnect
             }
-            return Err(ReadFailure::Reject(400, "incomplete HTTP headers".to_owned()));
+            return Err(ReadFailure::Reject(
+                400,
+                "incomplete HTTP headers".to_owned(),
+            ));
         }
         buf.extend_from_slice(&tmp[..n]);
     };
@@ -130,9 +136,19 @@ fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
 // ---------------------------------------------------------------------------
 
 enum Response {
-    Json { status: u16, value: Value },
-    Text { status: u16, body: String },
-    Sse { rx: UnboundedReceiver<StreamEvent>, ctx: StreamCtx, metrics: Arc<Metrics> },
+    Json {
+        status: u16,
+        value: Value,
+    },
+    Text {
+        status: u16,
+        body: String,
+    },
+    Sse {
+        rx: UnboundedReceiver<StreamEvent>,
+        ctx: StreamCtx,
+        metrics: Arc<Metrics>,
+    },
 }
 
 impl Response {
@@ -163,7 +179,10 @@ impl Response {
 }
 
 fn error(status: u16, message: impl Into<String>) -> Response {
-    Response::json(status, json!({ "error": ApiError::for_status(status, message) }))
+    Response::json(
+        status,
+        json!({ "error": ApiError::for_status(status, message) }),
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -214,7 +233,9 @@ pub(crate) async fn handle_connection(
         state.limits.write_timeout_ms,
     )
     .await;
-    state.metrics.observe_latency(started.elapsed().as_millis() as u64);
+    state
+        .metrics
+        .observe_latency(started.elapsed().as_millis() as u64);
     result
 }
 
@@ -223,7 +244,8 @@ pub(crate) async fn reject_busy(mut socket: TcpStream, write_timeout_ms: u64) {
     let request_id = next_request_id();
     let mut response = error(503, "too many connections");
     response.set_request_id(&request_id);
-    if let Err(err) = send_with_timeout(&mut socket, response, &request_id, write_timeout_ms).await {
+    if let Err(err) = send_with_timeout(&mut socket, response, &request_id, write_timeout_ms).await
+    {
         tracing::debug!("failed to send connection-limit rejection: {err}");
     }
 }
@@ -282,7 +304,10 @@ async fn dispatch(request: &Request, state: &Arc<AppState>, peer: &SocketAddr) -
                 created: now_secs(),
                 owned_by: "novium".into(),
             };
-            match serde_json::to_value(ModelList { object: "list", data: vec![model] }) {
+            match serde_json::to_value(ModelList {
+                object: "list",
+                data: vec![model],
+            }) {
                 Ok(value) => Response::json(200, value),
                 Err(err) => error(500, format!("serialization failed: {err}")),
             }
@@ -317,14 +342,21 @@ struct Prepared {
     params: GenParams,
 }
 
-fn apply_limits(prompt: &str, max_tokens: Option<usize>, limits: &ServerLimits) -> Option<Response> {
+fn apply_limits(
+    prompt: &str,
+    max_tokens: Option<usize>,
+    limits: &ServerLimits,
+) -> Option<Response> {
     match validate_request(Some(estimate_tokens(prompt)), max_tokens, limits) {
         Ok(()) => None,
         Err(err) => Some(error(400, format!("invalid request: {err}"))),
     }
 }
 
-fn prepare_completion(request: &Request, state: &AppState) -> std::result::Result<Prepared, Response> {
+fn prepare_completion(
+    request: &Request,
+    state: &AppState,
+) -> std::result::Result<Prepared, Response> {
     let parsed: CompletionRequest = serde_json::from_slice(&request.body)
         .map_err(|err| error(400, format!("invalid request: {err}")))?;
     let prompt = parsed.prompt.clone().into_text();
@@ -335,7 +367,11 @@ fn prepare_completion(request: &Request, state: &AppState) -> std::result::Resul
         .model
         .clone()
         .unwrap_or_else(|| state.generator.model_name().to_string());
-    Ok(Prepared { prompt, model, params: parsed.into_gen_params() })
+    Ok(Prepared {
+        prompt,
+        model,
+        params: parsed.into_gen_params(),
+    })
 }
 
 fn prepare_chat(request: &Request, state: &AppState) -> std::result::Result<Prepared, Response> {
@@ -352,7 +388,11 @@ fn prepare_chat(request: &Request, state: &AppState) -> std::result::Result<Prep
     if let Some(response) = apply_limits(&prompt, parsed.max_tokens, &state.limits) {
         return Err(response);
     }
-    Ok(Prepared { prompt, model, params: parsed.into_gen_params() })
+    Ok(Prepared {
+        prompt,
+        model,
+        params: parsed.into_gen_params(),
+    })
 }
 
 fn handle_embeddings(request: &Request, state: &Arc<AppState>) -> Response {
@@ -391,7 +431,11 @@ fn handle_embeddings(request: &Request, state: &Arc<AppState>) -> Response {
     let data = embeddings
         .into_iter()
         .enumerate()
-        .map(|(index, embedding)| EmbeddingData { object: "embedding", index, embedding })
+        .map(|(index, embedding)| EmbeddingData {
+            object: "embedding",
+            index,
+            embedding,
+        })
         .collect();
     let prompt_tokens: usize = texts.iter().map(|text| estimate_tokens(text)).sum();
 
@@ -399,7 +443,10 @@ fn handle_embeddings(request: &Request, state: &Arc<AppState>) -> Response {
         object: "list",
         data,
         model: parsed.model,
-        usage: EmbeddingUsage { prompt_tokens, total_tokens: prompt_tokens },
+        usage: EmbeddingUsage {
+            prompt_tokens,
+            total_tokens: prompt_tokens,
+        },
     };
     match serde_json::to_value(response) {
         Ok(value) => Response::json(200, value),
@@ -444,7 +491,11 @@ async fn handle_completions(request: &Request, state: &Arc<AppState>, chat: bool
     };
 
     if stream {
-        Response::Sse { rx: receiver, ctx, metrics: Arc::clone(&state.metrics) }
+        Response::Sse {
+            rx: receiver,
+            ctx,
+            metrics: Arc::clone(&state.metrics),
+        }
     } else {
         collect_response(receiver, ctx, &prepared.prompt, &state.metrics).await
     }
@@ -492,12 +543,20 @@ async fn collect_response(
         message: None,
     };
     if ctx.chat {
-        choice.message = Some(ChatMessageResponse { role: "assistant".into(), content: text });
+        choice.message = Some(ChatMessageResponse {
+            role: "assistant".into(),
+            content: text,
+        });
     }
 
     let response = CompletionResponse {
         id: ctx.id,
-        object: (if ctx.chat { "chat.completion" } else { "text_completion" }).to_string(),
+        object: (if ctx.chat {
+            "chat.completion"
+        } else {
+            "text_completion"
+        })
+        .to_string(),
         created: ctx.created,
         model: ctx.model,
         choices: vec![choice],
@@ -519,9 +578,7 @@ fn estimate_tokens(text: &str) -> usize {
 }
 
 fn make_logprobs(logprob: Option<f32>, token: &str) -> Option<Value> {
-    logprob.map(|value| {
-        json!({ "content": [{ "token": token, "logprob": value }] })
-    })
+    logprob.map(|value| json!({ "content": [{ "token": token, "logprob": value }] }))
 }
 
 fn now_secs() -> u64 {
@@ -535,11 +592,7 @@ fn now_secs() -> u64 {
 // Response writing
 // ---------------------------------------------------------------------------
 
-async fn send_response(
-    socket: &mut TcpStream,
-    response: Response,
-    request_id: &str,
-) -> Result<()> {
+async fn send_response(socket: &mut TcpStream, response: Response, request_id: &str) -> Result<()> {
     match response {
         Response::Json { status, value } => {
             let body = serde_json::to_vec(&value)?;
@@ -555,7 +608,11 @@ async fn send_response(
             )
             .await?;
         }
-        Response::Sse { mut rx, ctx, metrics } => {
+        Response::Sse {
+            mut rx,
+            ctx,
+            metrics,
+        } => {
             write_sse(socket, &mut rx, ctx, &metrics, request_id).await?;
         }
     }
@@ -627,7 +684,9 @@ async fn write_sse(
         if first {
             metrics.observe_ttft(ctx.started.elapsed().as_millis() as u64);
         }
-        metrics.tokens.fetch_add(event.tokens as u64, Ordering::Relaxed);
+        metrics
+            .tokens
+            .fetch_add(event.tokens as u64, Ordering::Relaxed);
         write_http_chunk(socket, stream_chunk(&ctx, &event, false, first).as_bytes()).await?;
         first = false;
 
@@ -643,7 +702,9 @@ async fn write_sse(
 }
 
 async fn write_http_chunk(socket: &mut TcpStream, data: &[u8]) -> Result<()> {
-    socket.write_all(format!("{:X}\r\n", data.len()).as_bytes()).await?;
+    socket
+        .write_all(format!("{:X}\r\n", data.len()).as_bytes())
+        .await?;
     socket.write_all(data).await?;
     socket.write_all(b"\r\n").await?;
     Ok(())
@@ -694,7 +755,11 @@ fn stream_chunk(ctx: &StreamCtx, event: &StreamEvent, finish: bool, first: bool)
     let payload = if ctx.chat {
         let delta = Delta {
             role: if first { Some("assistant") } else { None },
-            content: if finish { None } else { Some(event.text.clone()) },
+            content: if finish {
+                None
+            } else {
+                Some(event.text.clone())
+            },
         };
         serde_json::to_string(&ChatChunk {
             id: &ctx.id,
@@ -715,7 +780,11 @@ fn stream_chunk(ctx: &StreamCtx, event: &StreamEvent, finish: bool, first: bool)
             model: &ctx.model,
             choices: vec![TextStreamChoice {
                 index: 0,
-                text: if finish { String::new() } else { event.text.clone() },
+                text: if finish {
+                    String::new()
+                } else {
+                    event.text.clone()
+                },
                 finish_reason: if finish { Some("stop") } else { None },
                 logprobs: if ctx.logprobs && !finish {
                     make_logprobs(event.logprob, &event.text)
@@ -770,10 +839,7 @@ mod tests {
         SocketAddr::from(([127, 0, 0, 1], 12345))
     }
 
-    fn test_state(
-        limits: ServerLimits,
-        limiter: Option<Arc<RateLimiter>>,
-    ) -> Arc<AppState> {
+    fn test_state(limits: ServerLimits, limiter: Option<Arc<RateLimiter>>) -> Arc<AppState> {
         Arc::new(AppState {
             generator: Arc::new(Mock),
             metrics: Arc::new(Metrics::default()),
@@ -785,11 +851,19 @@ mod tests {
     }
 
     fn post(path: &str, body: &str) -> Request {
-        Request { method: "POST".into(), path: path.into(), body: body.as_bytes().to_vec() }
+        Request {
+            method: "POST".into(),
+            path: path.into(),
+            body: body.as_bytes().to_vec(),
+        }
     }
 
     fn get(path: &str) -> Request {
-        Request { method: "GET".into(), path: path.into(), body: Vec::new() }
+        Request {
+            method: "GET".into(),
+            path: path.into(),
+            body: Vec::new(),
+        }
     }
 
     #[test]
@@ -806,7 +880,11 @@ mod tests {
                 logprobs: None,
                 message: None,
             }],
-            usage: Usage { prompt_tokens: 2, completion_tokens: 1, total_tokens: 3 },
+            usage: Usage {
+                prompt_tokens: 2,
+                completion_tokens: 1,
+                total_tokens: 3,
+            },
         };
         let value = serde_json::to_value(&response).unwrap();
         assert_eq!(value["id"], "cmpl-1");
@@ -829,9 +907,16 @@ mod tests {
                 text: "hi".into(),
                 finish_reason: Some("stop".into()),
                 logprobs: None,
-                message: Some(ChatMessageResponse { role: "assistant".into(), content: "hi".into() }),
+                message: Some(ChatMessageResponse {
+                    role: "assistant".into(),
+                    content: "hi".into(),
+                }),
             }],
-            usage: Usage { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 },
+            usage: Usage {
+                prompt_tokens: 1,
+                completion_tokens: 1,
+                total_tokens: 2,
+            },
         };
         let value = serde_json::to_value(&response).unwrap();
         assert_eq!(value["choices"][0]["message"]["role"], "assistant");
@@ -852,7 +937,10 @@ mod tests {
         assert_eq!(value["error"]["message"], "bad input");
         assert_eq!(value["error"]["type"], "invalid_request_error");
         assert!(value["error"]["code"].is_null());
-        assert!(value["error"]["request_id"].as_str().unwrap().starts_with("req-"));
+        assert!(value["error"]["request_id"]
+            .as_str()
+            .unwrap()
+            .starts_with("req-"));
     }
 
     #[test]
@@ -885,7 +973,12 @@ mod tests {
             logprobs: false,
             started: Instant::now(),
         };
-        let event = StreamEvent { text: "Hi".into(), finish: false, tokens: 1, logprob: None };
+        let event = StreamEvent {
+            text: "Hi".into(),
+            finish: false,
+            tokens: 1,
+            logprob: None,
+        };
         let chunk = stream_chunk(&ctx, &event, false, true);
         assert!(chunk.starts_with("data: "));
         assert!(chunk.ends_with("\n\n"));
@@ -944,7 +1037,10 @@ mod tests {
 
     #[tokio::test]
     async fn validation_error_envelope_includes_request_id() {
-        let limits = ServerLimits { max_max_tokens: 4, ..ServerLimits::default() };
+        let limits = ServerLimits {
+            max_max_tokens: 4,
+            ..ServerLimits::default()
+        };
         let state = test_state(limits, None);
         let request = post("/v1/completions", r#"{"prompt":"hello","max_tokens":100}"#);
 
@@ -954,7 +1050,10 @@ mod tests {
             Response::Json { status, value } => {
                 assert_eq!(status, 400);
                 assert_eq!(value["error"]["type"], "invalid_request_error");
-                assert!(value["error"]["message"].as_str().unwrap().contains("max_tokens"));
+                assert!(value["error"]["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("max_tokens"));
                 assert_eq!(value["error"]["request_id"], "req-test-1");
             }
             _ => panic!("expected JSON error envelope"),
@@ -991,13 +1090,9 @@ mod tests {
 
     #[tokio::test]
     async fn responses_carry_request_id_header() {
-        let handle = crate::spawn_server(
-            Arc::new(Mock),
-            "127.0.0.1:0",
-            ServerLimits::default(),
-        )
-        .await
-        .unwrap();
+        let handle = crate::spawn_server(Arc::new(Mock), "127.0.0.1:0", ServerLimits::default())
+            .await
+            .unwrap();
         let mut stream = TcpStream::connect(handle.addr).await.unwrap();
         stream
             .write_all(b"GET /ready HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")

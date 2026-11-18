@@ -51,8 +51,14 @@ fn tools_instruction_block(tools: &Value) -> String {
         // Tool definitions are `{"type":"function","function":{...}}`; fall back to
         // the tool object itself for simpler/older shapes.
         let function = tool.get("function").unwrap_or(tool);
-        let name = function.get("name").and_then(Value::as_str).unwrap_or("unnamed");
-        let description = function.get("description").and_then(Value::as_str).unwrap_or("");
+        let name = function
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or("unnamed");
+        let description = function
+            .get("description")
+            .and_then(Value::as_str)
+            .unwrap_or("");
         if description.is_empty() {
             out.push_str(&format!("- {}\n", name));
         } else {
@@ -144,10 +150,7 @@ mod tests {
     #[test]
     fn empty_messages_fall_back_to_assistant_prompt() {
         assert_eq!(build_prompt(&[], "generic"), "Assistant:");
-        assert_eq!(
-            build_prompt(&[], "chatml-model"),
-            "<|im_start|>assistant\n"
-        );
+        assert_eq!(build_prompt(&[], "chatml-model"), "<|im_start|>assistant\n");
     }
 
     #[test]

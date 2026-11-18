@@ -24,7 +24,15 @@ pub fn is_integrated(name: &str) -> bool {
     // Family names that are specific to integrated parts. Note that
     // "uhd graphics" also contains the "hd graphics" substring, so one entry
     // covers both Intel families.
-    const FAMILIES: &[&str] = &["vega", "iris", "uhd", "hd graphics", "adreno", "mali", "powervr"];
+    const FAMILIES: &[&str] = &[
+        "vega",
+        "iris",
+        "uhd",
+        "hd graphics",
+        "adreno",
+        "mali",
+        "powervr",
+    ];
     if FAMILIES.iter().any(|needle| lower.contains(*needle)) {
         return true;
     }

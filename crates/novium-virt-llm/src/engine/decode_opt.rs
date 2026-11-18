@@ -299,7 +299,8 @@ impl LogitProcessor {
         // 5. Work on an ordered candidate list, exactly like `sample`.
         let mut candidates: Vec<usize> = (0..n).collect();
         if self.top_k > 0 && candidates.len() > self.top_k {
-            candidates.sort_by(|&a, &b| logits[b].partial_cmp(&logits[a]).unwrap_or(Ordering::Equal));
+            candidates
+                .sort_by(|&a, &b| logits[b].partial_cmp(&logits[a]).unwrap_or(Ordering::Equal));
             candidates.truncate(self.top_k);
         }
         candidates.sort_by(|&a, &b| logits[b].partial_cmp(&logits[a]).unwrap_or(Ordering::Equal));
@@ -384,7 +385,11 @@ impl DecodeStats {
         } else {
             0.0
         };
-        let sample = if sample.is_finite() { sample.max(0.0) } else { 0.0 };
+        let sample = if sample.is_finite() {
+            sample.max(0.0)
+        } else {
+            0.0
+        };
         self.ema_tokens_per_s = ema_step(self.ema_tokens_per_s, sample, EMA_ALPHA);
     }
 
@@ -472,9 +477,15 @@ mod tests {
         let q_out = 12usize;
         let kv_out = 5usize;
         let hidden: Vec<f32> = (0..in_dim).map(|i| (i as f32) * 0.13 - 0.4).collect();
-        let q: Vec<f32> = (0..q_out * in_dim).map(|i| (i as f32 % 7.0) * 0.07 - 0.2).collect();
-        let k: Vec<f32> = (0..kv_out * in_dim).map(|i| (i as f32 % 5.0) * -0.11 + 0.3).collect();
-        let v: Vec<f32> = (0..kv_out * in_dim).map(|i| (i as f32 % 11.0) * 0.03 - 0.1).collect();
+        let q: Vec<f32> = (0..q_out * in_dim)
+            .map(|i| (i as f32 % 7.0) * 0.07 - 0.2)
+            .collect();
+        let k: Vec<f32> = (0..kv_out * in_dim)
+            .map(|i| (i as f32 % 5.0) * -0.11 + 0.3)
+            .collect();
+        let v: Vec<f32> = (0..kv_out * in_dim)
+            .map(|i| (i as f32 % 11.0) * 0.03 - 0.1)
+            .collect();
 
         let (fq, fk, fv) = fused_qkv(&hidden, &q, &k, &v, in_dim, q_out, kv_out);
         let eq = matvec(&hidden, &q, in_dim, q_out);
@@ -627,8 +638,16 @@ mod tests {
             s.update_speculation(1, 1);
             s.update_tokens(10, 100.0);
         }
-        assert!((s.tokens_per_s() - 100.0).abs() < 1e-2, "{}", s.tokens_per_s());
-        assert!(s.acceptance() > 0.9 && s.acceptance() <= 1.0, "{}", s.acceptance());
+        assert!(
+            (s.tokens_per_s() - 100.0).abs() < 1e-2,
+            "{}",
+            s.tokens_per_s()
+        );
+        assert!(
+            s.acceptance() > 0.9 && s.acceptance() <= 1.0,
+            "{}",
+            s.acceptance()
+        );
         assert_eq!(s.total_tokens, 1000);
 
         // Degenerate and out-of-range inputs stay finite and bounded.

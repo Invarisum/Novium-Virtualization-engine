@@ -125,8 +125,10 @@ impl DmaEngine {
         let ticket = self.ring.submit(src, dst, 0)?;
         let elapsed = start.elapsed().as_secs_f64() * 1000.0;
         let bytes = src.len().min(dst.len());
-        self.bytes_transferred.fetch_add(bytes as u64, std::sync::atomic::Ordering::Relaxed);
-        self.transfer_count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.bytes_transferred
+            .fetch_add(bytes as u64, std::sync::atomic::Ordering::Relaxed);
+        self.transfer_count
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         tracing::info!(ticket, bytes, ms = elapsed, "dma_transfer");
         metrics::counter!("nve_dma_transfers_total").increment(1);
         metrics::counter!("nve_dma_bytes_total").increment(bytes as u64);

@@ -138,7 +138,11 @@ pub fn dispatch(
     for (t, token) in tokens.iter().enumerate() {
         for &(expert, _weight) in &routes[t] {
             if expert >= cfg.experts {
-                bail!("dispatch: expert {} out of range (experts {})", expert, cfg.experts);
+                bail!(
+                    "dispatch: expert {} out of range (experts {})",
+                    expert,
+                    cfg.experts
+                );
             }
             let owner = expert_owner(expert, cfg);
             if owner >= cfg.world_size {
@@ -259,11 +263,7 @@ mod tests {
         assert_eq!(expert_owner(3, &cfg), 1);
 
         let dim = 2;
-        let tokens: Vec<Vec<f32>> = vec![
-            vec![0.5, -1.0],
-            vec![0.25, 0.75],
-            vec![-0.5, 2.0],
-        ];
+        let tokens: Vec<Vec<f32>> = vec![vec![0.5, -1.0], vec![0.25, 0.75], vec![-0.5, 2.0]];
         // token 0 -> experts {0,2}, token 1 -> {3,1}, token 2 -> {2,3}
         let logits = vec![
             3.0, 1.0, 2.0, 0.0, //
@@ -328,7 +328,10 @@ mod tests {
         let total: usize = payloads.iter().map(|p| p.len()).sum();
         assert_eq!(s.dispatched, total as u64);
         assert_eq!(s.received, total as u64);
-        assert_eq!(s.max_tokens_per_rank, payloads.iter().map(|p| p.len()).max().unwrap());
+        assert_eq!(
+            s.max_tokens_per_rank,
+            payloads.iter().map(|p| p.len()).max().unwrap()
+        );
         assert!(s.max_tokens_per_rank <= total);
     }
 

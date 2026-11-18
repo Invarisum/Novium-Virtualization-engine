@@ -255,13 +255,7 @@ fn mxfp4_scale(byte: u8) -> f32 {
 }
 
 #[inline]
-fn decode_mxfp4_row(
-    packed: &[u8],
-    row: usize,
-    num_blocks: usize,
-    k: usize,
-    out: &mut [f32],
-) {
+fn decode_mxfp4_row(packed: &[u8], row: usize, num_blocks: usize, k: usize, out: &mut [f32]) {
     for kb in 0..num_blocks {
         let base = (row * num_blocks + kb) * 17;
         if base + 1 >= packed.len() {
@@ -492,7 +486,8 @@ mod tests {
         let mut want = vec![0.0f32; m * n];
         for i in 0..m {
             for j in 0..n {
-                want[i * n + j] = crate::dot_f32(&a_dec[i * k..(i + 1) * k], &b_dec[j * k..(j + 1) * k]);
+                want[i * n + j] =
+                    crate::dot_f32(&a_dec[i * k..(i + 1) * k], &b_dec[j * k..(j + 1) * k]);
             }
         }
         assert_close(&got, &want, 1e-3);

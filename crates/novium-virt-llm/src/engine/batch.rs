@@ -120,7 +120,9 @@ struct Request {
 impl Request {
     fn observe(&mut self, text: &str) -> bool {
         self.text.push_str(text);
-        self.stop.iter().any(|s| !s.is_empty() && self.text.contains(s))
+        self.stop
+            .iter()
+            .any(|s| !s.is_empty() && self.text.contains(s))
     }
 
     /// KV tokens occupied now (or required on admission).
@@ -206,12 +208,20 @@ fn cancel_location(id: u64, waiting: &[u64], running: &[u64]) -> CancelLocation 
 
 /// Prepare a request for the running set. Preempted requests keep their
 /// generated tokens and replay the full history to rebuild freed KV blocks.
-fn admit(req: &mut Request, engine: &mut InferenceEngine, stats: &mut SchedulerStats) -> Result<()> {
+fn admit(
+    req: &mut Request,
+    engine: &mut InferenceEngine,
+    stats: &mut SchedulerStats,
+) -> Result<()> {
     if req.resumed {
         req.resumed = false;
         req.phase = Phase::Prefill { next: 0 };
         req.pos = 0;
-        tracing::info!(req_id = req.id, tokens = req.input.len(), "re-admitting preempted request");
+        tracing::info!(
+            req_id = req.id,
+            tokens = req.input.len(),
+            "re-admitting preempted request"
+        );
         return Ok(());
     }
     req.prompt_tokens = req.tokens.len();
@@ -226,7 +236,9 @@ fn admit(req: &mut Request, engine: &mut InferenceEngine, stats: &mut SchedulerS
     }
     if reused > 0 {
         stats.cache_hits += 1;
-        req.phase = Phase::Prefill { next: reused.saturating_sub(1) };
+        req.phase = Phase::Prefill {
+            next: reused.saturating_sub(1),
+        };
         req.pos = reused.saturating_sub(1);
     }
     Ok(())
@@ -264,11 +276,15 @@ impl BatchEngine {
         max_tokens: usize,
         stop: Vec<String>,
     ) -> (u64, mpsc::UnboundedReceiver<StreamEvent>) {
-        self.submit_with_options(tokens, params, RequestOptions {
-            max_tokens,
-            stop,
-            ..RequestOptions::default()
-        })
+        self.submit_with_options(
+            tokens,
+            params,
+            RequestOptions {
+                max_tokens,
+                stop,
+                ..RequestOptions::default()
+            },
+        )
     }
 
     /// Submit with priority, max tokens, stop strings and an optional deadline.
@@ -280,7 +296,9 @@ impl BatchEngine {
     ) -> (u64, mpsc::UnboundedReceiver<StreamEvent>) {
         let id = self.next_id.fetch_add(1, AtomicOrdering::Relaxed);
         let (tx, rx) = mpsc::unbounded_channel();
-        let deadline = options.deadline_ms.map(|ms| Instant::now() + Duration::from_millis(ms));
+        let deadline = options
+            .deadline_ms
+            .map(|ms| Instant::now() + Duration::from_millis(ms));
         let input = tokens.clone();
         let req = Request {
             id,
@@ -338,7 +356,11 @@ impl BatchEngine {
         s.running = inner.running.len() as u64;
         s.waiting = inner.waiting.len() as u64;
         let secs = s.started.elapsed().as_secs_f64();
-        s.goodput_tokens_per_s = if secs > 0.0 { s.decode_tokens as f64 / secs } else { 0.0 };
+        s.goodput_tokens_per_s = if secs > 0.0 {
+            s.decode_tokens as f64 / secs
+        } else {
+            0.0
+        };
         s
     }
 
@@ -349,7 +371,12 @@ impl BatchEngine {
         let max_total = self.config.max_total_tokens as u64;
         let prefill_cap = self.config.max_prefill_tokens.max(1);
         let mut guard = self.inner.lock().unwrap();
-        let Inner { engine, running, waiting, stats } = &mut *guard;
+        let Inner {
+            engine,
+            running,
+            waiting,
+            stats,
+        } = &mut *guard;
 
         // Deadlines: drop expired queued requests, finish expired running ones.
         let now = Instant::now();
@@ -357,7 +384,10 @@ impl BatchEngine {
             let expired = r.deadline.map(|d| now >= d).unwrap_or(false);
             if expired {
                 let _ = r.tx.send(StreamEvent {
-                    text: String::new(), finish: true, tokens: 0, logprob: None,
+                    text: String::new(),
+                    finish: true,
+                    tokens: 0,
+                    logprob: None,
                 });
                 tracing::info!(req_id = r.id, "request deadline expired in queue");
             }
@@ -399,7 +429,10 @@ impl BatchEngine {
             // Signal preemption without finishing the stream; generated tokens
             // stay in `v` and are replayed if/when it is re-admitted.
             let _ = v.tx.send(StreamEvent {
-                text: String::new(), finish: false, tokens: 0, logprob: None,
+                text: String::new(),
+                finish: false,
+                tokens: 0,
+                logprob: None,
             });
             stats.preemptions += 1;
             v.resumed = true;
@@ -437,7 +470,9 @@ impl BatchEngine {
                         let hash = PagedKvStore::hash_tokens(&req.tokens);
                         let layers = engine.model.config().num_layers;
                         for layer in 0..layers {
-                            let blocks = engine.kv_store.tables
+                            let blocks = engine
+                                .kv_store
+                                .tables
                                 .get(&(req.id, layer))
                                 .map(|t| t.blocks.clone())
                                 .unwrap_or_default();
@@ -449,17 +484,22 @@ impl BatchEngine {
                     let mut logits = engine.logits(&req.hidden);
                     engine.mask_logits(&mut logits);
                     crate::graph::softmax(&mut logits);
-                    req.last = crate::sampling::sample(
-                        &logits, &req.params, &mut engine.rng, &req.input,
-                    ) as u32;
+                    req.last =
+                        crate::sampling::sample(&logits, &req.params, &mut engine.rng, &req.input)
+                            as u32;
                     engine.guided_advance(req.last);
                     req.generated.push(req.last);
                     req.input.push(req.last);
-                    req.phase = Phase::Decode { pos: req.input.len() - 1 };
+                    req.phase = Phase::Decode {
+                        pos: req.input.len() - 1,
+                    };
                     let text = engine.tokenizer.decode_piece(&[], &req.generated);
                     let stopped = req.observe(&text);
                     let _ = req.tx.send(StreamEvent {
-                        text, finish: false, tokens: 1, logprob: None,
+                        text,
+                        finish: false,
+                        tokens: 1,
+                        logprob: None,
                     });
                     if stopped {
                         req.phase = Phase::Done;
@@ -471,13 +511,16 @@ impl BatchEngine {
                         req.phase = Phase::Done;
                         continue;
                     }
-                    decode_items.push((req.id, DecodeItem {
-                        req_id: req.id,
-                        token: req.last,
-                        pos,
-                        params: req.params.clone(),
-                        history: req.input.clone(),
-                    }));
+                    decode_items.push((
+                        req.id,
+                        DecodeItem {
+                            req_id: req.id,
+                            token: req.last,
+                            pos,
+                            params: req.params.clone(),
+                            history: req.input.clone(),
+                        },
+                    ));
                 }
                 Phase::Done => {}
             }
@@ -485,7 +528,8 @@ impl BatchEngine {
 
         if !decode_items.is_empty() {
             stats.batches += 1;
-            let mut items: Vec<DecodeItem> = decode_items.iter().map(|(_, it)| it.clone()).collect();
+            let mut items: Vec<DecodeItem> =
+                decode_items.iter().map(|(_, it)| it.clone()).collect();
             let next_tokens = engine.decode_batch(&mut items)?;
             for ((id, _), next) in decode_items.iter().zip(next_tokens) {
                 let req = running.get_mut(id).unwrap();
@@ -497,20 +541,27 @@ impl BatchEngine {
                 }
                 stats.decode_tokens += 1;
                 produced += 1;
-                let text = engine.tokenizer.decode_piece(
-                    &req.generated[..req.generated.len() - 1], &req.generated,
-                );
+                let text = engine
+                    .tokenizer
+                    .decode_piece(&req.generated[..req.generated.len() - 1], &req.generated);
                 let stopped = req.observe(&text);
                 let _ = req.tx.send(StreamEvent {
-                    text, finish: false, tokens: 1, logprob: None,
+                    text,
+                    finish: false,
+                    tokens: 1,
+                    logprob: None,
                 });
-                if stopped || req.generated.len() >= req.max_tokens || engine.tokenizer.is_special(next) {
+                if stopped
+                    || req.generated.len() >= req.max_tokens
+                    || engine.tokenizer.is_special(next)
+                {
                     req.phase = Phase::Done;
                 }
             }
         }
 
-        let done: Vec<u64> = running.iter()
+        let done: Vec<u64> = running
+            .iter()
             .filter(|(_, r)| r.phase == Phase::Done)
             .map(|(id, _)| *id)
             .collect();
@@ -521,7 +572,10 @@ impl BatchEngine {
                     tracing::info!(req_id = id, "request cancellation completed");
                 }
                 let _ = req.tx.send(StreamEvent {
-                    text: String::new(), finish: true, tokens: req.generated.len(), logprob: None,
+                    text: String::new(),
+                    finish: true,
+                    tokens: req.generated.len(),
+                    logprob: None,
                 });
             }
         }
@@ -565,28 +619,37 @@ impl TextGenerator for BatchEngine {
             repetition_penalty: params.repetition_penalty.unwrap_or(1.0),
             ..SamplingParams::default()
         };
-        Ok(self.submit_with_stop(
-            tokens,
-            sampling,
-            params.max_tokens.unwrap_or(256),
-            params.stop.unwrap_or_default(),
-        ).1)
+        Ok(self
+            .submit_with_stop(
+                tokens,
+                sampling,
+                params.max_tokens.unwrap_or(256),
+                params.stop.unwrap_or_default(),
+            )
+            .1)
     }
 
     fn embed(&self, texts: Vec<String>) -> Result<Vec<Vec<f32>>> {
         let inner = self.inner.lock().unwrap();
         let dim = inner.engine.model.config().embedding_dim;
-        texts.iter().map(|text| {
-            let ids = inner.engine.tokenizer.encode(text);
-            let mut sum = vec![0.0f32; dim];
-            for id in ids {
-                let e = inner.engine.embed(id);
-                for (s, v) in sum.iter_mut().zip(e.iter()) { *s += v; }
-            }
-            let n = inner.engine.tokenizer.encode(text).len().max(1) as f32;
-            for v in sum.iter_mut() { *v /= n; }
-            Ok(sum)
-        }).collect()
+        texts
+            .iter()
+            .map(|text| {
+                let ids = inner.engine.tokenizer.encode(text);
+                let mut sum = vec![0.0f32; dim];
+                for id in ids {
+                    let e = inner.engine.embed(id);
+                    for (s, v) in sum.iter_mut().zip(e.iter()) {
+                        *s += v;
+                    }
+                }
+                let n = inner.engine.tokenizer.encode(text).len().max(1) as f32;
+                for v in sum.iter_mut() {
+                    *v /= n;
+                }
+                Ok(sum)
+            })
+            .collect()
     }
 }
 
@@ -627,7 +690,8 @@ mod tests {
             (Priority::Low, 1, 12),
             (Priority::Normal, 4, 13),
         ];
-        let victim = running.iter()
+        let victim = running
+            .iter()
             .min_by(|a, b| victim_cmp((a.0, a.1), (b.0, b.1)))
             .unwrap();
         assert_eq!(victim.2, 11); // Low priority, newest arrival
@@ -655,8 +719,17 @@ mod tests {
     fn cancel_locates_waiting_running_or_missing() {
         let waiting = [1u64, 2];
         let running = [3u64, 4];
-        assert_eq!(cancel_location(2, &waiting, &running), CancelLocation::Waiting);
-        assert_eq!(cancel_location(3, &waiting, &running), CancelLocation::Running);
-        assert_eq!(cancel_location(99, &waiting, &running), CancelLocation::Missing);
+        assert_eq!(
+            cancel_location(2, &waiting, &running),
+            CancelLocation::Waiting
+        );
+        assert_eq!(
+            cancel_location(3, &waiting, &running),
+            CancelLocation::Running
+        );
+        assert_eq!(
+            cancel_location(99, &waiting, &running),
+            CancelLocation::Missing
+        );
     }
 }

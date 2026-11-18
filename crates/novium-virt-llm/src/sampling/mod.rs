@@ -79,7 +79,12 @@ impl Default for SamplingParams {
 impl SamplingParams {
     /// Fully reproducible greedy configuration.
     pub fn deterministic(seed: u64) -> Self {
-        Self { temperature: 0.0, seed, deterministic: true, ..Self::default() }
+        Self {
+            temperature: 0.0,
+            seed,
+            deterministic: true,
+            ..Self::default()
+        }
     }
 }
 
@@ -191,7 +196,11 @@ impl Ord for LogprobCandidate {
         self.prob
             .partial_cmp(&other.prob)
             .unwrap_or(Ordering::Equal)
-            .then_with(|| self.logprob.partial_cmp(&other.logprob).unwrap_or(Ordering::Equal))
+            .then_with(|| {
+                self.logprob
+                    .partial_cmp(&other.logprob)
+                    .unwrap_or(Ordering::Equal)
+            })
             .then_with(|| other.id.cmp(&self.id))
     }
 }
@@ -329,7 +338,10 @@ pub fn sample(
         let k = params.top_k;
         let mut heap: BinaryHeap<Reverse<LogitCandidate>> = BinaryHeap::with_capacity(k);
         for &i in &candidates {
-            let c = LogitCandidate { id: i, logit: work[i] };
+            let c = LogitCandidate {
+                id: i,
+                logit: work[i],
+            };
             if heap.len() < k {
                 heap.push(Reverse(c));
             } else if let Some(&Reverse(worst)) = heap.peek() {
@@ -473,7 +485,10 @@ pub fn logprobs(logits: &[f32], ids: &[u32], top: usize) -> Vec<(u32, f32, f32)>
         }
         let mut selected: Vec<LogprobCandidate> = heap.into_iter().map(|Reverse(e)| e).collect();
         selected.sort_by(|a, b| b.cmp(a));
-        out = selected.into_iter().map(|e| (e.id, e.logprob, e.prob)).collect();
+        out = selected
+            .into_iter()
+            .map(|e| (e.id, e.logprob, e.prob))
+            .collect();
     } else {
         out.sort_by(|a, b| {
             b.2.partial_cmp(&a.2)
@@ -829,11 +844,7 @@ mod tests {
         // Deterministic 4096-entry logits with intentional ties and a strong
         // top region so top-k/top-p/min-p boundary behaviour is exercised.
         let logits: Vec<f32> = (0..4096usize)
-            .map(|i| {
-                (i as f32 * 0.618_033_988_7).sin() * 3.0
-                    + ((i % 17) as f32) * 0.05
-                    - 1.5
-            })
+            .map(|i| (i as f32 * 0.618_033_988_7).sin() * 3.0 + ((i % 17) as f32) * 0.05 - 1.5)
             .collect();
         let history: Vec<u32> = vec![0, 3, 3, 7, 42, 100, 100, 256];
         let mut params = SamplingParams {

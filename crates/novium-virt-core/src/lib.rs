@@ -27,9 +27,15 @@ pub enum Arch {
 /// concrete megabyte count instead.
 pub const SHARED_SYSTEM_RAM_MB: u64 = u64::MAX;
 
-fn default_network_group() -> usize { 0 }
-fn default_load_factor() -> f64 { 0.0 }
-fn default_same_network_comm() -> bool { true }
+fn default_network_group() -> usize {
+    0
+}
+fn default_load_factor() -> f64 {
+    0.0
+}
+fn default_same_network_comm() -> bool {
+    true
+}
 
 /// One physical device behind the virtual mesh.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -66,10 +72,20 @@ impl DeviceSpec {
     }
 
     /// Network- and load-aware cost model for same-connection load sharing.
-    pub fn cost_ms_networked(&self, flops: f64, bytes: u64, request_group: usize, extra_load: f64) -> f64 {
+    pub fn cost_ms_networked(
+        &self,
+        flops: f64,
+        bytes: u64,
+        request_group: usize,
+        extra_load: f64,
+    ) -> f64 {
         let base = self.cost_ms(flops, bytes);
         let load_penalty = 1.0 + (self.load_factor + extra_load) * 2.0;
-        let net_penalty = if request_group == self.network_group { 1.0 } else { 2.0 };
+        let net_penalty = if request_group == self.network_group {
+            1.0
+        } else {
+            2.0
+        };
         let fast_path = if request_group == self.network_group && self.supports_same_network_comm {
             0.8
         } else {
@@ -143,24 +159,41 @@ impl DeviceSpec {
 
 /// Virtual mesh: many chips presented as one pool with seamless migration.
 #[derive(Debug, Default, Clone)]
-pub struct DeviceMesh { pub devices: Vec<DeviceSpec> }
+pub struct DeviceMesh {
+    pub devices: Vec<DeviceSpec>,
+}
 
 impl DeviceMesh {
-    pub fn new(devices: Vec<DeviceSpec>) -> Self { Self { devices } }
+    pub fn new(devices: Vec<DeviceSpec>) -> Self {
+        Self { devices }
+    }
     pub fn best_for(&self, flops: f64, bytes: u64, prefer: Affinity) -> Option<usize> {
-        self.devices.iter().enumerate()
+        self.devices
+            .iter()
+            .enumerate()
             .min_by(|(_, a), (_, b)| {
                 let score = |d: &DeviceSpec| -> f64 {
                     let compute = flops / (d.tflops * 1e12) * 1e3;
                     let mem = bytes as f64 / (d.mem_bw_mbps * 1e6) * 1e3;
                     let lat = d.latency_us / 1e3;
                     match prefer {
-                        Affinity::MinLatency => (lat * 5000.0 + mem * 0.5 + compute * 0.2)
-                            * if d.arch == Arch::EdgeNpu { 0.6 } else { 1.0 },
+                        Affinity::MinLatency => {
+                            (lat * 5000.0 + mem * 0.5 + compute * 0.2)
+                                * if d.arch == Arch::EdgeNpu { 0.6 } else { 1.0 }
+                        }
                         Affinity::MaxFlops => {
                             let c = compute.max(mem) + lat;
-                            c * if matches!(d.arch,
-                                Arch::CudaGpu | Arch::RocmGpu | Arch::IntegratedGpu | Arch::CustomAsic) { 0.6 } else { 1.0 }
+                            c * if matches!(
+                                d.arch,
+                                Arch::CudaGpu
+                                    | Arch::RocmGpu
+                                    | Arch::IntegratedGpu
+                                    | Arch::CustomAsic
+                            ) {
+                                0.6
+                            } else {
+                                1.0
+                            }
                         }
                         Affinity::MaxMemBw => mem + lat,
                         Affinity::Any => compute.max(mem) + lat,
@@ -185,19 +218,32 @@ impl DeviceMesh {
         source: &dyn ThermalSource,
         policy: &ThermalPolicy,
     ) -> Option<usize> {
-        self.devices.iter().enumerate()
+        self.devices
+            .iter()
+            .enumerate()
             .min_by(|(_, a), (_, b)| {
                 let score = |d: &DeviceSpec| -> f64 {
                     let compute = flops / (d.tflops * 1e12) * 1e3;
                     let mem = bytes as f64 / (d.mem_bw_mbps * 1e6) * 1e3;
                     let lat = d.latency_us / 1e3;
                     let base = match prefer {
-                        Affinity::MinLatency => (lat * 5000.0 + mem * 0.5 + compute * 0.2)
-                            * if d.arch == Arch::EdgeNpu { 0.6 } else { 1.0 },
+                        Affinity::MinLatency => {
+                            (lat * 5000.0 + mem * 0.5 + compute * 0.2)
+                                * if d.arch == Arch::EdgeNpu { 0.6 } else { 1.0 }
+                        }
                         Affinity::MaxFlops => {
                             let c = compute.max(mem) + lat;
-                            c * if matches!(d.arch,
-                                Arch::CudaGpu | Arch::RocmGpu | Arch::IntegratedGpu | Arch::CustomAsic) { 0.6 } else { 1.0 }
+                            c * if matches!(
+                                d.arch,
+                                Arch::CudaGpu
+                                    | Arch::RocmGpu
+                                    | Arch::IntegratedGpu
+                                    | Arch::CustomAsic
+                            ) {
+                                0.6
+                            } else {
+                                1.0
+                            }
                         }
                         Affinity::MaxMemBw => mem + lat,
                         Affinity::Any => compute.max(mem) + lat,
@@ -219,7 +265,9 @@ impl DeviceMesh {
         prefer: Affinity,
         request_group: usize,
     ) -> Option<usize> {
-        self.devices.iter().enumerate()
+        self.devices
+            .iter()
+            .enumerate()
             .min_by(|(_, a), (_, b)| {
                 let score = |d: &DeviceSpec| -> f64 {
                     let base = match prefer {
@@ -233,16 +281,34 @@ impl DeviceMesh {
                             let compute = flops / (d.tflops * 1e12) * 1e3;
                             let mem = bytes as f64 / (d.mem_bw_mbps * 1e6) * 1e3;
                             let c = compute.max(mem) + d.latency_us / 1e3;
-                            c * if matches!(d.arch,
-                                Arch::CudaGpu | Arch::RocmGpu | Arch::IntegratedGpu | Arch::CustomAsic) { 0.6 } else { 1.0 }
+                            c * if matches!(
+                                d.arch,
+                                Arch::CudaGpu
+                                    | Arch::RocmGpu
+                                    | Arch::IntegratedGpu
+                                    | Arch::CustomAsic
+                            ) {
+                                0.6
+                            } else {
+                                1.0
+                            }
                         }
                         Affinity::MaxMemBw => {
                             bytes as f64 / (d.mem_bw_mbps * 1e6) * 1e3 + d.latency_us / 1e3
                         }
                         Affinity::Any => d.cost_ms(flops, bytes),
                     };
-                    let net_penalty = if d.network_group == request_group { 1.0 } else { 2.0 };
-                    let fast_path = if d.network_group == request_group && d.supports_same_network_comm { 0.8 } else { 1.0 };
+                    let net_penalty = if d.network_group == request_group {
+                        1.0
+                    } else {
+                        2.0
+                    };
+                    let fast_path =
+                        if d.network_group == request_group && d.supports_same_network_comm {
+                            0.8
+                        } else {
+                            1.0
+                        };
                     base * net_penalty * fast_path * (1.0 + d.load_factor)
                 };
                 score(a).partial_cmp(&score(b)).unwrap()
@@ -252,7 +318,9 @@ impl DeviceMesh {
 
     /// All devices on the same network/connection for shared-load inference.
     pub fn devices_on_network(&self, network_group: usize) -> Vec<(usize, &DeviceSpec)> {
-        self.devices.iter().enumerate()
+        self.devices
+            .iter()
+            .enumerate()
             .filter(|(_, d)| d.network_group == network_group)
             .collect()
     }
@@ -306,7 +374,11 @@ fn trailing_index(s: &str) -> Option<usize> {
     // Trailing ASCII digits are single-byte, so slicing at this byte offset
     // cannot split a UTF-8 code point.
     let n = s.bytes().rev().take_while(|b| b.is_ascii_digit()).count();
-    if n == 0 { None } else { s[s.len() - n..].parse::<usize>().ok() }
+    if n == 0 {
+        None
+    } else {
+        s[s.len() - n..].parse::<usize>().ok()
+    }
 }
 
 impl ThermalSource for SysfsThermalSource {
@@ -363,7 +435,10 @@ pub struct ThermalPolicy {
 
 impl Default for ThermalPolicy {
     fn default() -> Self {
-        Self { throttle_temp_c: 80.0, max_power_w: f32::MAX }
+        Self {
+            throttle_temp_c: 80.0,
+            max_power_w: f32::MAX,
+        }
     }
 }
 
@@ -429,7 +504,12 @@ impl ThermalPolicy {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum Affinity { MaxFlops, MinLatency, MaxMemBw, Any }
+pub enum Affinity {
+    MaxFlops,
+    MinLatency,
+    MaxMemBw,
+    Any,
+}
 
 /// One phase of an AI workload (prefill, decode, embed...).
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -470,10 +550,21 @@ pub struct MemoryFabric {
 
 impl MemoryFabric {
     pub fn fair_share(mesh: &DeviceMesh, total_cap_mbps: f64) -> Self {
-        let sum: f64 = mesh.devices.iter().map(|d| d.mem_bw_mbps).sum::<f64>().max(1.0);
-        let per = mesh.devices.iter()
-            .map(|d| total_cap_mbps * d.mem_bw_mbps / sum).collect();
-        Self { total_cap_mbps, per_device_cap: per }
+        let sum: f64 = mesh
+            .devices
+            .iter()
+            .map(|d| d.mem_bw_mbps)
+            .sum::<f64>()
+            .max(1.0);
+        let per = mesh
+            .devices
+            .iter()
+            .map(|d| total_cap_mbps * d.mem_bw_mbps / sum)
+            .collect();
+        Self {
+            total_cap_mbps,
+            per_device_cap: per,
+        }
     }
 }
 
@@ -490,9 +581,8 @@ mod tests {
         assert!(igpu.pcie_addr.is_none());
         assert_eq!(igpu.numa_node, 0);
 
-        let discrete = DeviceSpec::with_network(
-            "cuda0", Arch::CudaGpu, 2.0, 8192, 50_000.0, 1.0, 0, None, 0,
-        );
+        let discrete =
+            DeviceSpec::with_network("cuda0", Arch::CudaGpu, 2.0, 8192, 50_000.0, 1.0, 0, None, 0);
         assert!(!discrete.is_integrated());
     }
 
@@ -518,6 +608,9 @@ mod tests {
             mesh.best_for_thermal(flops, bytes, Affinity::MaxFlops, &source, &policy),
             Some(1)
         );
-        assert_eq!(mesh.best_for_network(flops, bytes, Affinity::MaxFlops, 0), Some(1));
+        assert_eq!(
+            mesh.best_for_network(flops, bytes, Affinity::MaxFlops, 0),
+            Some(1)
+        );
     }
 }

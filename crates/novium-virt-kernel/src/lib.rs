@@ -21,10 +21,18 @@ pub fn enumerate_pcie() -> Result<Vec<PcieDevice>> {
         if let Ok(entries) = std::fs::read_dir("/sys/bus/pci/devices") {
             for e in entries.flatten() {
                 let bdf = e.file_name().to_string_lossy().into_owned();
-                let read = |f: &str| std::fs::read_to_string(e.path().join(f))
-                    .unwrap_or_default().trim().to_string();
+                let read = |f: &str| {
+                    std::fs::read_to_string(e.path().join(f))
+                        .unwrap_or_default()
+                        .trim()
+                        .to_string()
+                };
                 let speed = read("current_link_speed")
-                    .split_whitespace().next().unwrap_or("16").parse().unwrap_or(16.0);
+                    .split_whitespace()
+                    .next()
+                    .unwrap_or("16")
+                    .parse()
+                    .unwrap_or(16.0);
                 out.push(PcieDevice {
                     bdf,
                     vendor: read("vendor"),
@@ -41,17 +49,31 @@ pub fn enumerate_pcie() -> Result<Vec<PcieDevice>> {
         Ok(out)
     }
     #[cfg(not(target_os = "linux"))]
-    { Ok(vec![stub_gpu(), stub_npu()]) }
+    {
+        Ok(vec![stub_gpu(), stub_npu()])
+    }
 }
 
 fn stub_gpu() -> PcieDevice {
-    PcieDevice { bdf: "0000:01:00.0".into(), vendor: "GPU".into(),
-        class: "3D controller".into(), link_speed_gt: 16.0, numa_node: 0, msi_x_vectors: 32 }
+    PcieDevice {
+        bdf: "0000:01:00.0".into(),
+        vendor: "GPU".into(),
+        class: "3D controller".into(),
+        link_speed_gt: 16.0,
+        numa_node: 0,
+        msi_x_vectors: 32,
+    }
 }
 #[cfg(not(target_os = "linux"))]
 fn stub_npu() -> PcieDevice {
-    PcieDevice { bdf: "0000:02:00.0".into(), vendor: "NPU".into(),
-        class: "AI accelerator".into(), link_speed_gt: 8.0, numa_node: 0, msi_x_vectors: 8 }
+    PcieDevice {
+        bdf: "0000:02:00.0".into(),
+        vendor: "NPU".into(),
+        class: "AI accelerator".into(),
+        link_speed_gt: 8.0,
+        numa_node: 0,
+        msi_x_vectors: 8,
+    }
 }
 
 /// Pinned, NUMA-aware buffer. Real impl mmaps hugetlbfs + mlock + MBIND on Linux.
@@ -106,10 +128,20 @@ impl PinnedBuffer {
                                 anyhow::bail!("mmap failed: {}", std::io::Error::last_os_error());
                             }
                             libc::mlock(ptr, bytes);
-                            return Ok(Self { ptr: ptr as *mut u8, len: bytes, numa_node, huge_page: false });
+                            return Ok(Self {
+                                ptr: ptr as *mut u8,
+                                len: bytes,
+                                numa_node,
+                                huge_page: false,
+                            });
                         }
                         libc::mlock(ptr, bytes);
-                        Ok(Self { ptr: ptr as *mut u8, len: bytes, numa_node, huge_page: true })
+                        Ok(Self {
+                            ptr: ptr as *mut u8,
+                            len: bytes,
+                            numa_node,
+                            huge_page: true,
+                        })
                     }
                 }
                 Err(_) => {
@@ -120,7 +152,12 @@ impl PinnedBuffer {
                             anyhow::bail!("alloc_zeroed failed");
                         }
                         libc::mlock(ptr as *const _, bytes);
-                        Ok(Self { ptr, len: bytes, numa_node, huge_page: false })
+                        Ok(Self {
+                            ptr,
+                            len: bytes,
+                            numa_node,
+                            huge_page: false,
+                        })
                     }
                 }
             }
@@ -133,7 +170,12 @@ impl PinnedBuffer {
                 if ptr.is_null() {
                     anyhow::bail!("alloc_zeroed failed");
                 }
-                Ok(Self { ptr, len: bytes, numa_node, huge_page: false })
+                Ok(Self {
+                    ptr,
+                    len: bytes,
+                    numa_node,
+                    huge_page: false,
+                })
             }
         }
     }

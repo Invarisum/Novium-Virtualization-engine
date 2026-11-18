@@ -503,8 +503,7 @@ impl CudaBackend {
         let lib = unsafe { Library::new(cuda_lib_name()) }
             .context("CUDA library not found — is the NVIDIA driver installed?")?;
 
-        let cu_init: Symbol<unsafe extern "C" fn(u32) -> i32> =
-            unsafe { lib.get(b"cuInit") }?;
+        let cu_init: Symbol<unsafe extern "C" fn(u32) -> i32> = unsafe { lib.get(b"cuInit") }?;
         let result = unsafe { cu_init(0) };
         if result != 0 {
             anyhow::bail!("cuInit failed with error {}", result);
@@ -729,13 +728,7 @@ impl CudaBackend {
         const BLOCK: u32 = 256;
         let grid = ((pairs_u + BLOCK - 1) / BLOCK).max(1);
         unsafe {
-            self.launch_ptx_kernel(
-                PTX_ROPE,
-                "rope_f32",
-                (grid, 1, 1),
-                (BLOCK, 1, 1),
-                &params,
-            )
+            self.launch_ptx_kernel(PTX_ROPE, "rope_f32", (grid, 1, 1), (BLOCK, 1, 1), &params)
         }
     }
 
@@ -793,7 +786,10 @@ impl CudaBackend {
             tokens_per_block > 0 && kv_dim > 0 && head_dim > 0 && num_heads > 0 && num_kv_heads > 0,
             "invalid paged-attention dimensions"
         );
-        anyhow::ensure!(kv_dim >= num_kv_heads * head_dim, "kv_dim too small for GQA heads");
+        anyhow::ensure!(
+            kv_dim >= num_kv_heads * head_dim,
+            "kv_dim too small for GQA heads"
+        );
 
         let q_ptr = q.as_ptr() as u64;
         let k_ptr = k_blocks.as_ptr() as u64;
@@ -878,13 +874,7 @@ impl CudaBackend {
         self.copy_h2d(&f32_to_bytes(&x), input)
     }
 
-    fn host_silu_mul(
-        &self,
-        gate: &DmaBuf,
-        up: &DmaBuf,
-        output: &DmaBuf,
-        len: usize,
-    ) -> Result<()> {
+    fn host_silu_mul(&self, gate: &DmaBuf, up: &DmaBuf, output: &DmaBuf, len: usize) -> Result<()> {
         let gb = len.saturating_mul(4).min(gate.len());
         let ub = len.saturating_mul(4).min(up.len());
         let mut g_bytes = vec![0u8; gb];
@@ -957,8 +947,14 @@ impl CudaBackend {
         let mut b_host = vec![0u8; b.len()];
         self.copy_d2h(a, &mut a_host)?;
         self.copy_d2h(b, &mut b_host)?;
-        let a_f32: Vec<f32> = a_host.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
-        let b_f32: Vec<f32> = b_host.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+        let a_f32: Vec<f32> = a_host
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect();
+        let b_f32: Vec<f32> = b_host
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect();
         let mut c_f32 = vec![0.0f32; m * n];
         for i in 0..m {
             for j in 0..n {
@@ -1096,18 +1092,23 @@ impl ComputeBackend for CudaBackend {
             if host.is_empty() {
                 return Ok(());
             }
-            anyhow::ensure!(host.len() <= device.len(), "H2D copy exceeds shared buffer length");
+            anyhow::ensure!(
+                host.len() <= device.len(),
+                "H2D copy exceeds shared buffer length"
+            );
             self.synchronize()?;
             unsafe {
-                std::ptr::copy_nonoverlapping(host.as_ptr(), device.as_ptr() as *mut u8, host.len());
+                std::ptr::copy_nonoverlapping(
+                    host.as_ptr(),
+                    device.as_ptr() as *mut u8,
+                    host.len(),
+                );
             }
             return Ok(());
         }
         let cu_memcpy_h2d: Symbol<unsafe extern "C" fn(u64, *const u8, usize, i32) -> i32> =
             unsafe { self.lib.get(b"cuMemcpyHtoD_v2") }?;
-        let result = unsafe {
-            cu_memcpy_h2d(device.as_ptr() as u64, host.as_ptr(), host.len(), 0)
-        };
+        let result = unsafe { cu_memcpy_h2d(device.as_ptr() as u64, host.as_ptr(), host.len(), 0) };
         if result != 0 {
             anyhow::bail!("cuMemcpyHtoD failed with error {}", result);
         }
@@ -1122,7 +1123,10 @@ impl ComputeBackend for CudaBackend {
             if host.is_empty() {
                 return Ok(());
             }
-            anyhow::ensure!(host.len() <= device.len(), "D2H copy exceeds shared buffer length");
+            anyhow::ensure!(
+                host.len() <= device.len(),
+                "D2H copy exceeds shared buffer length"
+            );
             self.synchronize()?;
             unsafe {
                 std::ptr::copy_nonoverlapping(device.as_ptr(), host.as_mut_ptr(), host.len());
@@ -1131,9 +1135,8 @@ impl ComputeBackend for CudaBackend {
         }
         let cu_memcpy_d2h: Symbol<unsafe extern "C" fn(*mut u8, u64, usize, i32) -> i32> =
             unsafe { self.lib.get(b"cuMemcpyDtoH_v2") }?;
-        let result = unsafe {
-            cu_memcpy_d2h(host.as_mut_ptr(), device.as_ptr() as u64, host.len(), 0)
-        };
+        let result =
+            unsafe { cu_memcpy_d2h(host.as_mut_ptr(), device.as_ptr() as u64, host.len(), 0) };
         if result != 0 {
             anyhow::bail!("cuMemcpyDtoH failed with error {}", result);
         }
@@ -1221,13 +1224,7 @@ impl ComputeBackend for CudaBackend {
         }
     }
 
-    fn rope_f32(
-        &self,
-        input: &DmaBuf,
-        pos: usize,
-        head_dim: usize,
-        theta: f32,
-    ) -> Result<()> {
+    fn rope_f32(&self, input: &DmaBuf, pos: usize, head_dim: usize, theta: f32) -> Result<()> {
         match unsafe { self.try_rope_f32_device(input, pos, head_dim, theta) } {
             Ok(()) => Ok(()),
             Err(e) => {
@@ -1240,13 +1237,7 @@ impl ComputeBackend for CudaBackend {
         }
     }
 
-    fn silu_mul_f32(
-        &self,
-        gate: &DmaBuf,
-        up: &DmaBuf,
-        output: &DmaBuf,
-        len: usize,
-    ) -> Result<()> {
+    fn silu_mul_f32(&self, gate: &DmaBuf, up: &DmaBuf, output: &DmaBuf, len: usize) -> Result<()> {
         match unsafe { self.try_silu_mul_f32_device(gate, up, output, len) } {
             Ok(()) => Ok(()),
             Err(e) => {
@@ -1463,8 +1454,17 @@ mod tests {
         );
         let scale = 1.0f32 / (head_dim as f32).sqrt();
         let expected = novium_virt_kernels::paged_attention_decode(
-            &q, &k, &v, &[2usize, 0usize], tpb, kv_dim, head_dim,
-            num_heads, num_kv_heads, pos, scale,
+            &q,
+            &k,
+            &v,
+            &[2usize, 0usize],
+            tpb,
+            kv_dim,
+            head_dim,
+            num_heads,
+            num_kv_heads,
+            pos,
+            scale,
         );
         assert_eq!(got.len(), expected.len());
         for (a, b) in got.iter().zip(expected.iter()) {
@@ -1474,11 +1474,22 @@ mod tests {
         // The remapped table must change the result vs. an identity table;
         // otherwise the test would not really exercise paging.
         let identity = novium_virt_kernels::paged_attention_decode(
-            &q, &k, &v, &[0usize, 1usize], tpb, kv_dim, head_dim,
-            num_heads, num_kv_heads, pos, scale,
+            &q,
+            &k,
+            &v,
+            &[0usize, 1usize],
+            tpb,
+            kv_dim,
+            head_dim,
+            num_heads,
+            num_kv_heads,
+            pos,
+            scale,
         );
         assert!(
-            got.iter().zip(identity.iter()).any(|(a, b)| (a - b).abs() > 1e-4),
+            got.iter()
+                .zip(identity.iter())
+                .any(|(a, b)| (a - b).abs() > 1e-4),
             "synthetic page table did not affect the result"
         );
     }

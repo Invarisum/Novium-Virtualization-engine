@@ -55,7 +55,11 @@ pub enum ReplayKind {
     /// A sampled output token and its log-probability (fixed point, micro units).
     Token { id: u32, logprob_micros: i64 },
     /// KV state moved between devices.
-    Migration { from: String, to: String, bytes: u64 },
+    Migration {
+        from: String,
+        to: String,
+        bytes: u64,
+    },
     /// A zero-copy KV context share was established.
     ContextShare { id: u64 },
     /// One request/layer's KV contents were mutated; `hash` is the content hash.
@@ -303,7 +307,9 @@ impl StableHasher {
     const PRIME: u64 = 0x0000_0100_0000_01b3;
 
     fn new() -> Self {
-        Self { state: Self::OFFSET }
+        Self {
+            state: Self::OFFSET,
+        }
     }
 
     fn write(&mut self, bytes: &[u8]) {

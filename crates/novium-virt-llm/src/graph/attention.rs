@@ -76,7 +76,8 @@ pub fn write_kv(
     k: &[f32],
     v: &[f32],
 ) -> Result<()> {
-    kv_store.put_kv_f32(req_id, layer, pos, k, v)
+    kv_store
+        .put_kv_f32(req_id, layer, pos, k, v)
         .map_err(|e| anyhow::anyhow!("write KV req {} layer {} pos {}: {}", req_id, layer, pos, e))
 }
 
@@ -118,14 +119,32 @@ pub fn attention_from_pages(
     let tpb = cfg.kv_tokens_per_block.max(1);
     if cfg.sparse_top_k > 0 {
         return Ok(novium_virt_kernels::sparse::sparse_attention_decode(
-            q, k_pages, v_pages, table, tpb, kv_dim, head_dim,
-            cfg.num_heads, cfg.num_kv_heads, pos, cfg.sparse_top_k,
+            q,
+            k_pages,
+            v_pages,
+            table,
+            tpb,
+            kv_dim,
+            head_dim,
+            cfg.num_heads,
+            cfg.num_kv_heads,
+            pos,
+            cfg.sparse_top_k,
             1.0 / (head_dim as f32).sqrt(),
         ));
     }
     Ok(novium_virt_kernels::paged_attention_decode(
-        q, k_pages, v_pages, table, tpb, kv_dim, head_dim,
-        cfg.num_heads, cfg.num_kv_heads, pos, 1.0 / (head_dim as f32).sqrt(),
+        q,
+        k_pages,
+        v_pages,
+        table,
+        tpb,
+        kv_dim,
+        head_dim,
+        cfg.num_heads,
+        cfg.num_kv_heads,
+        pos,
+        1.0 / (head_dim as f32).sqrt(),
     ))
 }
 
@@ -154,7 +173,14 @@ pub fn attention_from_kv(
 }
 
 /// Batched linear op: X[b,in_dim] @ W[out_dim,in_dim]^T -> Y[b,out_dim].
-pub fn linear_batch(x: &[f32], w: &[f32], y: &mut [f32], batch: usize, in_dim: usize, out_dim: usize) {
+pub fn linear_batch(
+    x: &[f32],
+    w: &[f32],
+    y: &mut [f32],
+    batch: usize,
+    in_dim: usize,
+    out_dim: usize,
+) {
     matmul_f32(x, w, y, batch, out_dim, in_dim);
 }
 
@@ -188,7 +214,16 @@ impl AttentionBatch {
         assert!(req_ids.len() == k_weights.len());
         assert!(req_ids.len() == v_weights.len());
         assert!(req_ids.len() == o_weights.len());
-        Self { req_ids, pos, hidden_states, q_weights, k_weights, v_weights, o_weights, layer }
+        Self {
+            req_ids,
+            pos,
+            hidden_states,
+            q_weights,
+            k_weights,
+            v_weights,
+            o_weights,
+            layer,
+        }
     }
 }
 
@@ -266,8 +301,13 @@ mod tests {
     #[test]
     fn test_write_and_read_kv() {
         let cfg = AttentionConfig {
-            num_heads: 1, num_kv_heads: 1, head_dim: 2, embedding_dim: 2,
-            max_seq_len: 16, rope_theta: 10000.0, rms_norm_eps: 1e-5,
+            num_heads: 1,
+            num_kv_heads: 1,
+            head_dim: 2,
+            embedding_dim: 2,
+            max_seq_len: 16,
+            rope_theta: 10000.0,
+            rms_norm_eps: 1e-5,
             kv_tokens_per_block: 4,
             sparse_top_k: 0,
         };

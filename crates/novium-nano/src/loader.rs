@@ -2,9 +2,7 @@
 //! directly from a byte slice, resolving only the descriptors the engine
 //! needs. No allocation and no `std`.
 
-use crate::engine::{
-    expected_elements, slot_for_name, NanoEngine, TensorDesc, NANO_MAX_DESCS,
-};
+use crate::engine::{expected_elements, slot_for_name, NanoEngine, TensorDesc, NANO_MAX_DESCS};
 use crate::{NanoError, NanoResult};
 
 const GGUF_MAGIC: &[u8; 4] = b"GGUF";
@@ -27,7 +25,9 @@ fn read_u32(bytes: &[u8], cur: &mut usize) -> NanoResult<u32> {
 
 fn read_u64(bytes: &[u8], cur: &mut usize) -> NanoResult<u64> {
     let s = take(bytes, cur, 8)?;
-    Ok(u64::from_le_bytes([s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7]]))
+    Ok(u64::from_le_bytes([
+        s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7],
+    ]))
 }
 
 /// GGUF string: u64 length followed by that many bytes.
@@ -211,15 +211,8 @@ impl<
                     return Err(NanoError::ShapeMismatch);
                 }
                 // The model's dimensions must match the engine geometry.
-                let want = expected_elements::<
-                    DIM,
-                    HIDDEN,
-                    LAYERS,
-                    HEADS,
-                    KV_DIM,
-                    VOCAB,
-                >(slot)
-                .ok_or(NanoError::ShapeMismatch)?;
+                let want = expected_elements::<DIM, HIDDEN, LAYERS, HEADS, KV_DIM, VOCAB>(slot)
+                    .ok_or(NanoError::ShapeMismatch)?;
                 if elements != want {
                     return Err(NanoError::ShapeMismatch);
                 }

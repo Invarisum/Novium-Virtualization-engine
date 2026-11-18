@@ -166,22 +166,12 @@ pub fn quantize_q8_0_block(src: &[f32; 32], dst: &mut [u8; 34]) {
 /// row even when the row's element count is not a multiple of the 32-element
 /// block size used by the quantized types. Whole blocks are decoded and the
 /// relevant slice is copied out.
-pub fn dequant_slice(
-    typ: u32,
-    src: &[u8],
-    start_elem: usize,
-    dst: &mut [f32],
-) -> NanoResult<()> {
+pub fn dequant_slice(typ: u32, src: &[u8], start_elem: usize, dst: &mut [f32]) -> NanoResult<()> {
     match typ {
         0 => {
             // F32
-            let off = start_elem
-                .checked_mul(4)
-                .ok_or(NanoError::BufferTooSmall)?;
-            let need = dst
-                .len()
-                .checked_mul(4)
-                .ok_or(NanoError::BufferTooSmall)?;
+            let off = start_elem.checked_mul(4).ok_or(NanoError::BufferTooSmall)?;
+            let need = dst.len().checked_mul(4).ok_or(NanoError::BufferTooSmall)?;
             if off.checked_add(need).ok_or(NanoError::BufferTooSmall)? > src.len() {
                 return Err(NanoError::BufferTooSmall);
             }
@@ -195,13 +185,8 @@ pub fn dequant_slice(
         }
         1 => {
             // F16
-            let off = start_elem
-                .checked_mul(2)
-                .ok_or(NanoError::BufferTooSmall)?;
-            let need = dst
-                .len()
-                .checked_mul(2)
-                .ok_or(NanoError::BufferTooSmall)?;
+            let off = start_elem.checked_mul(2).ok_or(NanoError::BufferTooSmall)?;
+            let need = dst.len().checked_mul(2).ok_or(NanoError::BufferTooSmall)?;
             if off.checked_add(need).ok_or(NanoError::BufferTooSmall)? > src.len() {
                 return Err(NanoError::BufferTooSmall);
             }
@@ -215,13 +200,8 @@ pub fn dequant_slice(
         }
         30 => {
             // BF16
-            let off = start_elem
-                .checked_mul(2)
-                .ok_or(NanoError::BufferTooSmall)?;
-            let need = dst
-                .len()
-                .checked_mul(2)
-                .ok_or(NanoError::BufferTooSmall)?;
+            let off = start_elem.checked_mul(2).ok_or(NanoError::BufferTooSmall)?;
+            let need = dst.len().checked_mul(2).ok_or(NanoError::BufferTooSmall)?;
             if off.checked_add(need).ok_or(NanoError::BufferTooSmall)? > src.len() {
                 return Err(NanoError::BufferTooSmall);
             }

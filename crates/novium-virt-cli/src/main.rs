@@ -2,49 +2,105 @@
 use anyhow::{anyhow, Result};
 use novium_virt_core::edge::EdgeProfile;
 use novium_virt_core::{Affinity, Arch, DeviceMesh, DeviceSpec, PhaseSpec, Workload};
+use novium_virt_llm::engine::speculative::SpeculativeConfig;
 use novium_virt_llm::model::gguf::TokenizerSpec;
 use novium_virt_llm::model::Model;
 use novium_virt_llm::tokenize::Tokenizer;
-use novium_virt_llm::engine::speculative::SpeculativeConfig;
 use novium_virt_llm::{BatchConfig, BatchEngine, InferenceEngine};
 use novium_virt_runtime::Runtime;
 use std::sync::Arc;
 
 fn demo_mesh() -> DeviceMesh {
     DeviceMesh::new(vec![
-        DeviceSpec { id: "x86-gpu0".into(), arch: Arch::CudaGpu, tflops: 120.0,
-            vram_mb: 24576, mem_bw_mbps: 900_000.0, latency_us: 8.0, numa_node: 0,
-            pcie_addr: Some("0000:01:00.0".into()), network_group: 0, load_factor: 0.0,
-            supports_same_network_comm: true },
-        DeviceSpec { id: "x86-cpu0".into(), arch: Arch::X86_64, tflops: 3.0,
-            vram_mb: 65536, mem_bw_mbps: 200_000.0, latency_us: 2.0, numa_node: 0,
-            pcie_addr: None, network_group: 0, load_factor: 0.0, supports_same_network_comm: true },
-        DeviceSpec { id: "edge-npu0".into(), arch: Arch::EdgeNpu, tflops: 15.0,
-            vram_mb: 8192, mem_bw_mbps: 150_000.0, latency_us: 0.8, numa_node: 0,
-            pcie_addr: Some("0000:02:00.0".into()), network_group: 0, load_factor: 0.0,
-            supports_same_network_comm: true },
-        DeviceSpec { id: "riscv-asic0".into(), arch: Arch::CustomAsic, tflops: 80.0,
-            vram_mb: 16384, mem_bw_mbps: 600_000.0, latency_us: 5.0, numa_node: 1,
-            pcie_addr: Some("0000:03:00.0".into()), network_group: 0, load_factor: 0.0,
-            supports_same_network_comm: true },
+        DeviceSpec {
+            id: "x86-gpu0".into(),
+            arch: Arch::CudaGpu,
+            tflops: 120.0,
+            vram_mb: 24576,
+            mem_bw_mbps: 900_000.0,
+            latency_us: 8.0,
+            numa_node: 0,
+            pcie_addr: Some("0000:01:00.0".into()),
+            network_group: 0,
+            load_factor: 0.0,
+            supports_same_network_comm: true,
+        },
+        DeviceSpec {
+            id: "x86-cpu0".into(),
+            arch: Arch::X86_64,
+            tflops: 3.0,
+            vram_mb: 65536,
+            mem_bw_mbps: 200_000.0,
+            latency_us: 2.0,
+            numa_node: 0,
+            pcie_addr: None,
+            network_group: 0,
+            load_factor: 0.0,
+            supports_same_network_comm: true,
+        },
+        DeviceSpec {
+            id: "edge-npu0".into(),
+            arch: Arch::EdgeNpu,
+            tflops: 15.0,
+            vram_mb: 8192,
+            mem_bw_mbps: 150_000.0,
+            latency_us: 0.8,
+            numa_node: 0,
+            pcie_addr: Some("0000:02:00.0".into()),
+            network_group: 0,
+            load_factor: 0.0,
+            supports_same_network_comm: true,
+        },
+        DeviceSpec {
+            id: "riscv-asic0".into(),
+            arch: Arch::CustomAsic,
+            tflops: 80.0,
+            vram_mb: 16384,
+            mem_bw_mbps: 600_000.0,
+            latency_us: 5.0,
+            numa_node: 1,
+            pcie_addr: Some("0000:03:00.0".into()),
+            network_group: 0,
+            load_factor: 0.0,
+            supports_same_network_comm: true,
+        },
     ])
 }
 
 fn demo_workload() -> Workload {
-    Workload { name: "llm-7b".into(), phases: vec![
-        PhaseSpec { name: "prefill".into(), flops: 2.5e12, bytes: 512 << 20, affinity: Affinity::MaxFlops },
-        PhaseSpec { name: "decode".into(), flops: 5.0e10, bytes: 64 << 20, affinity: Affinity::MinLatency },
-    ]}
+    Workload {
+        name: "llm-7b".into(),
+        phases: vec![
+            PhaseSpec {
+                name: "prefill".into(),
+                flops: 2.5e12,
+                bytes: 512 << 20,
+                affinity: Affinity::MaxFlops,
+            },
+            PhaseSpec {
+                name: "decode".into(),
+                flops: 5.0e10,
+                bytes: 64 << 20,
+                affinity: Affinity::MinLatency,
+            },
+        ],
+    }
 }
 
 fn arg(args: &[String], flag: &str, default: &str) -> String {
-    args.iter().position(|a| a == flag)
+    args.iter()
+        .position(|a| a == flag)
         .and_then(|i| args.get(i + 1))
         .cloned()
         .unwrap_or_else(|| default.to_string())
 }
 
-fn load_engine(path: &str, tiered: bool, ram_mb: u64, edge: Option<EdgeProfile>) -> Result<InferenceEngine> {
+fn load_engine(
+    path: &str,
+    tiered: bool,
+    ram_mb: u64,
+    edge: Option<EdgeProfile>,
+) -> Result<InferenceEngine> {
     let model = if tiered {
         Model::open_tiered(path, ram_mb.saturating_mul(1 << 20), 2)?
     } else {
@@ -53,8 +109,12 @@ fn load_engine(path: &str, tiered: bool, ram_mb: u64, edge: Option<EdgeProfile>)
     let tokenizer = match TokenizerSpec::from_metadata(model.metadata()) {
         Ok(spec) => Tokenizer::from_spec(&spec)?,
         Err(_) => Tokenizer::new(
-            (0..model.config().vocab_size).map(|i| format!("<{}>", i)).collect(),
-            vec![0.0; model.config().vocab_size], 0, 1,
+            (0..model.config().vocab_size)
+                .map(|i| format!("<{}>", i))
+                .collect(),
+            vec![0.0; model.config().vocab_size],
+            0,
+            1,
         ),
     };
     let (kv_blocks, kv_block_bytes) = match &edge {
@@ -73,18 +133,31 @@ fn load_engine(path: &str, tiered: bool, ram_mb: u64, edge: Option<EdgeProfile>)
 async fn main() -> Result<()> {
     tracing_subscriber::fmt::init();
     let args: Vec<String> = std::env::args().collect();
-    let cmd = args.iter().skip(1).find(|a| !a.starts_with('-')).cloned().unwrap_or_else(|| "run".into());
+    let cmd = args
+        .iter()
+        .skip(1)
+        .find(|a| !a.starts_with('-'))
+        .cloned()
+        .unwrap_or_else(|| "run".into());
 
     match cmd.as_str() {
         "mesh" => {
             for d in &demo_mesh().devices {
-                println!("{:12} {:?} {:6.1} TFLOPS {:8.0} MB/s pcie={:?}",
-                    d.id, d.arch, d.tflops, d.mem_bw_mbps, d.pcie_addr);
+                println!(
+                    "{:12} {:?} {:6.1} TFLOPS {:8.0} MB/s pcie={:?}",
+                    d.id, d.arch, d.tflops, d.mem_bw_mbps, d.pcie_addr
+                );
             }
             for info in novium_virt_gpu::enumerate_devices() {
-                let kind = if novium_virt_gpu::is_integrated(&info.device_name) { "iGPU" } else { "GPU" };
-                println!("{:<24} {:<4} {:?} mem={} bytes", info.device_name, kind,
-                    info.backend_type, info.total_memory);
+                let kind = if novium_virt_gpu::is_integrated(&info.device_name) {
+                    "iGPU"
+                } else {
+                    "GPU"
+                };
+                println!(
+                    "{:<24} {:<4} {:?} mem={} bytes",
+                    info.device_name, kind, info.backend_type, info.total_memory
+                );
             }
         }
         "info" => {
@@ -101,68 +174,119 @@ async fn main() -> Result<()> {
                 &demo_mesh(),
                 &novium_slice_compiler::PlacementPolicy::default(),
             )?;
-            println!("workload: {}  critical path: {:.2} ms", workload.name, dag.total_ms());
+            println!(
+                "workload: {}  critical path: {:.2} ms",
+                workload.name,
+                dag.total_ms()
+            );
             for n in &dag.nodes {
-                println!("  {:10} -> {:12} shard {} {:.2} ms migrate={:?}",
-                    n.phase, n.device_id, n.shard, n.expect_ms, n.migrate_from);
+                println!(
+                    "  {:10} -> {:12} shard {} {:.2} ms migrate={:?}",
+                    n.phase, n.device_id, n.shard, n.expect_ms, n.migrate_from
+                );
             }
             for hint in novium_slice_compiler::autotune_hints(
-                &dag, &novium_slice_compiler::PlacementPolicy::default(),
+                &dag,
+                &novium_slice_compiler::PlacementPolicy::default(),
             ) {
                 println!("  hint: {} = {} ({})", hint.target, hint.value, hint.reason);
             }
         }
         "generate" => {
             let model_path = arg(&args, "--model", "");
-            if model_path.is_empty() { return Err(anyhow!("--model <file.gguf> required")); }
+            if model_path.is_empty() {
+                return Err(anyhow!("--model <file.gguf> required"));
+            }
             let prompt = arg(&args, "--prompt", "Hello");
             let max_tokens: usize = arg(&args, "--max-tokens", "64").parse()?;
-            let edge = if args.iter().any(|a| a == "--edge") { Some(EdgeProfile::default()) } else { None };
-            let mut engine = load_engine(&model_path, args.iter().any(|a| a == "--tiered"),
-                arg(&args, "--ram-cache-mb", "2048").parse()?, edge)?;
+            let edge = if args.iter().any(|a| a == "--edge") {
+                Some(EdgeProfile::default())
+            } else {
+                None
+            };
+            let mut engine = load_engine(
+                &model_path,
+                args.iter().any(|a| a == "--tiered"),
+                arg(&args, "--ram-cache-mb", "2048").parse()?,
+                edge,
+            )?;
             if !args.iter().any(|a| a == "--edge") {
                 engine.tensor_parallel = arg(&args, "--tensor-parallel", "1").parse()?;
             }
-            if args.iter().any(|a| a == "--kv-quant") { engine.set_kv_quantized(true)?; }
-            if args.iter().any(|a| a == "--gpu-attention") { engine.enable_gpu_attention(); }
-            if args.iter().any(|a| a == "--fused-qkv") { engine.set_fused_qkv(true); }
+            if args.iter().any(|a| a == "--kv-quant") {
+                engine.set_kv_quantized(true)?;
+            }
+            if args.iter().any(|a| a == "--gpu-attention") {
+                engine.enable_gpu_attention();
+            }
+            if args.iter().any(|a| a == "--fused-qkv") {
+                engine.set_fused_qkv(true);
+            }
             let draft_path = arg(&args, "--draft", "");
             if draft_path.is_empty() {
                 println!("{}", engine.generate(&prompt, max_tokens)?);
             } else {
                 let mut draft = load_engine(&draft_path, false, 2048, None)?;
                 let tokens = engine.tokenizer.encode(&prompt);
-                let cfg = SpeculativeConfig { max_tokens, ..SpeculativeConfig::default() };
+                let cfg = SpeculativeConfig {
+                    max_tokens,
+                    ..SpeculativeConfig::default()
+                };
                 let out = engine.speculative_decode(&mut draft, &tokens, &cfg)?;
                 println!("{}", engine.tokenizer.decode(&out));
             }
         }
         "serve" => {
             let model_path = arg(&args, "--model", "");
-            if model_path.is_empty() { return Err(anyhow!("--model <file.gguf> required")); }
+            if model_path.is_empty() {
+                return Err(anyhow!("--model <file.gguf> required"));
+            }
             let addr = arg(&args, "--addr", "127.0.0.1:8080");
             let mut max_batch: usize = arg(&args, "--max-batch", "32").parse()?;
-            let edge = if args.iter().any(|a| a == "--edge") { Some(EdgeProfile::default()) } else { None };
-            if let Some(p) = &edge { max_batch = max_batch.min(p.max_batch); }
-            let mut engine = load_engine(&model_path, args.iter().any(|a| a == "--tiered"),
-                arg(&args, "--ram-cache-mb", "2048").parse()?, edge.clone())?;
+            let edge = if args.iter().any(|a| a == "--edge") {
+                Some(EdgeProfile::default())
+            } else {
+                None
+            };
+            if let Some(p) = &edge {
+                max_batch = max_batch.min(p.max_batch);
+            }
+            let mut engine = load_engine(
+                &model_path,
+                args.iter().any(|a| a == "--tiered"),
+                arg(&args, "--ram-cache-mb", "2048").parse()?,
+                edge.clone(),
+            )?;
             if edge.is_none() {
                 engine.tensor_parallel = arg(&args, "--tensor-parallel", "1").parse()?;
             }
             engine.start_cluster()?;
-            if args.iter().any(|a| a == "--kv-quant") { engine.set_kv_quantized(true)?; }
-            if args.iter().any(|a| a == "--gpu-attention") { engine.enable_gpu_attention(); }
-            if args.iter().any(|a| a == "--fused-qkv") { engine.set_fused_qkv(true); }
+            if args.iter().any(|a| a == "--kv-quant") {
+                engine.set_kv_quantized(true)?;
+            }
+            if args.iter().any(|a| a == "--gpu-attention") {
+                engine.enable_gpu_attention();
+            }
+            if args.iter().any(|a| a == "--fused-qkv") {
+                engine.set_fused_qkv(true);
+            }
             let chunk_size = edge.as_ref().map_or(512, |p| p.chunk_size);
-            let batch = Arc::new(BatchEngine::new(engine, BatchConfig {
-                max_batch, chunk_size, max_wait_ms: 4, ..BatchConfig::default()
-            }));
+            let batch = Arc::new(BatchEngine::new(
+                engine,
+                BatchConfig {
+                    max_batch,
+                    chunk_size,
+                    max_wait_ms: 4,
+                    ..BatchConfig::default()
+                },
+            ));
             batch.clone().run_loop();
             tracing::info!(%addr, max_batch, "HTTP API listening");
             novium_virt_serve::run_server(batch, &addr).await?;
         }
         _ => {
-            let env_toggle = std::env::var("NVE_VIRTUAL_ACCELERATOR").ok()
+            let env_toggle = std::env::var("NVE_VIRTUAL_ACCELERATOR")
+                .ok()
                 .map(|v| matches!(v.as_str(), "1" | "true" | "on" | "yes"));
             let mut virtual_accelerator = env_toggle.unwrap_or(false);
             for a in &args[1..] {
@@ -179,16 +303,29 @@ async fn main() -> Result<()> {
                 eprintln!("[nve] PCIe endpoints visible: {}", devs.len());
             }
             let mut rt = Runtime::new(demo_mesh(), 50_000.0);
-            if virtual_accelerator { rt.set_virtual_accelerator(true)?; }
+            if virtual_accelerator {
+                rt.set_virtual_accelerator(true)?;
+            }
             let wl = demo_workload();
             let plan = rt.execute(&wl, 1).await?;
             println!("workload: {}", wl.name);
             for s in &plan {
                 match s.emu_cycles {
-                    Some(c) => println!("  phase {:8} -> {:12} expect {:8.2} ms migrate {} MiB  emu_cycles {}",
-                        s.phase, s.device_id, s.expect_ms, s.migrate_bytes >> 20, c),
-                    None => println!("  phase {:8} -> {:12} expect {:8.2} ms migrate {} MiB",
-                        s.phase, s.device_id, s.expect_ms, s.migrate_bytes >> 20),
+                    Some(c) => println!(
+                        "  phase {:8} -> {:12} expect {:8.2} ms migrate {} MiB  emu_cycles {}",
+                        s.phase,
+                        s.device_id,
+                        s.expect_ms,
+                        s.migrate_bytes >> 20,
+                        c
+                    ),
+                    None => println!(
+                        "  phase {:8} -> {:12} expect {:8.2} ms migrate {} MiB",
+                        s.phase,
+                        s.device_id,
+                        s.expect_ms,
+                        s.migrate_bytes >> 20
+                    ),
                 }
             }
         }

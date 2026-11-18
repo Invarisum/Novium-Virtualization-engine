@@ -1,8 +1,8 @@
 //! Model loading and configuration for LLM inference.
 
 pub mod gguf;
-pub mod tiered;
 pub mod quant;
+pub mod tiered;
 
 use anyhow::Result;
 use gguf::{GgufMetadataValue, GgufReader};
@@ -190,8 +190,8 @@ impl ModelConfig {
         let architecture = meta_str(metadata, &["general.architecture".into()])
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| "llama".into());
-        let name = meta_str(metadata, &["general.name".into()])
-            .unwrap_or_else(|| architecture.clone());
+        let name =
+            meta_str(metadata, &["general.name".into()]).unwrap_or_else(|| architecture.clone());
 
         // The authoritative vocabulary size is the token table length.
         let vocab_size = match meta_array(metadata, &["tokenizer.ggml.tokens".into()]) {
@@ -219,11 +219,15 @@ impl ModelConfig {
             Some(value) => value as usize,
             None => embedding_dim / num_heads,
         };
-        let attention_head_dim = match meta_num(metadata, &arch_keys(&architecture, "attention.key_length")) {
-            Some(value) => value as usize,
-            None => head_dim,
-        };
-        let value_head_dim = match meta_num(metadata, &arch_keys(&architecture, "attention.value_length")) {
+        let attention_head_dim =
+            match meta_num(metadata, &arch_keys(&architecture, "attention.key_length")) {
+                Some(value) => value as usize,
+                None => head_dim,
+            };
+        let value_head_dim = match meta_num(
+            metadata,
+            &arch_keys(&architecture, "attention.value_length"),
+        ) {
             Some(value) => value as usize,
             None => head_dim,
         };
@@ -258,8 +262,8 @@ impl ModelConfig {
         let qk_rope_head_dim = count("attention.qk_rope_head_dim", 0.0);
         let qk_nope_head_dim = count("attention.qk_nope_head_dim", 0.0);
         let sparse_top_k = count("attention.sparse_top_k", 0.0);
-        let hybrid_pattern = meta_str(metadata, &["nve.attention_pattern".into()])
-            .unwrap_or_else(|| "full".into());
+        let hybrid_pattern =
+            meta_str(metadata, &["nve.attention_pattern".into()]).unwrap_or_else(|| "full".into());
 
         Ok(Self {
             name,
@@ -365,13 +369,19 @@ impl Model {
 
     /// Open a GGUF with tiered residency: header in RAM, tensor data on SSD,
     /// LRU-cached in system RAM within `ram_budget_bytes` (0 = unbounded).
-    pub fn open_tiered<P: AsRef<Path>>(path: P, ram_budget_bytes: u64, prefetch_depth: usize) -> Result<Self> {
+    pub fn open_tiered<P: AsRef<Path>>(
+        path: P,
+        ram_budget_bytes: u64,
+        prefetch_depth: usize,
+    ) -> Result<Self> {
         let reader = GgufReader::open(&path)?;
         let metadata = reader.metadata().clone();
         let config = ModelConfig::from_metadata(&metadata)?;
         let tokenizer = TokenizerSpec::from_metadata(&metadata)?;
         let store = std::sync::Arc::new(tiered::TieredWeightStore::open(
-            path.as_ref().to_string_lossy().as_ref(), ram_budget_bytes, prefetch_depth,
+            path.as_ref().to_string_lossy().as_ref(),
+            ram_budget_bytes,
+            prefetch_depth,
         )?);
         Ok(Self {
             config,
@@ -454,7 +464,11 @@ mod tests {
         m.insert("general.name".into(), V::String("test-model".into()));
         m.insert(
             "tokenizer.ggml.tokens".into(),
-            V::Array(vec![V::String("<unk>".into()), V::String("a".into()), V::String("b".into())]),
+            V::Array(vec![
+                V::String("<unk>".into()),
+                V::String("a".into()),
+                V::String("b".into()),
+            ]),
         );
         m.insert("llama.embedding_length".into(), V::Uint32(4096));
         m.insert("llama.block_count".into(), V::Uint32(32));

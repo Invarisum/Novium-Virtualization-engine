@@ -9,7 +9,6 @@ use serde::{Deserialize, Serialize};
 pub mod cluster;
 pub mod tensor_parallel;
 
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LayerSpec {
     pub name: String,
@@ -148,7 +147,13 @@ impl ExecutionEngine {
                             }
                             Affinity::MaxFlops => {
                                 let c = compute.max(mem) + lat;
-                                c * if matches!(d.arch, Arch::CudaGpu | Arch::RocmGpu | Arch::IntegratedGpu | Arch::CustomAsic) {
+                                c * if matches!(
+                                    d.arch,
+                                    Arch::CudaGpu
+                                        | Arch::RocmGpu
+                                        | Arch::IntegratedGpu
+                                        | Arch::CustomAsic
+                                ) {
                                     0.6
                                 } else {
                                     1.0
@@ -200,8 +205,7 @@ impl ExecutionEngine {
         DeviceLoadInfo {
             device_index: best_idx,
             expected_ms: d.cost_ms_networked(layer_flops, layer_bytes, request_network_group, 0.1),
-            same_network: d.network_group == request_network_group
-                && d.supports_same_network_comm,
+            same_network: d.network_group == request_network_group && d.supports_same_network_comm,
             load_factor: d.load_factor,
         }
     }
@@ -215,8 +219,11 @@ impl ExecutionEngine {
     ) -> Result<Vec<PartitionPlan>> {
         let mut plans = Vec::new();
         for layer in &model.layers {
-            let info =
-                self.select_device_for_layer(layer.flops, layer.weights_bytes, request_network_group);
+            let info = self.select_device_for_layer(
+                layer.flops,
+                layer.weights_bytes,
+                request_network_group,
+            );
             let d = &self.devices[info.device_index];
             plans.push(PartitionPlan {
                 layer_name: layer.name.clone(),
@@ -237,8 +244,9 @@ impl ExecutionEngine {
         let s = &self.devices[src];
         let d = &self.devices[dst];
         // Same network/connection: lower RTT, higher effective bandwidth.
-        let same_network =
-            s.network_group == d.network_group && s.supports_same_network_comm && d.supports_same_network_comm;
+        let same_network = s.network_group == d.network_group
+            && s.supports_same_network_comm
+            && d.supports_same_network_comm;
         let rtt = if same_network {
             (s.latency_us + d.latency_us) / 1e3 * 0.4
         } else {

@@ -295,11 +295,7 @@ pub(crate) fn expected_elements<
 }
 
 /// Load `dst.len()` f32 values for the named tensor.
-pub(crate) fn read_f32_into(
-    descs: &[TensorDesc],
-    name: &[u8],
-    dst: &mut [f32],
-) -> NanoResult<()> {
+pub(crate) fn read_f32_into(descs: &[TensorDesc], name: &[u8], dst: &mut [f32]) -> NanoResult<()> {
     for d in descs.iter() {
         if !d.present || d.name_len != name.len() {
             continue;
@@ -613,9 +609,7 @@ impl<
         if attn_out > NANO_MAX_SCRATCH {
             return Err(NanoError::BufferTooSmall);
         }
-        let kv_elems = attn_out
-            .checked_mul(CTX)
-            .ok_or(NanoError::ShapeMismatch)?;
+        let kv_elems = attn_out.checked_mul(CTX).ok_or(NanoError::ShapeMismatch)?;
         if kv_elems > NANO_MAX_KV {
             return Err(NanoError::BufferTooSmall);
         }
@@ -732,14 +726,7 @@ impl<
     }
 
     /// Accumulate `a * V[t]` for one head into `acc`.
-    fn kv_accum_v(
-        v_cache: &[u8],
-        quantized: bool,
-        head: usize,
-        t: usize,
-        a: f32,
-        acc: &mut [f32],
-    ) {
+    fn kv_accum_v(v_cache: &[u8], quantized: bool, head: usize, t: usize, a: f32, acc: &mut [f32]) {
         let base = head * CTX * KV_DIM + t * KV_DIM;
         if quantized {
             let mut row = [0f32; NANO_MAX_SCRATCH];
@@ -764,27 +751,41 @@ impl<
         // --- Attention pre-norm ---
         let n = blk_name(layer, b"attn_norm", &mut name);
         read_f32_into(&self.descs, &name[..n], &mut self.wbuf[..DIM])?;
-        rmsnorm(
-            &mut self.xb[..DIM],
-            &self.x[..DIM],
-            &self.wbuf[..DIM],
-        );
+        rmsnorm(&mut self.xb[..DIM], &self.x[..DIM], &self.wbuf[..DIM]);
 
         // --- Q / K / V projections ---
         let n = blk_name(layer, b"attn_q", &mut name);
         let dq = self.get_desc(&name[..n])?;
-        Self::matvec(&mut self.row_cache, &dq, DIM, &self.xb[..DIM], &mut self.q[..attn_out])?;
+        Self::matvec(
+            &mut self.row_cache,
+            &dq,
+            DIM,
+            &self.xb[..DIM],
+            &mut self.q[..attn_out],
+        )?;
 
         let n = blk_name(layer, b"attn_k", &mut name);
         let dk = self.get_desc(&name[..n])?;
-        Self::matvec(&mut self.row_cache, &dk, DIM, &self.xb[..DIM], &mut self.k[..attn_out])?;
+        Self::matvec(
+            &mut self.row_cache,
+            &dk,
+            DIM,
+            &self.xb[..DIM],
+            &mut self.k[..attn_out],
+        )?;
 
         rope::<KV_DIM>(&mut self.q[..attn_out], pos);
         rope::<KV_DIM>(&mut self.k[..attn_out], pos);
 
         let n = blk_name(layer, b"attn_v", &mut name);
         let dv = self.get_desc(&name[..n])?;
-        Self::matvec(&mut self.row_cache, &dv, DIM, &self.xb[..DIM], &mut self.v[..attn_out])?;
+        Self::matvec(
+            &mut self.row_cache,
+            &dv,
+            DIM,
+            &self.xb[..DIM],
+            &mut self.v[..attn_out],
+        )?;
 
         // Store K and V at this position in the shared cache.
         let row = pos;
@@ -811,7 +812,13 @@ impl<
             while t <= pos {
                 // Reuse k/v scratch as the per-position cache read buffer:
                 // the current position's k/v were already stored above.
-                Self::kv_load_k(&self.k_cache, self.kv_quantized, head, t, &mut self.k[..KV_DIM]);
+                Self::kv_load_k(
+                    &self.k_cache,
+                    self.kv_quantized,
+                    head,
+                    t,
+                    &mut self.k[..KV_DIM],
+                );
                 let mut s = 0.0_f32;
                 let mut d = 0;
                 while d < KV_DIM {
@@ -863,20 +870,28 @@ impl<
         // --- FFN pre-norm ---
         let n = blk_name(layer, b"ffn_norm", &mut name);
         read_f32_into(&self.descs, &name[..n], &mut self.wbuf[..DIM])?;
-        rmsnorm(
-            &mut self.xb[..DIM],
-            &self.x[..DIM],
-            &self.wbuf[..DIM],
-        );
+        rmsnorm(&mut self.xb[..DIM], &self.x[..DIM], &self.wbuf[..DIM]);
 
         // --- SwiGLU FFN ---
         let n = blk_name(layer, b"ffn_gate", &mut name);
         let dg = self.get_desc(&name[..n])?;
-        Self::matvec(&mut self.row_cache, &dg, DIM, &self.xb[..DIM], &mut self.hb[..HIDDEN])?;
+        Self::matvec(
+            &mut self.row_cache,
+            &dg,
+            DIM,
+            &self.xb[..DIM],
+            &mut self.hb[..HIDDEN],
+        )?;
 
         let n = blk_name(layer, b"ffn_up", &mut name);
         let du = self.get_desc(&name[..n])?;
-        Self::matvec(&mut self.row_cache, &du, DIM, &self.xb[..DIM], &mut self.hb2[..HIDDEN])?;
+        Self::matvec(
+            &mut self.row_cache,
+            &du,
+            DIM,
+            &self.xb[..DIM],
+            &mut self.hb2[..HIDDEN],
+        )?;
 
         let mut i = 0;
         while i < HIDDEN {
@@ -888,7 +903,13 @@ impl<
 
         let n = blk_name(layer, b"ffn_down", &mut name);
         let dd = self.get_desc(&name[..n])?;
-        Self::matvec(&mut self.row_cache, &dd, HIDDEN, &self.hb[..HIDDEN], &mut self.xb2[..DIM])?;
+        Self::matvec(
+            &mut self.row_cache,
+            &dd,
+            HIDDEN,
+            &self.hb[..HIDDEN],
+            &mut self.xb2[..DIM],
+        )?;
         i = 0;
         while i < DIM {
             self.x[i] += self.xb2[i];
@@ -916,11 +937,7 @@ impl<
     /// Final norm + output projection + greedy argmax over `self.x`.
     fn sample_from_x(&mut self) -> NanoResult<u32> {
         read_f32_into(&self.descs, b"output_norm.weight", &mut self.wbuf[..DIM])?;
-        rmsnorm(
-            &mut self.xb[..DIM],
-            &self.x[..DIM],
-            &self.wbuf[..DIM],
-        );
+        rmsnorm(&mut self.xb[..DIM], &self.x[..DIM], &self.wbuf[..DIM]);
 
         let d = self.get_desc(b"output.weight")?;
         Self::matvec(

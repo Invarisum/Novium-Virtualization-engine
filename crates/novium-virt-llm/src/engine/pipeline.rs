@@ -228,8 +228,14 @@ impl<E: PipelineCompute> PipelineEngine<E> {
                         let mailbox = Arc::clone(&mailbox);
                         thread::spawn(move || {
                             if let Err(e) = receive_into_mailbox(&mut stream, &mailbox) {
-                                eprintln!("[pipeline] receiver error from {}: {}", stream.peer_addr()
-                                    .map(|a| a.to_string()).unwrap_or_else(|_| "<unknown>".into()), e);
+                                eprintln!(
+                                    "[pipeline] receiver error from {}: {}",
+                                    stream
+                                        .peer_addr()
+                                        .map(|a| a.to_string())
+                                        .unwrap_or_else(|_| "<unknown>".into()),
+                                    e
+                                );
                             }
                         });
                     }
@@ -521,10 +527,7 @@ mod tests {
         // 2 + 3 + 3 layers were applied, in pipeline order.
         assert_eq!(out, vec![8.0; 4]);
         let ranges = seen.lock().unwrap().clone();
-        assert_eq!(
-            ranges,
-            vec![(0, 0, 2), (1, 2, 5), (2, 5, 8)]
-        );
+        assert_eq!(ranges, vec![(0, 0, 2), (1, 2, 5), (2, 5, 8)]);
     }
 
     /// A single stage returns the input shifted by its layer count and does not
@@ -551,11 +554,7 @@ mod tests {
         let seen = Arc::new(Mutex::new(Vec::new()));
         let mock = MockCompute::new(1, 2, &seen);
         let mut engine = PipelineEngine::new(mock, cfg);
-        engine
-            .mailbox
-            .lock()
-            .unwrap()
-            .insert(42, vec![10.0, 20.0]);
+        engine.mailbox.lock().unwrap().insert(42, vec![10.0, 20.0]);
 
         // Caller hidden would yield [3, 4]; the mailbox value yields [12, 22].
         let out = engine.run_stage(&[1.0, 2.0], 9, 0, 42).unwrap();

@@ -82,7 +82,10 @@ impl LoraRegistry {
             return Err(format!("lora: adapter '{}' has rank 0", adapter.name));
         }
         if self.adapters.contains_key(&adapter.name) {
-            return Err(format!("lora: adapter '{}' already registered", adapter.name));
+            return Err(format!(
+                "lora: adapter '{}' already registered",
+                adapter.name
+            ));
         }
         self.adapters.insert(adapter.name.clone(), adapter);
         Ok(())
@@ -189,7 +192,8 @@ mod tests {
         lora.alpha = alpha;
         let got = lora.delta("w", in_dim, out_dim).unwrap();
         let scale = alpha;
-        let expected: Vec<f32> = b.iter()
+        let expected: Vec<f32> = b
+            .iter()
             .flat_map(|&bv| a.iter().map(move |&av| bv * av * scale))
             .collect();
         assert_eq!(got, expected);
@@ -221,7 +225,10 @@ mod tests {
 
     #[test]
     fn apply_delta_length_guard() {
-        assert_eq!(apply_delta(&[1.0, 2.0, 3.0], &[10.0, 20.0]), vec![11.0, 22.0, 3.0]);
+        assert_eq!(
+            apply_delta(&[1.0, 2.0, 3.0], &[10.0, 20.0]),
+            vec![11.0, 22.0, 3.0]
+        );
         assert_eq!(apply_delta(&[1.0], &[5.0, 6.0, 7.0]), vec![6.0]);
         assert_eq!(apply_delta(&[], &[1.0]), Vec::<f32>::new());
     }
@@ -237,7 +244,10 @@ mod tests {
         };
         let targets = vec!["blk.0.attn_q.weight".to_string()];
         let lora = from_gguf_tensors(&tensors, "code", 1, 0.5, &targets);
-        assert_eq!(lora.delta("blk.0.attn_q.weight", 2, 1), Some(vec![1.5, 3.0]));
+        assert_eq!(
+            lora.delta("blk.0.attn_q.weight", 2, 1),
+            Some(vec![1.5, 3.0])
+        );
         assert!(lora.delta("blk.0.attn_k.weight", 2, 1).is_none());
     }
 }

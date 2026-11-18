@@ -176,7 +176,10 @@ pub fn mla_attention(
         }
 
         // 2. Stable softmax.
-        let max = scores.iter().copied().fold(f32::NEG_INFINITY, |a, b| a.max(b));
+        let max = scores
+            .iter()
+            .copied()
+            .fold(f32::NEG_INFINITY, |a, b| a.max(b));
         let mut denom = 0.0f32;
         for s in &mut scores {
             *s = (*s - max).exp();
@@ -316,7 +319,9 @@ impl HybridPattern {
 
     /// A schedule of `n` identical layers using `default`.
     pub fn from_layers(n: usize, default: AttentionKind) -> Self {
-        Self { kinds: vec![default; n] }
+        Self {
+            kinds: vec![default; n],
+        }
     }
 }
 
@@ -393,7 +398,10 @@ mod tests {
                 let s = scalar_dot(qn, &k[..ql]) + scalar_dot(qr, &k[ql..]);
                 scores[t] = s * scale;
             }
-            let mx = scores.iter().copied().fold(f32::NEG_INFINITY, |a, b| a.max(b));
+            let mx = scores
+                .iter()
+                .copied()
+                .fold(f32::NEG_INFINITY, |a, b| a.max(b));
             let mut sum = 0.0f32;
             for s in &mut scores {
                 *s = (*s - mx).exp();
@@ -463,8 +471,14 @@ mod tests {
             cfg.num_kv_heads * (cfg.qk_nope_head_dim + cfg.v_head_dim) * cfg.kv_lora_rank
         ];
         let (q_abs, v_abs) = absorb_weights(&wq, &wkv, &cfg);
-        assert_eq!(q_abs.len(), cfg.num_heads * cfg.kv_lora_rank * cfg.q_lora_rank);
-        assert_eq!(v_abs.len(), cfg.num_kv_heads * cfg.v_head_dim * cfg.kv_lora_rank);
+        assert_eq!(
+            q_abs.len(),
+            cfg.num_heads * cfg.kv_lora_rank * cfg.q_lora_rank
+        );
+        assert_eq!(
+            v_abs.len(),
+            cfg.num_kv_heads * cfg.v_head_dim * cfg.kv_lora_rank
+        );
 
         // Malformed inputs are handled without panicking.
         let (empty_q, empty_v) = absorb_weights(&[1.0], &[2.0], &cfg);
@@ -479,7 +493,9 @@ mod tests {
         let ql = cfg.q_lora_rank;
         let kl = cfg.kv_lora_rank;
         let vd = cfg.v_head_dim;
-        let wq: Vec<f32> = (0..cfg.num_heads * d * ql).map(|_| rng.next_f32()).collect();
+        let wq: Vec<f32> = (0..cfg.num_heads * d * ql)
+            .map(|_| rng.next_f32())
+            .collect();
         let wkv: Vec<f32> = (0..cfg.num_kv_heads * (d + vd) * kl)
             .map(|_| rng.next_f32())
             .collect();

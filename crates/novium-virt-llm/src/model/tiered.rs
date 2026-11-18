@@ -203,9 +203,10 @@ impl TieredWeightStore {
     }
 
     pub fn tensor_info(&self, name: &str) -> Option<(GgufTensorType, Vec<u64>, u64)> {
-        self.core.infos.get(name).map(|info| {
-            (info.tensor_type, info.dimensions.clone(), info.byte_size())
-        })
+        self.core
+            .infos
+            .get(name)
+            .map(|info| (info.tensor_type, info.dimensions.clone(), info.byte_size()))
     }
 
     pub fn layer_tensor_names(&self, layer: usize) -> Vec<String> {
@@ -394,7 +395,10 @@ mod tests {
         while store.stats().ssd_reads < 3 && Instant::now() < deadline {
             thread::sleep(Duration::from_millis(5));
         }
-        assert!(store.stats().ssd_reads >= 3, "worker should fetch layer tensors");
+        assert!(
+            store.stats().ssd_reads >= 3,
+            "worker should fetch layer tensors"
+        );
 
         drop(store);
         let _ = std::fs::remove_file(path);

@@ -19,7 +19,10 @@ impl ShutdownSignal {
     /// Create a fresh, not-yet-triggered signal.
     pub fn new() -> Self {
         let (tx, rx) = watch::channel(false);
-        Self { rx, tx: Arc::new(tx) }
+        Self {
+            rx,
+            tx: Arc::new(tx),
+        }
     }
 
     /// Whether shutdown has been requested.

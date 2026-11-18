@@ -11,22 +11,24 @@ pub mod lora;
 pub mod pipeline;
 pub mod speculative;
 
+use crate::graph::apply_rope;
 use crate::graph::attention::{
     attention_from_pages, linear_batch, matvec, write_kv, AttentionConfig,
 };
-use crate::graph::apply_rope;
 use crate::graph::quant_matvec::{quantized_matvec, supports_fast_path};
-use crate::model::gguf::GgufTensorType;
 use crate::graph::{rms_norm, softmax};
+use crate::model::gguf::GgufTensorType;
 use crate::model::Model;
 use crate::sampling::guided::{apply_mask as apply_guided_mask, GuidedMode, GuidedState};
-use crate::sampling::{sample, logprobs, SamplingParams};
+use crate::sampling::{logprobs, sample, SamplingParams};
 use crate::tokenize::Tokenizer;
 use anyhow::Result;
 use novium_virt_core::{Affinity, Arch, DeviceMesh};
 use novium_virt_dma::DmaEngine;
 use novium_virt_execution::cluster::{ClusterConfig, ClusterSession};
-use novium_virt_execution::tensor_parallel::{shard_by_columns, shard_by_rows, ShardMode, TensorParallel};
+use novium_virt_execution::tensor_parallel::{
+    shard_by_columns, shard_by_rows, ShardMode, TensorParallel,
+};
 use novium_virt_execution::{ExecutionEngine, LayerSpec, ModelGraph};
 use novium_virt_kvcache::PagedKvStore;
 use rand::rngs::StdRng;
@@ -139,15 +141,23 @@ fn kv_block_bytes(cfg: &AttentionConfig) -> usize {
 fn build_expert_placement(model: &Model, mesh: &DeviceMesh) -> Vec<experts::ExpertDevice> {
     let n = model.config().expert_count.max(1);
     let per_expert = (0..n)
-        .filter_map(|e| model.reader().find_tensor(&format!("blk.0.ffn_gate.{}.weight", e)))
+        .filter_map(|e| {
+            model
+                .reader()
+                .find_tensor(&format!("blk.0.ffn_gate.{}.weight", e))
+        })
         .map(|t| t.byte_size())
         .sum::<u64>()
         .max(1);
-    let vram = mesh.devices.iter()
+    let vram = mesh
+        .devices
+        .iter()
         .find(|d| matches!(d.arch, Arch::CudaGpu | Arch::RocmGpu | Arch::IntegratedGpu))
         .map(|d| d.vram_mb.saturating_mul(1 << 20))
         .unwrap_or(0);
-    let ram = mesh.devices.iter()
+    let ram = mesh
+        .devices
+        .iter()
         .find(|d| matches!(d.arch, Arch::X86_64 | Arch::Arm64 | Arch::Riscv64))
         .map(|d| d.vram_mb.saturating_mul(1 << 20))
         .unwrap_or(16u64 << 30);
@@ -155,13 +165,20 @@ fn build_expert_placement(model: &Model, mesh: &DeviceMesh) -> Vec<experts::Expe
         expert_bytes: vec![per_expert; n],
         vram_free_bytes: vram,
         ram_free_bytes: ram,
-        gpu_compute_tflops: mesh.devices.iter()
+        gpu_compute_tflops: mesh
+            .devices
+            .iter()
             .find(|d| matches!(d.arch, Arch::CudaGpu | Arch::RocmGpu | Arch::IntegratedGpu))
-            .map(|d| d.tflops).unwrap_or(1.0),
-        cpu_compute_tflops: mesh.devices.iter()
+            .map(|d| d.tflops)
+            .unwrap_or(1.0),
+        cpu_compute_tflops: mesh
+            .devices
+            .iter()
             .find(|d| !matches!(d.arch, Arch::CudaGpu | Arch::RocmGpu | Arch::IntegratedGpu))
-            .map(|d| d.tflops).unwrap_or(1.0),
-    }.plan()
+            .map(|d| d.tflops)
+            .unwrap_or(1.0),
+    }
+    .plan()
 }
 
 impl InferenceEngine {
@@ -196,7 +213,13 @@ impl InferenceEngine {
         }
     }
 
-    pub fn with_mesh(model: Model, tokenizer: Tokenizer, kv_blocks: usize, kv_block_size: usize, mesh: DeviceMesh) -> Self {
+    pub fn with_mesh(
+        model: Model,
+        tokenizer: Tokenizer,
+        kv_blocks: usize,
+        kv_block_size: usize,
+        mesh: DeviceMesh,
+    ) -> Self {
         let placement = build_expert_placement(&model, &mesh);
         let mut this = Self::new(model, tokenizer, kv_blocks, kv_block_size);
         this.expert_placement = placement;
@@ -231,7 +254,12 @@ impl InferenceEngine {
                     let mut out = vec![0u8; buf.len()];
                     let _ = dma.transfer(&mut buf, &mut out);
                 }
-                tracing::info!(from = prefill, to = decode, bytes = kv_bytes, "kv_cache migration");
+                tracing::info!(
+                    from = prefill,
+                    to = decode,
+                    bytes = kv_bytes,
+                    "kv_cache migration"
+                );
             }
         }
         Ok(())
@@ -241,9 +269,14 @@ impl InferenceEngine {
         let layers = self.model.config().num_layers;
         let needed = pos / KV_TOKENS_PER_BLOCK + 1;
         for layer in 0..layers {
-            let have = self.kv_store.tables.get(&(req_id, layer)).map_or(0, |t| t.len());
+            let have = self
+                .kv_store
+                .tables
+                .get(&(req_id, layer))
+                .map_or(0, |t| t.len());
             if have < needed {
-                self.kv_store.allocate_blocks(req_id, layer, needed - have)?;
+                self.kv_store
+                    .allocate_blocks(req_id, layer, needed - have)?;
             }
         }
         Ok(())
@@ -254,7 +287,9 @@ impl InferenceEngine {
         let table = if self.model.tiered.is_some() {
             self.model.tensor_f32_owned("token_embd.weight")
         } else {
-            self.model.tensor_f32("token_embd.weight").map(|c| c.into_owned())
+            self.model
+                .tensor_f32("token_embd.weight")
+                .map(|c| c.into_owned())
         };
         match table {
             Some(table) => {
@@ -281,14 +316,21 @@ impl InferenceEngine {
         if !self.packed_cache.contains_key(name) {
             let info = self.model.reader().find_tensor(name)?;
             let bytes = self.model.tensor_owned(name)?;
-            self.packed_cache.insert(name.to_string(), (info.tensor_type, bytes));
+            self.packed_cache
+                .insert(name.to_string(), (info.tensor_type, bytes));
         }
         let (typ, bytes) = self.packed_cache.get(name)?;
         Some((*typ, bytes.as_slice()))
     }
 
     /// Matvec with on-the-fly dequantization when a fast low-bit path exists.
-    pub fn matvec_named(&mut self, name: &str, input: &[f32], in_dim: usize, out_dim: usize) -> Vec<f32> {
+    pub fn matvec_named(
+        &mut self,
+        name: &str,
+        input: &[f32],
+        in_dim: usize,
+        out_dim: usize,
+    ) -> Vec<f32> {
         // LoRA needs the materialized base weight to add the low-rank delta.
         if self.lora.active_name().is_some() {
             let base = cached_weight(&mut self.weight_cache, &self.model, name).to_vec();
@@ -308,7 +350,11 @@ impl InferenceEngine {
             }
         }
         let w = cached_weight(&mut self.weight_cache, &self.model, name);
-        if w.is_empty() { vec![0.0; out_dim] } else { matvec(input, w, in_dim, out_dim) }
+        if w.is_empty() {
+            vec![0.0; out_dim]
+        } else {
+            matvec(input, w, in_dim, out_dim)
+        }
     }
 
     /// Enable/disable guided decoding (JSON schema or regex mask).
@@ -351,10 +397,19 @@ impl InferenceEngine {
     }
 
     fn has_experts(&self, layer: usize) -> bool {
-        self.model.reader().find_tensor(&format!("blk.{}.ffn_gate.0.weight", layer)).is_some()
+        self.model
+            .reader()
+            .find_tensor(&format!("blk.{}.ffn_gate.0.weight", layer))
+            .is_some()
     }
 
-    fn moe_ffn(&mut self, layer: usize, xn: &[f32], dim: usize, intermediate: usize) -> Result<Vec<f32>> {
+    fn moe_ffn(
+        &mut self,
+        layer: usize,
+        xn: &[f32],
+        dim: usize,
+        intermediate: usize,
+    ) -> Result<Vec<f32>> {
         let experts = self.model.config().expert_count.max(1);
         let router = self.matvec_named(&format!("blk.{}.ffn_gate.weight", layer), xn, dim, experts);
         if let Some(cfg) = self.expert_parallel.clone() {
@@ -362,27 +417,72 @@ impl InferenceEngine {
             let payloads = expert_parallel::dispatch(&[xn.to_vec()], &routes, &cfg)?;
             let mut results: Vec<(usize, usize, Vec<f32>)> = Vec::new();
             for &(token_idx, expert_id, ref vec) in &payloads[cfg.rank] {
-                let gate = self.matvec_named(&format!("blk.{}.ffn_gate.{}.weight", layer, expert_id), vec, dim, intermediate);
-                let up = self.matvec_named(&format!("blk.{}.ffn_up.{}.weight", layer, expert_id), vec, dim, intermediate);
-                let hidden: Vec<f32> = gate.iter().zip(up.iter())
-                    .map(|(&g, &u)| (g / (1.0 + (-g).exp())) * u).collect();
-                let down = self.matvec_named(&format!("blk.{}.ffn_down.{}.weight", layer, expert_id), &hidden, intermediate, dim);
+                let gate = self.matvec_named(
+                    &format!("blk.{}.ffn_gate.{}.weight", layer, expert_id),
+                    vec,
+                    dim,
+                    intermediate,
+                );
+                let up = self.matvec_named(
+                    &format!("blk.{}.ffn_up.{}.weight", layer, expert_id),
+                    vec,
+                    dim,
+                    intermediate,
+                );
+                let hidden: Vec<f32> = gate
+                    .iter()
+                    .zip(up.iter())
+                    .map(|(&g, &u)| (g / (1.0 + (-g).exp())) * u)
+                    .collect();
+                let down = self.matvec_named(
+                    &format!("blk.{}.ffn_down.{}.weight", layer, expert_id),
+                    &hidden,
+                    intermediate,
+                    dim,
+                );
                 results.push((token_idx, expert_id, down));
             }
             return expert_parallel::combine(&results, &routes, &cfg, dim);
         }
-        let selected = experts::top_k_experts(&router, self.model.config().expert_used_count.max(1));
+        let selected =
+            experts::top_k_experts(&router, self.model.config().expert_used_count.max(1));
         let mut weights = Vec::new();
         for (idx, _) in &selected {
-            let gate = self.matvec_named(&format!("blk.{}.ffn_gate.{}.weight", layer, idx), xn, dim, intermediate);
-            let up = self.matvec_named(&format!("blk.{}.ffn_up.{}.weight", layer, idx), xn, dim, intermediate);
-            let down = self.matvec_named(&format!("blk.{}.ffn_down.{}.weight", layer, idx), xn, intermediate, dim);
+            let gate = self.matvec_named(
+                &format!("blk.{}.ffn_gate.{}.weight", layer, idx),
+                xn,
+                dim,
+                intermediate,
+            );
+            let up = self.matvec_named(
+                &format!("blk.{}.ffn_up.{}.weight", layer, idx),
+                xn,
+                dim,
+                intermediate,
+            );
+            let down = self.matvec_named(
+                &format!("blk.{}.ffn_down.{}.weight", layer, idx),
+                xn,
+                intermediate,
+                dim,
+            );
             weights.push(experts::ExpertWeights { gate, up, down });
         }
         let placement = self.expert_placement.clone();
-        experts::moe_ffn(xn, &router, &|i| {
-            selected.iter().position(|(e, _)| *e == i).map(|p| weights[p].clone())
-        }, &placement, self.model.config().expert_used_count.max(1), dim, intermediate)
+        experts::moe_ffn(
+            xn,
+            &router,
+            &|i| {
+                selected
+                    .iter()
+                    .position(|(e, _)| *e == i)
+                    .map(|p| weights[p].clone())
+            },
+            &placement,
+            self.model.config().expert_used_count.max(1),
+            dim,
+            intermediate,
+        )
     }
 
     /// Full transformer forward for one token position (used by prefill and decode).
@@ -437,9 +537,24 @@ impl InferenceEngine {
             let xn = rms_norm(&x, &norm, eps);
             let layer_name = |s: &str| format!("blk.{}.{}", layer, s);
             let (q, k, v) = if self.fused_qkv {
-                let qw = cached_weight(&mut self.weight_cache, &self.model, &layer_name("attn_q.weight")).to_vec();
-                let kw = cached_weight(&mut self.weight_cache, &self.model, &layer_name("attn_k.weight")).to_vec();
-                let vw = cached_weight(&mut self.weight_cache, &self.model, &layer_name("attn_v.weight")).to_vec();
+                let qw = cached_weight(
+                    &mut self.weight_cache,
+                    &self.model,
+                    &layer_name("attn_q.weight"),
+                )
+                .to_vec();
+                let kw = cached_weight(
+                    &mut self.weight_cache,
+                    &self.model,
+                    &layer_name("attn_k.weight"),
+                )
+                .to_vec();
+                let vw = cached_weight(
+                    &mut self.weight_cache,
+                    &self.model,
+                    &layer_name("attn_v.weight"),
+                )
+                .to_vec();
                 decode_opt::fused_qkv(&xn, &qw, &kw, &vw, dim, dim, kv_dim)
             } else {
                 (
@@ -462,13 +577,17 @@ impl InferenceEngine {
             let ffn = if self.has_experts(layer) {
                 self.moe_ffn(layer, &xn2, dim, intermediate)?
             } else {
-                let gate = self.matvec_named(&layer_name("ffn_gate.weight"), &xn2, dim, intermediate);
+                let gate =
+                    self.matvec_named(&layer_name("ffn_gate.weight"), &xn2, dim, intermediate);
                 let up = self.matvec_named(&layer_name("ffn_up.weight"), &xn2, dim, intermediate);
                 if gate.is_empty() || up.is_empty() {
                     vec![0.0; dim]
                 } else {
-                    let hidden: Vec<f32> = gate.iter().zip(up.iter())
-                        .map(|(&g, &u)| (g / (1.0 + (-g).exp())) * u).collect();
+                    let hidden: Vec<f32> = gate
+                        .iter()
+                        .zip(up.iter())
+                        .map(|(&g, &u)| (g / (1.0 + (-g).exp())) * u)
+                        .collect();
                     self.matvec_named(&layer_name("ffn_down.weight"), &hidden, intermediate, dim)
                 }
             };
@@ -504,7 +623,10 @@ impl InferenceEngine {
     pub fn enable_expert_parallel(&mut self, world_size: usize, rank: usize) -> Result<()> {
         let experts = self.model.config().expert_count.max(1);
         let cfg = expert_parallel::ExpertParallelConfig::new(
-            world_size, rank, experts, self.model.config().expert_used_count.max(1),
+            world_size,
+            rank,
+            experts,
+            self.model.config().expert_used_count.max(1),
         );
         cfg.validate()?;
         self.expert_parallel = Some(cfg);
@@ -536,9 +658,27 @@ impl InferenceEngine {
     ) -> Result<Vec<f32>> {
         let mut q = q.to_vec();
         let mut k = k.to_vec();
-        apply_rope(&mut q, self.attn_cfg.head_dim, pos, self.attn_cfg.rope_theta);
-        apply_rope(&mut k, self.attn_cfg.head_dim, pos, self.attn_cfg.rope_theta);
-        write_kv(&mut self.kv_store, req_id, layer, pos, &self.attn_cfg, &k, v)?;
+        apply_rope(
+            &mut q,
+            self.attn_cfg.head_dim,
+            pos,
+            self.attn_cfg.rope_theta,
+        );
+        apply_rope(
+            &mut k,
+            self.attn_cfg.head_dim,
+            pos,
+            self.attn_cfg.rope_theta,
+        );
+        write_kv(
+            &mut self.kv_store,
+            req_id,
+            layer,
+            pos,
+            &self.attn_cfg,
+            &k,
+            v,
+        )?;
         // Gather the KV cache once; both the GPU bridge and the CPU fallback
         // consume the same pages, so a failed GPU attempt never re-gathers.
         let kv_dim = self.attn_cfg.kv_dim();
@@ -554,8 +694,18 @@ impl InferenceEngine {
         }
         let table: Vec<usize> = (0..=(tokens / tpb)).collect();
         if let Some(bridge) = &self.gpu_attention {
-            if let Ok(out) = bridge.attention(&q, &kmat, &vmat, &table, tpb, kv_dim,
-                self.attn_cfg.head_dim, self.attn_cfg.num_heads, self.attn_cfg.num_kv_heads, pos) {
+            if let Ok(out) = bridge.attention(
+                &q,
+                &kmat,
+                &vmat,
+                &table,
+                tpb,
+                kv_dim,
+                self.attn_cfg.head_dim,
+                self.attn_cfg.num_heads,
+                self.attn_cfg.num_kv_heads,
+                pos,
+            ) {
                 return Ok(out);
             }
             tracing::warn!("GPU paged attention failed; using CPU fallback");
@@ -607,12 +757,18 @@ impl InferenceEngine {
         if let Some(session) = &self.cluster {
             let n = self.tensor_parallel.max(1);
             let shards = shard_by_columns(w, in_dim, out_dim, n);
-            let tp = TensorParallel { shards: n, mode: ShardMode::Columns };
+            let tp = TensorParallel {
+                shards: n,
+                mode: ShardMode::Columns,
+            };
             let y = tp.matmul_distributed(x, &shards, batch, out_dim, session)?;
             out.copy_from_slice(&y[..out.len().min(y.len())]);
         } else if self.tensor_parallel > 1 {
             let shards = shard_by_rows(w, in_dim, out_dim, self.tensor_parallel);
-            let tp = TensorParallel { shards: self.tensor_parallel, mode: ShardMode::Rows };
+            let tp = TensorParallel {
+                shards: self.tensor_parallel,
+                mode: ShardMode::Rows,
+            };
             let y = tp.matmul(x, &shards, batch, out_dim)?;
             out.copy_from_slice(&y);
         } else {
@@ -623,12 +779,21 @@ impl InferenceEngine {
 
     /// Multi-token prefill with flash attention over the whole prompt chunk.
     /// Returns the hidden state of the final token.
-    pub fn prefill_chunk(&mut self, tokens: &[u32], start_pos: usize, req_id: u64) -> Result<Vec<f32>> {
+    pub fn prefill_chunk(
+        &mut self,
+        tokens: &[u32],
+        start_pos: usize,
+        req_id: u64,
+    ) -> Result<Vec<f32>> {
         if tokens.is_empty() {
             return Ok(vec![0.0; self.model.config().embedding_dim]);
         }
         let cfg: crate::model::ModelConfig = self.model.config().clone();
-        let (dim, kv_dim, head_dim) = (cfg.embedding_dim, cfg.num_kv_heads * cfg.head_dim, cfg.head_dim);
+        let (dim, kv_dim, head_dim) = (
+            cfg.embedding_dim,
+            cfg.num_kv_heads * cfg.head_dim,
+            cfg.head_dim,
+        );
         let (intermediate, eps, theta) = (cfg.intermediate_size, cfg.rms_norm_eps, cfg.rope_theta);
         let n = tokens.len();
         for (i, _) in tokens.iter().enumerate() {
@@ -644,7 +809,14 @@ impl InferenceEngine {
         for layer in 0..cfg.num_layers {
             self.layer_boundary(layer);
             let lname = |s: &str| format!("blk.{}.{}", layer, s);
-            if self.model.reader().find_tensor(&lname("attn_q.weight")).is_none() { continue; }
+            if self
+                .model
+                .reader()
+                .find_tensor(&lname("attn_q.weight"))
+                .is_none()
+            {
+                continue;
+            }
             let norm = self.norm_weight(&lname("attn_norm.weight"), dim);
             let xn = rms_norm_rows(&x, &norm, dim, eps);
             let mut qb = vec![0.0f32; n * dim];
@@ -655,10 +827,25 @@ impl InferenceEngine {
             self.parallel_linear(&lname("attn_v.weight"), &xn, &mut vb, n, dim, kv_dim)?;
             for i in 0..n {
                 let pos = start_pos + i;
-                novium_virt_kernels::rope_inplace(&mut qb[i * dim..(i + 1) * dim], head_dim, pos, theta);
-                novium_virt_kernels::rope_inplace(&mut kb[i * kv_dim..(i + 1) * kv_dim], head_dim, pos, theta);
-                self.kv_store.put_kv_f32(req_id, layer, pos,
-                    &kb[i * kv_dim..(i + 1) * kv_dim], &vb[i * kv_dim..(i + 1) * kv_dim])?;
+                novium_virt_kernels::rope_inplace(
+                    &mut qb[i * dim..(i + 1) * dim],
+                    head_dim,
+                    pos,
+                    theta,
+                );
+                novium_virt_kernels::rope_inplace(
+                    &mut kb[i * kv_dim..(i + 1) * kv_dim],
+                    head_dim,
+                    pos,
+                    theta,
+                );
+                self.kv_store.put_kv_f32(
+                    req_id,
+                    layer,
+                    pos,
+                    &kb[i * kv_dim..(i + 1) * kv_dim],
+                    &vb[i * kv_dim..(i + 1) * kv_dim],
+                )?;
             }
 
             // Gather K/V for all cached positions, then run tiled flash attention per head.
@@ -689,15 +876,25 @@ impl InferenceEngine {
                         .copy_from_slice(&vmat[t * kv_dim + kvoff..t * kv_dim + kvoff + head_dim]);
                 }
                 let out = novium_virt_kernels::flash_attention_masked_offset(
-                    &qh, &kh, &vh, n, kv_len, head_dim, 1.0 / (head_dim as f32).sqrt(), start_pos,
+                    &qh,
+                    &kh,
+                    &vh,
+                    n,
+                    kv_len,
+                    head_dim,
+                    1.0 / (head_dim as f32).sqrt(),
+                    start_pos,
                 );
                 for i in 0..n {
-                    attn[i * dim + qoff..i * dim + qoff + head_dim].copy_from_slice(&out[i * head_dim..(i + 1) * head_dim]);
+                    attn[i * dim + qoff..i * dim + qoff + head_dim]
+                        .copy_from_slice(&out[i * head_dim..(i + 1) * head_dim]);
                 }
             }
             let mut proj = vec![0.0f32; n * dim];
             self.parallel_linear(&lname("attn_output.weight"), &attn, &mut proj, n, dim, dim)?;
-            for i in 0..x.len() { x[i] += proj[i]; }
+            for i in 0..x.len() {
+                x[i] += proj[i];
+            }
 
             let ffn_norm = self.norm_weight(&lname("ffn_norm.weight"), dim);
             let xn2 = rms_norm_rows(&x, &ffn_norm, dim, eps);
@@ -705,18 +902,36 @@ impl InferenceEngine {
                 for i in 0..n {
                     let row = &xn2[i * dim..(i + 1) * dim];
                     let ffn = self.moe_ffn(layer, row, dim, intermediate)?;
-                    for d in 0..dim { x[i * dim + d] += ffn[d]; }
+                    for d in 0..dim {
+                        x[i * dim + d] += ffn[d];
+                    }
                 }
             } else {
                 let mut g = vec![0.0f32; n * intermediate];
                 let mut u = vec![0.0f32; n * intermediate];
-                self.parallel_linear(&lname("ffn_gate.weight"), &xn2, &mut g, n, dim, intermediate)?;
+                self.parallel_linear(
+                    &lname("ffn_gate.weight"),
+                    &xn2,
+                    &mut g,
+                    n,
+                    dim,
+                    intermediate,
+                )?;
                 self.parallel_linear(&lname("ffn_up.weight"), &xn2, &mut u, n, dim, intermediate)?;
                 let mut hidden = vec![0.0f32; n * intermediate];
                 novium_virt_kernels::silu_mul_into(&mut hidden, &g, &u);
                 let mut d = vec![0.0f32; n * dim];
-                self.parallel_linear(&lname("ffn_down.weight"), &hidden, &mut d, n, intermediate, dim)?;
-                for i in 0..x.len() { x[i] += d[i]; }
+                self.parallel_linear(
+                    &lname("ffn_down.weight"),
+                    &hidden,
+                    &mut d,
+                    n,
+                    intermediate,
+                    dim,
+                )?;
+                for i in 0..x.len() {
+                    x[i] += d[i];
+                }
             }
         }
         Ok(x[(n - 1) * dim..n * dim].to_vec())
@@ -748,7 +963,12 @@ impl InferenceEngine {
             let attn_norm = self.norm_weight(&format!("blk.{}.attn_norm.weight", layer), dim);
             let xn = rms_norm_rows(&x, &attn_norm, dim, eps);
             let lname = |s: &str| format!("blk.{}.{}", layer, s);
-            if self.model.reader().find_tensor(&lname("attn_q.weight")).is_none() {
+            if self
+                .model
+                .reader()
+                .find_tensor(&lname("attn_q.weight"))
+                .is_none()
+            {
                 continue;
             }
             let mut qb = vec![0.0f32; batch * dim];
@@ -766,7 +986,14 @@ impl InferenceEngine {
                 attn[i * dim..(i + 1) * dim].copy_from_slice(&a);
             }
             let mut proj = vec![0.0f32; batch * dim];
-            self.parallel_linear(&lname("attn_output.weight"), &attn, &mut proj, batch, dim, dim)?;
+            self.parallel_linear(
+                &lname("attn_output.weight"),
+                &attn,
+                &mut proj,
+                batch,
+                dim,
+                dim,
+            )?;
             for i in 0..x.len() {
                 x[i] += proj[i];
             }
@@ -775,11 +1002,36 @@ impl InferenceEngine {
             let xn2 = rms_norm_rows(&x, &ffn_norm, dim, eps);
             let mut g = vec![0.0f32; batch * intermediate];
             let mut u = vec![0.0f32; batch * intermediate];
-            self.parallel_linear(&lname("ffn_gate.weight"), &xn2, &mut g, batch, dim, intermediate)?;
-            self.parallel_linear(&lname("ffn_up.weight"), &xn2, &mut u, batch, dim, intermediate)?;
-            let hidden: Vec<f32> = g.iter().zip(u.iter()).map(|(&gv, &uv)| (gv / (1.0 + (-gv).exp())) * uv).collect();
+            self.parallel_linear(
+                &lname("ffn_gate.weight"),
+                &xn2,
+                &mut g,
+                batch,
+                dim,
+                intermediate,
+            )?;
+            self.parallel_linear(
+                &lname("ffn_up.weight"),
+                &xn2,
+                &mut u,
+                batch,
+                dim,
+                intermediate,
+            )?;
+            let hidden: Vec<f32> = g
+                .iter()
+                .zip(u.iter())
+                .map(|(&gv, &uv)| (gv / (1.0 + (-gv).exp())) * uv)
+                .collect();
             let mut d = vec![0.0f32; batch * dim];
-            self.parallel_linear(&lname("ffn_down.weight"), &hidden, &mut d, batch, intermediate, dim)?;
+            self.parallel_linear(
+                &lname("ffn_down.weight"),
+                &hidden,
+                &mut d,
+                batch,
+                intermediate,
+                dim,
+            )?;
             for i in 0..x.len() {
                 x[i] += d[i];
             }

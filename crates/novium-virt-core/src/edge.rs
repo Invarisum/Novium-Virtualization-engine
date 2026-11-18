@@ -137,8 +137,7 @@ fn total_from_usable(usable: u64) -> u64 {
 /// generated for. `kv_blocks * kv_block_bytes` is the KV portion of usable
 /// memory; adding the runtime overhead yields the full usable amount.
 fn implied_total_memory_bytes(profile: &EdgeProfile) -> u64 {
-    let kv_budget = (profile.kv_blocks as u64)
-        .saturating_mul(profile.kv_block_bytes as u64);
+    let kv_budget = (profile.kv_blocks as u64).saturating_mul(profile.kv_block_bytes as u64);
     total_from_usable(kv_budget.saturating_add(runtime_overhead_bytes(profile.thread_budget)))
 }
 
@@ -213,10 +212,7 @@ impl EdgeProfile {
         };
         let max_seq_len = base_seq + seq_bonus;
 
-        let tensor_parallel = if tier == EdgeTier::Standard
-            && tflops >= 32.0
-            && bw >= 100_000.0
-        {
+        let tensor_parallel = if tier == EdgeTier::Standard && tflops >= 32.0 && bw >= 100_000.0 {
             2
         } else {
             1
@@ -240,9 +236,7 @@ impl EdgeProfile {
             EdgeTier::Micro => 15.0,
             EdgeTier::Standard => 65.0,
         };
-        let mut power_cap_w = base_cap
-            + (tflops as f32) * 1.5
-            + (bw as f32) / 100_000.0 * 5.0;
+        let mut power_cap_w = base_cap + (tflops as f32) * 1.5 + (bw as f32) / 100_000.0 * 5.0;
         // NPUs trade raw clocks for efficiency and run in a tighter envelope.
         if spec.arch == Arch::EdgeNpu {
             power_cap_w *= 0.7;

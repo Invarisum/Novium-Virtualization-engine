@@ -13,8 +13,6 @@ pub enum CompressionFormat {
     Nvfp4,
 }
 
-
-
 impl CompressionFormat {
     pub fn ratio(&self) -> f32 {
         match self {
@@ -40,11 +38,16 @@ impl CompressionFormat {
 }
 
 pub fn compress_fp32_to_fp16(input: &[f32]) -> Vec<u8> {
-    input.iter().flat_map(|&f| half::f16::from_f32(f).to_le_bytes()).collect()
+    input
+        .iter()
+        .flat_map(|&f| half::f16::from_f32(f).to_le_bytes())
+        .collect()
 }
 
 pub fn decompress_fp16_to_fp32(data: &[u8]) -> Vec<f32> {
-    data.chunks_exact(2).map(|c| half::f16::from_le_bytes([c[0], c[1]]).to_f32()).collect()
+    data.chunks_exact(2)
+        .map(|c| half::f16::from_le_bytes([c[0], c[1]]).to_f32())
+        .collect()
 }
 
 pub fn compress_fp32_to_fp8_e4m3(input: &[f32]) -> Vec<u8> {
@@ -66,7 +69,10 @@ pub fn decompress_fp8_e5m2_to_fp32(data: &[u8]) -> Vec<f32> {
 pub fn compress_fp32_to_int8(input: &[f32]) -> (Vec<u8>, f32) {
     let max = input.iter().fold(0.0f32, |a, &b| a.abs().max(b.abs()));
     let scale = max / 127.0;
-    let data: Vec<u8> = input.iter().map(|&f| ((f / scale).round().clamp(-127.0, 127.0) as i8) as u8).collect();
+    let data: Vec<u8> = input
+        .iter()
+        .map(|&f| ((f / scale).round().clamp(-127.0, 127.0) as i8) as u8)
+        .collect();
     (data, scale)
 }
 
@@ -80,20 +86,25 @@ pub fn compress_fp32_to_int4(input: &[f32]) -> (Vec<u8>, f32) {
     let mut packed = Vec::with_capacity((input.len() + 1) / 2);
     for chunk in input.chunks(2) {
         let lo = ((chunk[0] / scale).round().clamp(-8.0, 7.0) as i8 & 0x0F) as u8;
-        let hi = chunk.get(1).map(|&f| ((f / scale).round().clamp(-8.0, 7.0) as i8 & 0x0F) as u8).unwrap_or(0);
+        let hi = chunk
+            .get(1)
+            .map(|&f| ((f / scale).round().clamp(-8.0, 7.0) as i8 & 0x0F) as u8)
+            .unwrap_or(0);
         packed.push(lo | (hi << 4));
     }
     (packed, scale)
 }
 
 pub fn decompress_int4_to_fp32(data: &[u8], scale: f32) -> Vec<f32> {
-    data.iter().flat_map(|&b| {
-        let lo = (b & 0x0F) as i8;
-        let hi = (b >> 4) as i8;
-        let lo = if lo > 7 { lo - 16 } else { lo };
-        let hi = if hi > 7 { hi - 16 } else { hi };
-        vec![lo as f32 * scale, hi as f32 * scale]
-    }).collect()
+    data.iter()
+        .flat_map(|&b| {
+            let lo = (b & 0x0F) as i8;
+            let hi = (b >> 4) as i8;
+            let lo = if lo > 7 { lo - 16 } else { lo };
+            let hi = if hi > 7 { hi - 16 } else { hi };
+            vec![lo as f32 * scale, hi as f32 * scale]
+        })
+        .collect()
 }
 
 pub fn compress_fp32_to_nvfp4(input: &[f32]) -> (Vec<u8>, f32) {
@@ -116,9 +127,9 @@ pub fn compress_fp32_to_nvfp4(input: &[f32]) -> (Vec<u8>, f32) {
 }
 
 pub fn decompress_nvfp4_to_fp32(data: &[u8], _scale: f32) -> Vec<f32> {
-    data.iter().flat_map(|&b| {
-        vec![nvfp4_nibble_to_fp32(b & 0x0F), nvfp4_nibble_to_fp32(b >> 4)]
-    }).collect()
+    data.iter()
+        .flat_map(|&b| vec![nvfp4_nibble_to_fp32(b & 0x0F), nvfp4_nibble_to_fp32(b >> 4)])
+        .collect()
 }
 
 fn fp32_to_fp8_e4m3(f: f32) -> u8 {
@@ -127,7 +138,7 @@ fn fp32_to_fp8_e4m3(f: f32) -> u8 {
     let exp = ((bits >> 23) & 0xFF) as i32 - 127;
     let mantissa = (bits & 0x7FFFFF) >> 20;
     if exp < -7 {
-        return (sign << 7) | 0;
+        return sign << 7;
     }
     if exp > 8 {
         return (sign << 7) | 0x7F;
@@ -149,7 +160,11 @@ fn fp8_e4m3_to_fp32(b: u8) -> f32 {
         let frac = 1.0 + mantissa as f32 / 8.0;
         frac * (2.0f32).powi(exp)
     };
-    if sign == 1 { -value } else { value }
+    if sign == 1 {
+        -value
+    } else {
+        value
+    }
 }
 
 fn fp32_to_fp8_e5m2(f: f32) -> u8 {
@@ -180,11 +195,17 @@ fn fp8_e5m2_to_fp32(b: u8) -> f32 {
         let frac = 1.0 + mantissa as f32 / 4.0;
         frac * (2.0f32).powi(exp)
     };
-    if sign == 1 { -value } else { value }
+    if sign == 1 {
+        -value
+    } else {
+        value
+    }
 }
 
 fn fp32_to_nvfp4_nibble(f: f32) -> u8 {
-    if f == 0.0 { return 0; }
+    if f == 0.0 {
+        return 0;
+    }
     let sign = if f < 0.0 { 8 } else { 0 };
     let abs = f.abs();
     let exp = abs.log2().floor() as i32;

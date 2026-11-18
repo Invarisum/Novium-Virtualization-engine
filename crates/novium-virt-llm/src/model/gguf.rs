@@ -1,8 +1,8 @@
 //! GGUF format parser with zero-copy mmap integration.
 //! Supports GGUF v2/v3, all standard metadata types, and lazy tensor loading.
 
-use anyhow::{Context, Result};
 pub use super::TokenizerSpec;
+use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs::File;
@@ -181,15 +181,43 @@ impl GgufTensorType {
     /// Number of elements represented by one block.
     pub(crate) fn block_size(&self) -> usize {
         match self {
-            Self::F32 | Self::F16 | Self::Bf16 | Self::I8 | Self::I16 | Self::I32 | Self::I64
-            | Self::F64 | Self::F8E4M3 => 1,
-            Self::Q4_0 | Self::Q4_1 | Self::Q4_2 | Self::Q4_3 | Self::Q5_0 | Self::Q5_1
-            | Self::Q8_0 | Self::Q8_1 | Self::IQ4Nl | Self::MXFP4 => 32,
+            Self::F32
+            | Self::F16
+            | Self::Bf16
+            | Self::I8
+            | Self::I16
+            | Self::I32
+            | Self::I64
+            | Self::F64
+            | Self::F8E4M3 => 1,
+            Self::Q4_0
+            | Self::Q4_1
+            | Self::Q4_2
+            | Self::Q4_3
+            | Self::Q5_0
+            | Self::Q5_1
+            | Self::Q8_0
+            | Self::Q8_1
+            | Self::IQ4Nl
+            | Self::MXFP4 => 32,
             Self::Q2_0 | Self::NVFP4 => 64,
             Self::Q1_0 => 128,
-            Self::Q2K | Self::Q3K | Self::Q4K | Self::Q5K | Self::Q6K | Self::Q8K
-            | Self::IQ2Xxs | Self::IQ2Xs | Self::IQ2S | Self::IQ3Xxs | Self::IQ3S | Self::IQ1S
-            | Self::IQ1M | Self::IQ4Xs | Self::TQ1_0 | Self::TQ2_0 => 256,
+            Self::Q2K
+            | Self::Q3K
+            | Self::Q4K
+            | Self::Q5K
+            | Self::Q6K
+            | Self::Q8K
+            | Self::IQ2Xxs
+            | Self::IQ2Xs
+            | Self::IQ2S
+            | Self::IQ3Xxs
+            | Self::IQ3S
+            | Self::IQ1S
+            | Self::IQ1M
+            | Self::IQ4Xs
+            | Self::TQ1_0
+            | Self::TQ2_0 => 256,
         }
     }
 

@@ -49,7 +49,12 @@ impl PyInferenceEngine {
         top_p: f32,
     ) -> PyResult<String> {
         let mut engine = self.inner.lock().unwrap();
-        engine.params = SamplingParams { temperature, top_k, top_p, ..SamplingParams::default() };
+        engine.params = SamplingParams {
+            temperature,
+            top_k,
+            top_p,
+            ..SamplingParams::default()
+        };
         engine
             .generate(&prompt, max_tokens)
             .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))

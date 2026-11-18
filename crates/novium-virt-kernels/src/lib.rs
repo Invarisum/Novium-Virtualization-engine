@@ -57,7 +57,13 @@ pub struct GemmParams {
 
 impl GemmParams {
     pub fn new(m: usize, n: usize, k: usize, format: QuantFormat) -> Self {
-        Self { m, n, k, format, scale: 1.0 }
+        Self {
+            m,
+            n,
+            k,
+            format,
+            scale: 1.0,
+        }
     }
 }
 
@@ -170,23 +176,43 @@ pub fn dequant_q8_1(hi: u8, lo: u8, scale: f32) -> (f32, f32) {
 }
 
 pub fn dequant_q2k(val: u8, scale: f32) -> [f32; 4] {
-    let bits = [val & 0x03, (val >> 2) & 0x03, (val >> 4) & 0x03, (val >> 6) & 0x03];
+    let bits = [
+        val & 0x03,
+        (val >> 2) & 0x03,
+        (val >> 4) & 0x03,
+        (val >> 6) & 0x03,
+    ];
     bits.map(|b| (b as i8 - 2) as f32 * scale)
 }
 
 pub fn dequant_q3k(val: u8, scale: f32) -> [f32; 4] {
-    let bits = [val & 0x03, (val >> 2) & 0x03, (val >> 4) & 0x03, (val >> 6) & 0x03];
+    let bits = [
+        val & 0x03,
+        (val >> 2) & 0x03,
+        (val >> 4) & 0x03,
+        (val >> 6) & 0x03,
+    ];
     bits.map(|b| (b as i8 - 1) as f32 * scale)
 }
 
 pub fn dequant_q4k(val: u8, scale: f32) -> [f32; 4] {
     let bits = [val & 0x07, (val >> 3) & 0x07, (val >> 6) & 0x01];
-    [bits[0] as f32 * scale, bits[1] as f32 * scale, bits[2] as f32 * scale, 0.0]
+    [
+        bits[0] as f32 * scale,
+        bits[1] as f32 * scale,
+        bits[2] as f32 * scale,
+        0.0,
+    ]
 }
 
 pub fn dequant_q5k(val: u8, scale: f32) -> [f32; 4] {
     let bits = [val & 0x0F, (val >> 4) & 0x0F];
-    [(bits[0] as i8 - 8) as f32 * scale, (bits[1] as i8 - 8) as f32 * scale, 0.0, 0.0]
+    [
+        (bits[0] as i8 - 8) as f32 * scale,
+        (bits[1] as i8 - 8) as f32 * scale,
+        0.0,
+        0.0,
+    ]
 }
 
 pub fn dequant_q6k(val: u8, scale: f32) -> [f32; 4] {
@@ -195,18 +221,33 @@ pub fn dequant_q6k(val: u8, scale: f32) -> [f32; 4] {
 }
 
 pub fn dequant_iq2_xxs(val: u8, scale: f32) -> [f32; 4] {
-    let bits = [val & 0x03, (val >> 2) & 0x03, (val >> 4) & 0x03, (val >> 6) & 0x03];
+    let bits = [
+        val & 0x03,
+        (val >> 2) & 0x03,
+        (val >> 4) & 0x03,
+        (val >> 6) & 0x03,
+    ];
     bits.map(|b| (b as i8) as f32 * scale)
 }
 
 pub fn dequant_iq2_xs(val: u8, scale: f32) -> [f32; 4] {
-    let bits = [val & 0x03, (val >> 2) & 0x03, (val >> 4) & 0x03, (val >> 6) & 0x03];
+    let bits = [
+        val & 0x03,
+        (val >> 2) & 0x03,
+        (val >> 4) & 0x03,
+        (val >> 6) & 0x03,
+    ];
     bits.map(|b| (b as i8 - 1) as f32 * scale)
 }
 
 pub fn dequant_iq3_xxs(val: u8, scale: f32) -> [f32; 4] {
     let bits = [val & 0x07, (val >> 3) & 0x07];
-    [(bits[0] as i8 - 4) as f32 * scale, (bits[1] as i8 - 4) as f32 * scale, 0.0, 0.0]
+    [
+        (bits[0] as i8 - 4) as f32 * scale,
+        (bits[1] as i8 - 4) as f32 * scale,
+        0.0,
+        0.0,
+    ]
 }
 
 pub fn dequant_iq1s(val: u8, scale: f32) -> f32 {
@@ -221,11 +262,21 @@ pub fn dequant_iq4_nl(val: u8, scale: f32) -> f32 {
 
 pub fn dequant_iq3s(val: u8, scale: f32) -> [f32; 4] {
     let bits = [val & 0x07, (val >> 3) & 0x07];
-    [(bits[0] as i8 - 4) as f32 * scale, (bits[1] as i8 - 4) as f32 * scale, 0.0, 0.0]
+    [
+        (bits[0] as i8 - 4) as f32 * scale,
+        (bits[1] as i8 - 4) as f32 * scale,
+        0.0,
+        0.0,
+    ]
 }
 
 pub fn dequant_iq2s(val: u8, scale: f32) -> [f32; 4] {
-    let bits = [val & 0x03, (val >> 2) & 0x03, (val >> 4) & 0x03, (val >> 6) & 0x03];
+    let bits = [
+        val & 0x03,
+        (val >> 2) & 0x03,
+        (val >> 4) & 0x03,
+        (val >> 6) & 0x03,
+    ];
     bits.map(|b| (b as i8) as f32 * scale)
 }
 
@@ -389,7 +440,13 @@ pub fn gemm_avx512(a: &[u8], b: &[u8], c: &mut [f32], params: &GemmParams) {
                     let a_bytes = _mm_loadu_si128(a_ptr as *const _);
                     let a_ext = _mm512_cvtepu8_epi32(a_bytes);
                     let a_lo = _mm512_srai_epi32(_mm512_slli_epi32(a_ext, 28), 28);
-                    let a_hi = _mm512_srai_epi32(_mm512_slli_epi32(_mm512_and_si512(_mm512_srli_epi32(a_ext, 4), _mm512_set1_epi32(0x0F)), 28), 28);
+                    let a_hi = _mm512_srai_epi32(
+                        _mm512_slli_epi32(
+                            _mm512_and_si512(_mm512_srli_epi32(a_ext, 4), _mm512_set1_epi32(0x0F)),
+                            28,
+                        ),
+                        28,
+                    );
                     let a_lo_f = _mm512_mul_ps(_mm512_cvtepi32_ps(a_lo), scale_vec);
                     let a_hi_f = _mm512_mul_ps(_mm512_cvtepi32_ps(a_hi), scale_vec);
                     let mut a_lo_arr = [0.0f32; 16];
@@ -399,7 +456,9 @@ pub fn gemm_avx512(a: &[u8], b: &[u8], c: &mut [f32], params: &GemmParams) {
                     for lane in 0..16 {
                         let k_lo = kk + lane * 2;
                         let k_hi = k_lo + 1;
-                        if k_lo >= params.k { break; }
+                        if k_lo >= params.k {
+                            break;
+                        }
                         let b_byte_lo = b[k_lo * n_packed + j / packed_cols];
                         total += a_lo_arr[lane]
                             * dequant_b_byte(params.format, b_byte_lo, j, params.scale);
@@ -450,7 +509,13 @@ pub fn gemm_avx2(a: &[u8], b: &[u8], c: &mut [f32], params: &GemmParams) {
                     let a_bytes = _mm_loadl_epi64(a_ptr as *const _);
                     let a_ext = _mm256_cvtepu8_epi32(a_bytes);
                     let a_lo = _mm256_srai_epi32(_mm256_slli_epi32(a_ext, 28), 28);
-                    let a_hi = _mm256_srai_epi32(_mm256_slli_epi32(_mm256_and_si256(_mm256_srli_epi32(a_ext, 4), _mm256_set1_epi32(0x0F)), 28), 28);
+                    let a_hi = _mm256_srai_epi32(
+                        _mm256_slli_epi32(
+                            _mm256_and_si256(_mm256_srli_epi32(a_ext, 4), _mm256_set1_epi32(0x0F)),
+                            28,
+                        ),
+                        28,
+                    );
                     let a_lo_f = _mm256_mul_ps(_mm256_cvtepi32_ps(a_lo), scale_vec);
                     let a_hi_f = _mm256_mul_ps(_mm256_cvtepi32_ps(a_hi), scale_vec);
                     let mut a_lo_arr = [0.0f32; 8];
@@ -460,7 +525,9 @@ pub fn gemm_avx2(a: &[u8], b: &[u8], c: &mut [f32], params: &GemmParams) {
                     for lane in 0..8 {
                         let k_lo = kk + lane * 2;
                         let k_hi = k_lo + 1;
-                        if k_lo >= params.k { break; }
+                        if k_lo >= params.k {
+                            break;
+                        }
                         let b_byte_lo = b[k_lo * n_packed + j / packed_cols];
                         total += a_lo_arr[lane]
                             * dequant_b_byte(params.format, b_byte_lo, j, params.scale);
@@ -757,13 +824,7 @@ pub fn flash_attention_output(
 
 /// Fused single-head FlashAttention: softmax(QK^T * scale) @ V.
 /// Same layouts as the split helpers above.
-pub fn flash_attention(
-    q: &[f32],
-    k: &[f32],
-    v: &[f32],
-    head_dim: usize,
-    scale: f32,
-) -> Vec<f32> {
+pub fn flash_attention(q: &[f32], k: &[f32], v: &[f32], head_dim: usize, scale: f32) -> Vec<f32> {
     let scores = flash_attention_qk(q, k, head_dim, scale);
     if scores.is_empty() {
         return Vec::new();
@@ -800,7 +861,16 @@ pub fn flash_attention_masked(
     scale: f32,
     causal: bool,
 ) -> Vec<f32> {
-    flash_attention_impl(q, k, v, q_len, kv_len, head_dim, scale, if causal { Some(0) } else { None })
+    flash_attention_impl(
+        q,
+        k,
+        v,
+        q_len,
+        kv_len,
+        head_dim,
+        scale,
+        if causal { Some(0) } else { None },
+    )
 }
 
 fn flash_attention_impl(
@@ -818,10 +888,7 @@ fn flash_attention_impl(
     if q_len == 0 || kv_len == 0 || head_dim == 0 {
         return Vec::new();
     }
-    if q.len() < q_len * head_dim
-        || k.len() < kv_len * head_dim
-        || v.len() < kv_len * head_dim
-    {
+    if q.len() < q_len * head_dim || k.len() < kv_len * head_dim || v.len() < kv_len * head_dim {
         return Vec::new();
     }
     let mut out = vec![0.0f32; q_len * head_dim];
@@ -1050,11 +1117,7 @@ unsafe fn silu_mul_avx2(out: &mut [f32], gate: &[f32], up: &[f32]) {
     while i + 8 <= n {
         let g = _mm256_loadu_ps(gate.as_ptr().add(i));
         let u = _mm256_loadu_ps(up.as_ptr().add(i));
-        let bad = _mm256_movemask_ps(_mm256_cmp_ps(
-            _mm256_and_ps(g, abs_mask),
-            thr,
-            _CMP_GT_OQ,
-        ));
+        let bad = _mm256_movemask_ps(_mm256_cmp_ps(_mm256_and_ps(g, abs_mask), thr, _CMP_GT_OQ));
         if bad != 0 {
             for j in 0..8 {
                 let z = gate[i + j];
@@ -1115,12 +1178,25 @@ mod fused_kernel_tests {
         for i in 0..q_len {
             let mut scores = vec![f32::NEG_INFINITY; kv_len];
             for t in 0..kv_len {
-                if t > i + offset { continue; }
-                scores[t] = dot_f32(&q[i * head_dim..(i + 1) * head_dim],
-                                    &k[t * head_dim..(t + 1) * head_dim]);
+                if t > i + offset {
+                    continue;
+                }
+                scores[t] = dot_f32(
+                    &q[i * head_dim..(i + 1) * head_dim],
+                    &k[t * head_dim..(t + 1) * head_dim],
+                );
             }
             let mx = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-            let exps: Vec<f32> = scores.iter().map(|&s| if s == f32::NEG_INFINITY { 0.0 } else { (s - mx).exp() }).collect();
+            let exps: Vec<f32> = scores
+                .iter()
+                .map(|&s| {
+                    if s == f32::NEG_INFINITY {
+                        0.0
+                    } else {
+                        (s - mx).exp()
+                    }
+                })
+                .collect();
             let sum: f32 = exps.iter().sum();
             for d in 0..head_dim {
                 let mut expected = 0.0f32;
@@ -1133,8 +1209,14 @@ mod fused_kernel_tests {
     }
 
     fn attention_scalar(
-        q: &[f32], k: &[f32], v: &[f32], q_len: usize, kv_len: usize,
-        head_dim: usize, scale: f32, causal: bool,
+        q: &[f32],
+        k: &[f32],
+        v: &[f32],
+        q_len: usize,
+        kv_len: usize,
+        head_dim: usize,
+        scale: f32,
+        causal: bool,
     ) -> Vec<f32> {
         let mut out = vec![0.0f32; q_len * head_dim];
         for i in 0..q_len {
@@ -1157,7 +1239,11 @@ mod fused_kernel_tests {
             }
             let mut sum = 0.0f32;
             for s in scores.iter_mut() {
-                *s = if *s == f32::NEG_INFINITY { 0.0 } else { (*s - mx).exp() };
+                *s = if *s == f32::NEG_INFINITY {
+                    0.0
+                } else {
+                    (*s - mx).exp()
+                };
                 sum += *s;
             }
             let inv = if sum > 0.0 { 1.0 / sum } else { 0.0 };
@@ -1180,7 +1266,10 @@ mod fused_kernel_tests {
             assert!(
                 (x - y).abs() <= tol,
                 "index {}: {} vs {} (diff {})",
-                i, x, y, (x - y).abs()
+                i,
+                x,
+                y,
+                (x - y).abs()
             );
         }
     }
@@ -1193,7 +1282,11 @@ mod fused_kernel_tests {
         let k = pseudo(kv_len * d, 2);
         let v = pseudo(kv_len * d, 3);
         let got = flash_attention_masked(&q, &k, &v, q_len, kv_len, d, scale, false);
-        assert_close(&got, &attention_scalar(&q, &k, &v, q_len, kv_len, d, scale, false), 1e-3);
+        assert_close(
+            &got,
+            &attention_scalar(&q, &k, &v, q_len, kv_len, d, scale, false),
+            1e-3,
+        );
         assert_close(&got, &flash_attention(&q, &k, &v, d, scale), 1e-3);
     }
 
@@ -1205,7 +1298,11 @@ mod fused_kernel_tests {
         let k = pseudo(kv_len * d, 12);
         let v = pseudo(kv_len * d, 13);
         let got = flash_attention_masked(&q, &k, &v, q_len, kv_len, d, scale, true);
-        assert_close(&got, &attention_scalar(&q, &k, &v, q_len, kv_len, d, scale, true), 1e-3);
+        assert_close(
+            &got,
+            &attention_scalar(&q, &k, &v, q_len, kv_len, d, scale, true),
+            1e-3,
+        );
     }
 
     #[test]
@@ -1216,10 +1313,18 @@ mod fused_kernel_tests {
         let k = pseudo(kv_len * d, 22);
         let v = pseudo(kv_len * d, 23);
         let got_nc = flash_attention_masked(&q, &k, &v, q_len, kv_len, d, scale, false);
-        assert_close(&got_nc, &attention_scalar(&q, &k, &v, q_len, kv_len, d, scale, false), 1e-3);
+        assert_close(
+            &got_nc,
+            &attention_scalar(&q, &k, &v, q_len, kv_len, d, scale, false),
+            1e-3,
+        );
         assert_close(&got_nc, &flash_attention(&q, &k, &v, d, scale), 1e-3);
         let got_c = flash_attention_masked(&q, &k, &v, q_len, kv_len, d, scale, true);
-        assert_close(&got_c, &attention_scalar(&q, &k, &v, q_len, kv_len, d, scale, true), 1e-3);
+        assert_close(
+            &got_c,
+            &attention_scalar(&q, &k, &v, q_len, kv_len, d, scale, true),
+            1e-3,
+        );
     }
 
     #[test]
@@ -1232,7 +1337,11 @@ mod fused_kernel_tests {
             let n = x0.len();
             let ss: f32 = x0.iter().map(|v| v * v).sum();
             let inv = 1.0 / (ss / n as f32 + eps).sqrt();
-            let want: Vec<f32> = x0.iter().enumerate().map(|(i, &v)| v * inv * w[i]).collect();
+            let want: Vec<f32> = x0
+                .iter()
+                .enumerate()
+                .map(|(i, &v)| v * inv * w[i])
+                .collect();
             assert_close(&got, &want, 1e-4);
         }
         let mut z = vec![0.0f32; 8];
@@ -1404,11 +1513,7 @@ pub fn paged_attention_decode(
     pos: usize,
     scale: f32,
 ) -> Vec<f32> {
-    if tokens_per_block == 0
-        || head_dim == 0
-        || kv_dim == 0
-        || num_heads == 0
-        || num_kv_heads == 0
+    if tokens_per_block == 0 || head_dim == 0 || kv_dim == 0 || num_heads == 0 || num_kv_heads == 0
     {
         return Vec::new();
     }
@@ -1577,7 +1682,10 @@ mod paged_attention_tests {
         if entries.is_empty() {
             return vec![0.0f32; head_dim];
         }
-        let mx = entries.iter().map(|e| e.0).fold(f32::NEG_INFINITY, f32::max);
+        let mx = entries
+            .iter()
+            .map(|e| e.0)
+            .fold(f32::NEG_INFINITY, f32::max);
         let exps: Vec<f32> = entries.iter().map(|e| (e.0 - mx).exp()).collect();
         let sum: f32 = exps.iter().sum();
         let mut out = vec![0.0f32; head_dim];
@@ -1606,8 +1714,16 @@ mod paged_attention_tests {
         for h in 0..num_heads {
             let row = &q[h * head_dim..(h + 1) * head_dim];
             let o = scalar_head(
-                row, k_blocks, v_blocks, block_table, tokens_per_block, kv_dim,
-                head_dim, h % num_kv_heads, pos, scale,
+                row,
+                k_blocks,
+                v_blocks,
+                block_table,
+                tokens_per_block,
+                kv_dim,
+                head_dim,
+                h % num_kv_heads,
+                pos,
+                scale,
             );
             out[h * head_dim..(h + 1) * head_dim].copy_from_slice(&o);
         }
@@ -1633,9 +1749,16 @@ mod paged_attention_tests {
             for h in 0..num_heads {
                 let off = (i * num_heads + h) * head_dim;
                 let o = scalar_head(
-                    &q[off..off + head_dim], k_blocks, v_blocks, block_table,
-                    tokens_per_block, kv_dim, head_dim, h % num_kv_heads,
-                    start_pos + i, scale,
+                    &q[off..off + head_dim],
+                    k_blocks,
+                    v_blocks,
+                    block_table,
+                    tokens_per_block,
+                    kv_dim,
+                    head_dim,
+                    h % num_kv_heads,
+                    start_pos + i,
+                    scale,
                 );
                 out[off..off + head_dim].copy_from_slice(&o);
             }
@@ -1671,7 +1794,16 @@ mod paged_attention_tests {
         let table = vec![2usize, 0, 1]; // exercise logical -> physical mapping
         let scale = 1.0 / (head_dim as f32).sqrt();
         Fixture {
-            q, k, v, table, tpb, kv_dim, head_dim, nh, nkv, scale,
+            q,
+            k,
+            v,
+            table,
+            tpb,
+            kv_dim,
+            head_dim,
+            nh,
+            nkv,
+            scale,
         }
     }
 
@@ -1680,12 +1812,10 @@ mod paged_attention_tests {
         let f = fixture(1, 7);
         let pos = 9usize; // spans all three logical blocks
         let got = paged_attention_decode(
-            &f.q, &f.k, &f.v, &f.table, f.tpb, f.kv_dim, f.head_dim,
-            f.nh, f.nkv, pos, f.scale,
+            &f.q, &f.k, &f.v, &f.table, f.tpb, f.kv_dim, f.head_dim, f.nh, f.nkv, pos, f.scale,
         );
         let want = scalar_decode(
-            &f.q, &f.k, &f.v, &f.table, f.tpb, f.kv_dim, f.head_dim,
-            f.nh, f.nkv, pos, f.scale,
+            &f.q, &f.k, &f.v, &f.table, f.tpb, f.kv_dim, f.head_dim, f.nh, f.nkv, pos, f.scale,
         );
         assert_eq!(got.len(), f.nh * f.head_dim);
         assert_close(&got, &want, 1e-4);
@@ -1699,19 +1829,20 @@ mod paged_attention_tests {
         let src = f.q[2 * d..3 * d].to_vec();
         f.q[0..d].copy_from_slice(&src);
         let got = paged_attention_decode(
-            &f.q, &f.k, &f.v, &f.table, f.tpb, f.kv_dim, f.head_dim,
-            f.nh, f.nkv, 7, f.scale,
+            &f.q, &f.k, &f.v, &f.table, f.tpb, f.kv_dim, f.head_dim, f.nh, f.nkv, 7, f.scale,
         );
         assert_close(&got[0..d], &got[2 * d..3 * d], 0.0);
         // A different query head on a different kv head must not collapse.
         assert!(
-            got[0..d].iter().zip(&got[d..2 * d]).any(|(a, b)| (a - b).abs() > 1e-6),
+            got[0..d]
+                .iter()
+                .zip(&got[d..2 * d])
+                .any(|(a, b)| (a - b).abs() > 1e-6),
             "distinct heads unexpectedly produced identical output"
         );
         // Also agrees with the reference with the shared query.
         let want = scalar_decode(
-            &f.q, &f.k, &f.v, &f.table, f.tpb, f.kv_dim, f.head_dim,
-            f.nh, f.nkv, 7, f.scale,
+            &f.q, &f.k, &f.v, &f.table, f.tpb, f.kv_dim, f.head_dim, f.nh, f.nkv, 7, f.scale,
         );
         assert_close(&got, &want, 1e-4);
     }
@@ -1722,12 +1853,12 @@ mod paged_attention_tests {
         let start_pos = 5usize; // queries attend t <= 5, 6, 7
         let f = fixture(q_len, 33);
         let got = paged_attention_prefill(
-            &f.q, &f.k, &f.v, &f.table, f.tpb, f.kv_dim, f.head_dim,
-            f.nh, f.nkv, q_len, start_pos, f.scale,
+            &f.q, &f.k, &f.v, &f.table, f.tpb, f.kv_dim, f.head_dim, f.nh, f.nkv, q_len, start_pos,
+            f.scale,
         );
         let want = scalar_prefill(
-            &f.q, &f.k, &f.v, &f.table, f.tpb, f.kv_dim, f.head_dim,
-            f.nh, f.nkv, q_len, start_pos, f.scale,
+            &f.q, &f.k, &f.v, &f.table, f.tpb, f.kv_dim, f.head_dim, f.nh, f.nkv, q_len, start_pos,
+            f.scale,
         );
         assert_eq!(got.len(), q_len * f.nh * f.head_dim);
         assert_close(&got, &want, 1e-4);
@@ -1741,12 +1872,10 @@ mod paged_attention_tests {
         f.table[1] = 99;
         let pos = 7usize;
         let got = paged_attention_decode(
-            &f.q, &f.k, &f.v, &f.table, f.tpb, f.kv_dim, f.head_dim,
-            f.nh, f.nkv, pos, f.scale,
+            &f.q, &f.k, &f.v, &f.table, f.tpb, f.kv_dim, f.head_dim, f.nh, f.nkv, pos, f.scale,
         );
         let want = scalar_decode(
-            &f.q, &f.k, &f.v, &f.table, f.tpb, f.kv_dim, f.head_dim,
-            f.nh, f.nkv, pos, f.scale,
+            &f.q, &f.k, &f.v, &f.table, f.tpb, f.kv_dim, f.head_dim, f.nh, f.nkv, pos, f.scale,
         );
         assert_close(&got, &want, 1e-4);
         assert!(got.iter().all(|x| x.is_finite()));
@@ -1757,28 +1886,62 @@ mod paged_attention_tests {
         let f = fixture(1, 51);
         // Zero dimensions / empty inputs.
         assert!(paged_attention_decode(
-            &[], &f.k, &f.v, &f.table, 0, f.kv_dim, f.head_dim, f.nh, f.nkv, 3, f.scale,
-        ).is_empty());
+            &[],
+            &f.k,
+            &f.v,
+            &f.table,
+            0,
+            f.kv_dim,
+            f.head_dim,
+            f.nh,
+            f.nkv,
+            3,
+            f.scale,
+        )
+        .is_empty());
         assert!(paged_attention_decode(
             &f.q, &f.k, &f.v, &f.table, f.tpb, f.kv_dim, 0, f.nh, f.nkv, 3, f.scale,
-        ).is_empty());
+        )
+        .is_empty());
         assert!(paged_attention_decode(
             &f.q, &f.k, &f.v, &f.table, f.tpb, f.kv_dim, f.head_dim, 0, f.nkv, 3, f.scale,
-        ).is_empty());
+        )
+        .is_empty());
         assert!(paged_attention_decode(
-            &f.q[..4], &f.k, &f.v, &f.table, f.tpb, f.kv_dim, f.head_dim, f.nh, f.nkv, 3, f.scale,
-        ).is_empty());
+            &f.q[..4],
+            &f.k,
+            &f.v,
+            &f.table,
+            f.tpb,
+            f.kv_dim,
+            f.head_dim,
+            f.nh,
+            f.nkv,
+            3,
+            f.scale,
+        )
+        .is_empty());
         assert!(paged_attention_prefill(
-            &f.q, &f.k, &f.v, &f.table, f.tpb, f.kv_dim, f.head_dim, f.nh, f.nkv,
-            0, 0, f.scale,
-        ).is_empty());
+            &f.q, &f.k, &f.v, &f.table, f.tpb, f.kv_dim, f.head_dim, f.nh, f.nkv, 0, 0, f.scale,
+        )
+        .is_empty());
         assert!(paged_attention_prefill(
-            &f.q, &f.k, &f.v, &f.table, 0, f.kv_dim, f.head_dim, f.nh, f.nkv,
-            1, 0, f.scale,
-        ).is_empty());
+            &f.q, &f.k, &f.v, &f.table, 0, f.kv_dim, f.head_dim, f.nh, f.nkv, 1, 0, f.scale,
+        )
+        .is_empty());
         // No tokens available -> all-zero output of the right shape.
         let got = paged_attention_decode(
-            &f.q, &f.k, &f.v, &[], f.tpb, f.kv_dim, f.head_dim, f.nh, f.nkv, 3, f.scale,
+            &f.q,
+            &f.k,
+            &f.v,
+            &[],
+            f.tpb,
+            f.kv_dim,
+            f.head_dim,
+            f.nh,
+            f.nkv,
+            3,
+            f.scale,
         );
         assert_eq!(got.len(), f.nh * f.head_dim);
         assert!(got.iter().all(|x| *x == 0.0));

@@ -15,7 +15,10 @@ pub struct Tensor {
 impl Tensor {
     pub fn zeros(shape: &[usize]) -> Self {
         let len = shape.iter().product();
-        Self { data: vec![0.0; len], shape: shape.to_vec() }
+        Self {
+            data: vec![0.0; len],
+            shape: shape.to_vec(),
+        }
     }
 
     pub fn from_vec(data: Vec<f32>, shape: Vec<usize>) -> Self {
@@ -46,7 +49,11 @@ pub fn silu(x: &[f32]) -> Vec<f32> {
 }
 
 pub fn swiglu(gate: &[f32], up: &[f32], down: &[f32], intermediate_size: usize) -> Vec<f32> {
-    let hidden: Vec<f32> = gate.iter().zip(up.iter()).map(|(&g, &u)| (g / (1.0 + (-g).exp())) * u).collect();
+    let hidden: Vec<f32> = gate
+        .iter()
+        .zip(up.iter())
+        .map(|(&g, &u)| (g / (1.0 + (-g).exp())) * u)
+        .collect();
     let n = down.len() / intermediate_size;
     let mut out = vec![0.0f32; n];
     for i in 0..n {

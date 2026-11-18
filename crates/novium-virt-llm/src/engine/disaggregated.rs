@@ -83,7 +83,11 @@ pub struct DisaggregatedEngine {
 
 impl DisaggregatedEngine {
     /// Pair a prefill engine with a decode engine.
-    pub fn new(prefill: InferenceEngine, decode: InferenceEngine, config: DisaggregationConfig) -> Self {
+    pub fn new(
+        prefill: InferenceEngine,
+        decode: InferenceEngine,
+        config: DisaggregationConfig,
+    ) -> Self {
         Self {
             prefill,
             decode: Arc::new(Mutex::new(decode)),
@@ -130,7 +134,13 @@ impl DisaggregatedEngine {
     /// `pos` is a token position; the containing block is `pos / 8`. Blocks may
     /// arrive in any order: missing earlier blocks are allocated on demand so a
     /// later block never has to wait for its predecessors.
-    pub fn import_kv_block(&mut self, req_id: u64, layer: usize, pos: usize, data: &[u8]) -> Result<()> {
+    pub fn import_kv_block(
+        &mut self,
+        req_id: u64,
+        layer: usize,
+        pos: usize,
+        data: &[u8],
+    ) -> Result<()> {
         let mut decode = self.decode_mut();
         Self::import_into(&mut decode, req_id, layer, pos, data)
     }
@@ -145,7 +155,13 @@ impl DisaggregatedEngine {
         pos: usize,
         data: &[u8],
     ) -> Result<()> {
-        copy_kv_block(&mut decode.kv_store, req_id, layer, pos / KV_TOKENS_PER_BLOCK, data)?;
+        copy_kv_block(
+            &mut decode.kv_store,
+            req_id,
+            layer,
+            pos / KV_TOKENS_PER_BLOCK,
+            data,
+        )?;
         Ok(())
     }
 
@@ -196,13 +212,21 @@ fn copy_kv_block(
     block_pos: usize,
     data: &[u8],
 ) -> Result<usize> {
-    let have = dst.tables.get(&(req_id, layer)).map_or(0, |table| table.len());
+    let have = dst
+        .tables
+        .get(&(req_id, layer))
+        .map_or(0, |table| table.len());
     if have <= block_pos {
         dst.allocate_blocks(req_id, layer, block_pos + 1 - have)?;
     }
-    let block = dst
-        .get_block_mut(req_id, layer, block_pos)
-        .ok_or_else(|| anyhow::anyhow!("missing decode KV block for req {} layer {} block {}", req_id, layer, block_pos))?;
+    let block = dst.get_block_mut(req_id, layer, block_pos).ok_or_else(|| {
+        anyhow::anyhow!(
+            "missing decode KV block for req {} layer {} block {}",
+            req_id,
+            layer,
+            block_pos
+        )
+    })?;
     let n = data.len().min(block.data.len());
     block.data[..n].copy_from_slice(&data[..n]);
     Ok(n)
@@ -220,7 +244,10 @@ fn copy_store_blocks(src: &PagedKvStore, dst: &mut PagedKvStore, req_id: u64) ->
 
     let mut copied = 0usize;
     for layer in layers {
-        let nblocks = src.tables.get(&(req_id, layer)).map_or(0, |table| table.len());
+        let nblocks = src
+            .tables
+            .get(&(req_id, layer))
+            .map_or(0, |table| table.len());
         for block_pos in 0..nblocks {
             let data = match src.get_block(req_id, layer, block_pos) {
                 Some(block) => block.data.clone(),
@@ -243,7 +270,11 @@ fn parse_kv_frame(frame: &[u8]) -> Result<(u64, usize, &[u8])> {
     let len = u64::from_le_bytes(frame[16..24].try_into()?) as usize;
     let data = &frame[KV_FRAME_HEADER_LEN..];
     if data.len() != len {
-        bail!("KV frame length mismatch: header says {} bytes, got {}", len, data.len());
+        bail!(
+            "KV frame length mismatch: header says {} bytes, got {}",
+            len,
+            data.len()
+        );
     }
     Ok((req_id, key, data))
 }
@@ -268,8 +299,13 @@ mod tests {
         let mut src = store(req, 1, 1, bytes);
         let mut dst = store(req, 1, 0, bytes);
 
-        let pattern: Vec<u8> = (0..bytes).map(|i| (i as u8).wrapping_mul(3).wrapping_add(1)).collect();
-        src.get_block_mut(req, 0, 0).unwrap().data.copy_from_slice(&pattern);
+        let pattern: Vec<u8> = (0..bytes)
+            .map(|i| (i as u8).wrapping_mul(3).wrapping_add(1))
+            .collect();
+        src.get_block_mut(req, 0, 0)
+            .unwrap()
+            .data
+            .copy_from_slice(&pattern);
 
         let copied = copy_store_blocks(&src, &mut dst, req).unwrap();
         assert_eq!(copied, bytes);

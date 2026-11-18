@@ -51,21 +51,9 @@ pub trait ComputeBackend: Send + Sync {
         eps: f32,
     ) -> Result<()>;
 
-    fn rope_f32(
-        &self,
-        input: &DmaBuf,
-        pos: usize,
-        head_dim: usize,
-        theta: f32,
-    ) -> Result<()>;
+    fn rope_f32(&self, input: &DmaBuf, pos: usize, head_dim: usize, theta: f32) -> Result<()>;
 
-    fn silu_mul_f32(
-        &self,
-        gate: &DmaBuf,
-        up: &DmaBuf,
-        output: &DmaBuf,
-        len: usize,
-    ) -> Result<()>;
+    fn silu_mul_f32(&self, gate: &DmaBuf, up: &DmaBuf, output: &DmaBuf, len: usize) -> Result<()>;
 
     fn synchronize(&self) -> Result<()>;
 }

@@ -85,7 +85,11 @@ fn f32_to_f16_bits(x: f32) -> u16 {
     let mant = bits & 0x007f_ffff;
 
     if fexp == 0xff {
-        return if mant != 0 { sign | 0x7e00 } else { sign | 0x7c00 };
+        return if mant != 0 {
+            sign | 0x7e00
+        } else {
+            sign | 0x7c00
+        };
     }
 
     let exp = fexp - 127 + 15; // rebias to binary16
@@ -157,9 +161,7 @@ fn q8_0_unpack(packed: &[u8], count: usize) -> Vec<f32> {
     while out.len() < count && p + 2 <= packed.len() {
         let scale = f16_bits_to_f32(u16::from_le_bytes([packed[p], packed[p + 1]]));
         p += 2;
-        let n = (count - out.len())
-            .min(Q8_0_GROUP)
-            .min(packed.len() - p);
+        let n = (count - out.len()).min(Q8_0_GROUP).min(packed.len() - p);
         for j in 0..n {
             out.push((packed[p + j] as i8) as f32 * scale);
         }
@@ -407,31 +409,18 @@ impl PagedKvStore {
 
     pub fn append_block(&mut self, req_id: u64, layer: usize) -> Result<usize, KvError> {
         let idx = self.pool.alloc()?;
-        self.tables
-            .entry((req_id, layer))
-            .or_default()
-            .append(idx);
+        self.tables.entry((req_id, layer)).or_default().append(idx);
         Ok(idx)
     }
 
-    pub fn cow_block(
-        &mut self,
-        req_id: u64,
-        layer: usize,
-        pos: usize,
-    ) -> Result<usize, KvError> {
+    pub fn cow_block(&mut self, req_id: u64, layer: usize, pos: usize) -> Result<usize, KvError> {
         let table = self
             .tables
             .get(&(req_id, layer))
             .ok_or(KvError::RequestNotFound(req_id))?;
-        let old_idx = table
-            .get(pos)
-            .ok_or(KvError::InvalidBlock(pos))?;
+        let old_idx = table.get(pos).ok_or(KvError::InvalidBlock(pos))?;
         let new_idx = self.pool.cow(old_idx)?;
-        self.tables
-            .get_mut(&(req_id, layer))
-            .unwrap()
-            .blocks[pos] = new_idx;
+        self.tables.get_mut(&(req_id, layer)).unwrap().blocks[pos] = new_idx;
         Ok(new_idx)
     }
 
@@ -476,16 +465,8 @@ impl PagedKvStore {
     /// When quantization is enabled, `data` contains **packed Q8_0 bytes**;
     /// direct byte writes are interpreted by the caller, not as raw f32.
     /// Prefer [`PagedKvStore::put_kv_f32`] for f32 K/V data.
-    pub fn get_block_mut(
-        &mut self,
-        req_id: u64,
-        layer: usize,
-        pos: usize,
-    ) -> Option<&mut Block> {
-        let idx = self
-            .tables
-            .get(&(req_id, layer))
-            .and_then(|t| t.get(pos));
+    pub fn get_block_mut(&mut self, req_id: u64, layer: usize, pos: usize) -> Option<&mut Block> {
+        let idx = self.tables.get(&(req_id, layer)).and_then(|t| t.get(pos));
         if let Some(idx) = idx {
             self.pool.get_mut(idx)
         } else {
@@ -570,7 +551,9 @@ impl PagedKvStore {
         keep_tokens: usize,
     ) -> std::result::Result<usize, KvError> {
         let keep_blocks = (keep_tokens + 7) / 8;
-        let keys: Vec<(u64, usize)> = self.tables.keys()
+        let keys: Vec<(u64, usize)> = self
+            .tables
+            .keys()
             .filter(|(r, _)| *r == req_id)
             .copied()
             .collect();
@@ -596,13 +579,7 @@ impl PagedKvStore {
     ///
     /// Returns `None` if the requested table/range is invalid. FNV-1a is used
     /// deliberately (no `RandomState`) so hashes are stable across processes.
-    pub fn hash_blocks(
-        &self,
-        req_id: u64,
-        layer: usize,
-        pos: usize,
-        count: usize,
-    ) -> Option<u64> {
+    pub fn hash_blocks(&self, req_id: u64, layer: usize, pos: usize, count: usize) -> Option<u64> {
         const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
         const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
 
@@ -633,7 +610,12 @@ impl PagedKvStore {
     }
 
     /// Store (or replace) a cached prefix, taking a reference on each block.
-    pub fn cache_prefix(&mut self, hash: u64, layer: usize, blocks: Vec<usize>) -> std::result::Result<(), KvError> {
+    pub fn cache_prefix(
+        &mut self,
+        hash: u64,
+        layer: usize,
+        blocks: Vec<usize>,
+    ) -> std::result::Result<(), KvError> {
         for &idx in &blocks {
             if idx >= self.pool.total_blocks() {
                 return Err(KvError::InvalidBlock(idx));
@@ -882,9 +864,7 @@ impl PagedKvStore {
         let mut done = 0usize;
 
         while done < values.len() {
-            let abs = start
-                .checked_add(done)
-                .ok_or(KvError::InvalidBlock(done))?;
+            let abs = start.checked_add(done).ok_or(KvError::InvalidBlock(done))?;
             let block_pos = abs / floats_per_block;
             let off = abs % floats_per_block;
             let n = (floats_per_block - off).min(values.len() - done);
@@ -895,10 +875,7 @@ impl PagedKvStore {
                 .ok_or(KvError::RequestNotFound(req_id))?
                 .get(block_pos)
                 .ok_or(KvError::InvalidBlock(block_pos))?;
-            let block = self
-                .pool
-                .get_mut(phys)
-                .ok_or(KvError::InvalidBlock(phys))?;
+            let block = self.pool.get_mut(phys).ok_or(KvError::InvalidBlock(phys))?;
 
             if quantized {
                 let mut floats = q8_0_unpack(&block.data, floats_per_block);
@@ -908,8 +885,7 @@ impl PagedKvStore {
                 for i in 0..n {
                     let b = (off + i) * 4;
                     if b + 4 <= block.data.len() {
-                        block.data[b..b + 4]
-                            .copy_from_slice(&values[done + i].to_le_bytes());
+                        block.data[b..b + 4].copy_from_slice(&values[done + i].to_le_bytes());
                     }
                 }
             }
@@ -979,9 +955,7 @@ impl PagedKvStore {
         if kv_dim == 0 || v.is_empty() {
             return Ok(());
         }
-        let token_floats = kv_dim
-            .checked_mul(2)
-            .ok_or(KvError::InvalidBlock(pos))?;
+        let token_floats = kv_dim.checked_mul(2).ok_or(KvError::InvalidBlock(pos))?;
         let start = pos
             .checked_mul(token_floats)
             .ok_or(KvError::InvalidBlock(pos))?;
@@ -1081,10 +1055,7 @@ mod tests {
     fn test_block_pool_exhaustion() {
         let mut pool = BlockPool::new(1, 64);
         pool.alloc().unwrap();
-        assert!(matches!(
-            pool.alloc(),
-            Err(KvError::PoolExhausted { .. })
-        ));
+        assert!(matches!(pool.alloc(), Err(KvError::PoolExhausted { .. })));
     }
 
     #[test]
@@ -1381,7 +1352,11 @@ mod tests {
         }
         // An 8-bit magnitude gives a worst-case error of ~1/254 of the
         // group maximum; allow a little headroom for f16 scale rounding.
-        assert!(max_rel < 5e-3, "roundtrip relative error too large: {}", max_rel);
+        assert!(
+            max_rel < 5e-3,
+            "roundtrip relative error too large: {}",
+            max_rel
+        );
     }
 
     #[test]

@@ -36,7 +36,12 @@ impl GpuAttentionBridge {
         pos: usize,
     ) -> Result<Vec<f32>> {
         let tokens = pos + 1;
-        if kv_dim == 0 || head_dim == 0 || num_heads == 0 || num_kv_heads == 0 || tokens_per_block == 0 {
+        if kv_dim == 0
+            || head_dim == 0
+            || num_heads == 0
+            || num_kv_heads == 0
+            || tokens_per_block == 0
+        {
             return Err(anyhow!("invalid attention dimensions"));
         }
         if k_pages.len() < tokens * kv_dim || v_pages.len() < tokens * kv_dim {
@@ -46,9 +51,8 @@ impl GpuAttentionBridge {
             return Err(anyhow!("short query"));
         }
 
-        let f32_bytes = |v: &[f32]| -> Vec<u8> {
-            v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<_>>()
-        };
+        let f32_bytes =
+            |v: &[f32]| -> Vec<u8> { v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<_>>() };
         let q_bytes = f32_bytes(q);
         let k_bytes = f32_bytes(&k_pages[..tokens * kv_dim]);
         let v_bytes = f32_bytes(&v_pages[..tokens * kv_dim]);
@@ -66,12 +70,22 @@ impl GpuAttentionBridge {
         self.backend.copy_h2d(&v_bytes, &v_buf)?;
         self.backend.copy_h2d(&table_bytes, &t_buf)?;
         self.backend.paged_attention_f32(
-            &q_buf, &k_buf, &v_buf, &t_buf, &o_buf,
-            tokens_per_block, kv_dim, head_dim, num_heads, num_kv_heads, pos,
+            &q_buf,
+            &k_buf,
+            &v_buf,
+            &t_buf,
+            &o_buf,
+            tokens_per_block,
+            kv_dim,
+            head_dim,
+            num_heads,
+            num_kv_heads,
+            pos,
         )?;
         let mut out_bytes = vec![0u8; out_len * 4];
         self.backend.copy_d2h(&o_buf, &mut out_bytes)?;
-        Ok(out_bytes.chunks_exact(4)
+        Ok(out_bytes
+            .chunks_exact(4)
             .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
             .collect())
     }

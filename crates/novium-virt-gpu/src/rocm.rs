@@ -133,12 +133,12 @@ extern "C" __global__ void silu_mul_kernel(
 #[derive(Clone, Copy)]
 struct HiprtcApi {
     create: unsafe extern "C" fn(
-        *mut *mut c_void,       // hiprtcProgram* (out)
-        *const c_char,          // source
-        *const c_char,          // name
-        i32,                    // numHeaders
-        *const *const c_char,   // headers
-        *const *const c_char,   // includeNames
+        *mut *mut c_void,     // hiprtcProgram* (out)
+        *const c_char,        // source
+        *const c_char,        // name
+        i32,                  // numHeaders
+        *const *const c_char, // headers
+        *const *const c_char, // includeNames
     ) -> i32,
     compile: unsafe extern "C" fn(*mut c_void, i32, *const *const c_char) -> i32,
     get_code_size: unsafe extern "C" fn(*mut c_void, *mut usize) -> i32,
@@ -172,7 +172,7 @@ struct FusedKernels {
 }
 
 pub struct RocmBackend {
-    lib: Library,                       // HIP runtime (libamdhip64 / amdhip64)
+    lib: Library, // HIP runtime (libamdhip64 / amdhip64)
     ctx: Mutex<u64>,
     device_id: i32,
     device_name: String,
@@ -191,11 +191,10 @@ impl RocmBackend {
         // The HIP runtime is the already-required library. Try the canonical
         // name first (the one DmaBuf::drop uses to free managed buffers), then
         // versioned / alternate names.
-        let lib = load_hip_runtime()
-            .context("ROCm library not found — is the ROCm driver installed?")?;
+        let lib =
+            load_hip_runtime().context("ROCm library not found — is the ROCm driver installed?")?;
 
-        let hip_init: Symbol<unsafe extern "C" fn(u32) -> i32> =
-            unsafe { lib.get(b"hipInit") }?;
+        let hip_init: Symbol<unsafe extern "C" fn(u32) -> i32> = unsafe { lib.get(b"hipInit") }?;
         let result = unsafe { hip_init(0) };
         if result != 0 {
             anyhow::bail!("hipInit failed with error {}", result);
@@ -270,26 +269,33 @@ impl RocmBackend {
         let launch: Symbol<
             unsafe extern "C" fn(
                 *mut c_void,
-                u32, u32, u32,
-                u32, u32, u32,
+                u32,
+                u32,
+                u32,
+                u32,
+                u32,
+                u32,
                 u32,
                 *mut c_void,
                 *mut *mut c_void,
                 *mut *mut c_void,
             ) -> i32,
         > = self.lib.get(b"hipModuleLaunchKernel")?;
-        let sync: Symbol<unsafe extern "C" fn(u64) -> i32> =
-            self.lib.get(b"hipCtxSynchronize")?;
+        let sync: Symbol<unsafe extern "C" fn(u64) -> i32> = self.lib.get(b"hipCtxSynchronize")?;
 
         let r = unsafe {
             launch(
                 function,
-                grid.0, grid.1, grid.2,
-                block.0, block.1, block.2,
-                0,                            // shared memory
-                std::ptr::null_mut(),         // default stream
-                params.as_mut_ptr(),          // kernelParams
-                std::ptr::null_mut(),         // no extra
+                grid.0,
+                grid.1,
+                grid.2,
+                block.0,
+                block.1,
+                block.2,
+                0,                    // shared memory
+                std::ptr::null_mut(), // default stream
+                params.as_mut_ptr(),  // kernelParams
+                std::ptr::null_mut(), // no extra
             )
         };
         if r != 0 {
@@ -297,7 +303,10 @@ impl RocmBackend {
         }
         let s = unsafe { sync(self.ctx()) };
         if s != 0 {
-            anyhow::bail!("hipCtxSynchronize after fused kernel failed with error {}", s);
+            anyhow::bail!(
+                "hipCtxSynchronize after fused kernel failed with error {}",
+                s
+            );
         }
         Ok(())
     }
@@ -353,9 +362,7 @@ impl RocmBackend {
         ];
         const BLOCK: u32 = 256;
         let grid = ((rows_u + BLOCK - 1) / BLOCK).max(1);
-        unsafe {
-            self.launch_fused(fk.function, (grid, 1, 1), (BLOCK, 1, 1), &mut params)
-        }
+        unsafe { self.launch_fused(fk.function, (grid, 1, 1), (BLOCK, 1, 1), &mut params) }
     }
 
     unsafe fn try_rope_f32_device(
@@ -391,9 +398,7 @@ impl RocmBackend {
         ];
         const BLOCK: u32 = 256;
         let grid = ((pairs_u + BLOCK - 1) / BLOCK).max(1);
-        unsafe {
-            self.launch_fused(fk.function, (grid, 1, 1), (BLOCK, 1, 1), &mut params)
-        }
+        unsafe { self.launch_fused(fk.function, (grid, 1, 1), (BLOCK, 1, 1), &mut params) }
     }
 
     unsafe fn try_silu_mul_f32_device(
@@ -423,9 +428,7 @@ impl RocmBackend {
         ];
         const BLOCK: u32 = 256;
         let grid = ((n + BLOCK - 1) / BLOCK).max(1);
-        unsafe {
-            self.launch_fused(fk.function, (grid, 1, 1), (BLOCK, 1, 1), &mut params)
-        }
+        unsafe { self.launch_fused(fk.function, (grid, 1, 1), (BLOCK, 1, 1), &mut params) }
     }
 
     // ---- host fallbacks (D2H -> CPU kernel -> H2D) -------------------------
@@ -445,7 +448,11 @@ impl RocmBackend {
         self.copy_d2h(weight, &mut w_bytes)?;
         let mut x = bytes_to_f32(&in_bytes);
         let w = bytes_to_f32(&w_bytes);
-        let dim = if w.is_empty() { x.len() } else { w.len().min(x.len()) };
+        let dim = if w.is_empty() {
+            x.len()
+        } else {
+            w.len().min(x.len())
+        };
         if dim > 0 {
             for row in 0..(x.len() / dim) {
                 novium_virt_kernels::rmsnorm_inplace(&mut x[row * dim..(row + 1) * dim], &w, eps);
@@ -462,13 +469,7 @@ impl RocmBackend {
         self.copy_h2d(&f32_to_bytes(&x), input)
     }
 
-    fn host_silu_mul(
-        &self,
-        gate: &DmaBuf,
-        up: &DmaBuf,
-        output: &DmaBuf,
-        len: usize,
-    ) -> Result<()> {
+    fn host_silu_mul(&self, gate: &DmaBuf, up: &DmaBuf, output: &DmaBuf, len: usize) -> Result<()> {
         let gb = len.saturating_mul(4).min(gate.len());
         let ub = len.saturating_mul(4).min(up.len());
         let mut g_bytes = vec![0u8; gb];
@@ -496,8 +497,14 @@ impl RocmBackend {
         let mut b_host = vec![0u8; b.len()];
         self.copy_d2h(a, &mut a_host)?;
         self.copy_d2h(b, &mut b_host)?;
-        let a_f32: Vec<f32> = a_host.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
-        let b_f32: Vec<f32> = b_host.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+        let a_f32: Vec<f32> = a_host
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect();
+        let b_f32: Vec<f32> = b_host
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect();
         let mut c_f32 = vec![0.0f32; m * n];
         for i in 0..m {
             for j in 0..n {
@@ -568,18 +575,24 @@ impl ComputeBackend for RocmBackend {
             if host.is_empty() {
                 return Ok(());
             }
-            anyhow::ensure!(host.len() <= device.len(), "H2D copy exceeds shared buffer length");
+            anyhow::ensure!(
+                host.len() <= device.len(),
+                "H2D copy exceeds shared buffer length"
+            );
             self.synchronize()?;
             unsafe {
-                std::ptr::copy_nonoverlapping(host.as_ptr(), device.as_ptr() as *mut u8, host.len());
+                std::ptr::copy_nonoverlapping(
+                    host.as_ptr(),
+                    device.as_ptr() as *mut u8,
+                    host.len(),
+                );
             }
             return Ok(());
         }
         let hip_memcpy_h2d: Symbol<unsafe extern "C" fn(u64, *const u8, usize, i32) -> i32> =
             unsafe { self.lib.get(b"hipMemcpyHtoD") }?;
-        let result = unsafe {
-            hip_memcpy_h2d(device.as_ptr() as u64, host.as_ptr(), host.len(), 0)
-        };
+        let result =
+            unsafe { hip_memcpy_h2d(device.as_ptr() as u64, host.as_ptr(), host.len(), 0) };
         if result != 0 {
             anyhow::bail!("hipMemcpyHtoD failed with error {}", result);
         }
@@ -593,7 +606,10 @@ impl ComputeBackend for RocmBackend {
             if host.is_empty() {
                 return Ok(());
             }
-            anyhow::ensure!(host.len() <= device.len(), "D2H copy exceeds shared buffer length");
+            anyhow::ensure!(
+                host.len() <= device.len(),
+                "D2H copy exceeds shared buffer length"
+            );
             self.synchronize()?;
             unsafe {
                 std::ptr::copy_nonoverlapping(device.as_ptr(), host.as_mut_ptr(), host.len());
@@ -602,9 +618,8 @@ impl ComputeBackend for RocmBackend {
         }
         let hip_memcpy_d2h: Symbol<unsafe extern "C" fn(*mut u8, u64, usize, i32) -> i32> =
             unsafe { self.lib.get(b"hipMemcpyDtoH") }?;
-        let result = unsafe {
-            hip_memcpy_d2h(host.as_mut_ptr(), device.as_ptr() as u64, host.len(), 0)
-        };
+        let result =
+            unsafe { hip_memcpy_d2h(host.as_mut_ptr(), device.as_ptr() as u64, host.len(), 0) };
         if result != 0 {
             anyhow::bail!("hipMemcpyDtoH failed with error {}", result);
         }
@@ -692,13 +707,7 @@ impl ComputeBackend for RocmBackend {
         }
     }
 
-    fn rope_f32(
-        &self,
-        input: &DmaBuf,
-        pos: usize,
-        head_dim: usize,
-        theta: f32,
-    ) -> Result<()> {
+    fn rope_f32(&self, input: &DmaBuf, pos: usize, head_dim: usize, theta: f32) -> Result<()> {
         match unsafe { self.try_rope_f32_device(input, pos, head_dim, theta) } {
             Ok(()) => Ok(()),
             Err(e) => {
@@ -711,13 +720,7 @@ impl ComputeBackend for RocmBackend {
         }
     }
 
-    fn silu_mul_f32(
-        &self,
-        gate: &DmaBuf,
-        up: &DmaBuf,
-        output: &DmaBuf,
-        len: usize,
-    ) -> Result<()> {
+    fn silu_mul_f32(&self, gate: &DmaBuf, up: &DmaBuf, output: &DmaBuf, len: usize) -> Result<()> {
         match unsafe { self.try_silu_mul_f32_device(gate, up, output, len) } {
             Ok(()) => Ok(()),
             Err(e) => {
@@ -909,7 +912,11 @@ unsafe fn compile_and_load(
         std::ptr::null(),
     );
     if r != 0 {
-        anyhow::bail!("hiprtcCreateProgram({}) failed with error {}", kernel_name, r);
+        anyhow::bail!(
+            "hiprtcCreateProgram({}) failed with error {}",
+            kernel_name,
+            r
+        );
     }
 
     let r = (api.compile)(program, 0, std::ptr::null());
@@ -918,7 +925,9 @@ unsafe fn compile_and_load(
         (api.destroy)(&mut program);
         anyhow::bail!(
             "hiprtcCompileProgram({}) failed with error {}: {}",
-            kernel_name, r, log
+            kernel_name,
+            r,
+            log
         );
     }
 
@@ -926,7 +935,12 @@ unsafe fn compile_and_load(
     let r = (api.get_code_size)(program, &mut code_size);
     if r != 0 || code_size == 0 {
         (api.destroy)(&mut program);
-        anyhow::bail!("hiprtcGetCodeSize({}) failed (error {}, size {})", kernel_name, r, code_size);
+        anyhow::bail!(
+            "hiprtcGetCodeSize({}) failed (error {}, size {})",
+            kernel_name,
+            r,
+            code_size
+        );
     }
     let mut code = vec![0u8; code_size];
     let r = (api.get_code)(program, code.as_mut_ptr() as *mut c_char);
@@ -944,7 +958,11 @@ unsafe fn compile_and_load(
     let r = (module_api.get_function)(&mut function, module, name_c.as_ptr());
     if r != 0 {
         (module_api.unload)(module);
-        anyhow::bail!("hipModuleGetFunction({}) failed with error {}", kernel_name, r);
+        anyhow::bail!(
+            "hipModuleGetFunction({}) failed with error {}",
+            kernel_name,
+            r
+        );
     }
     Ok(FusedKernel { module, function })
 }
@@ -977,10 +995,7 @@ fn init_fused_kernels(hip_lib: &Library) -> Option<FusedKernels> {
             get_code_size: sym!(rtc_lib, b"hiprtcGetCodeSize"),
             get_code: sym!(rtc_lib, b"hiprtcGetCode"),
             destroy: sym!(rtc_lib, b"hiprtcDestroyProgram"),
-            get_log_size: rtc_lib
-                .get(b"hiprtcGetProgramLogSize")
-                .ok()
-                .map(|s| *s),
+            get_log_size: rtc_lib.get(b"hiprtcGetProgramLogSize").ok().map(|s| *s),
             get_log: rtc_lib.get(b"hiprtcGetProgramLog").ok().map(|s| *s),
         };
         let module_api = HipModuleApi {
@@ -1072,13 +1087,23 @@ mod tests {
             (HIP_SILU_MUL, "silu_mul_kernel"),
         ] {
             assert!(!src.is_empty(), "{} source must be non-empty", name);
-            assert!(src.contains("extern \"C\" __global__ void"), "{} must be a HIP global kernel", name);
+            assert!(
+                src.contains("extern \"C\" __global__ void"),
+                "{} must be a HIP global kernel",
+                name
+            );
             assert!(src.contains(name), "{} source must define {}", name, name);
-            assert!(src.contains("blockIdx.x") && src.contains("threadIdx.x"), "{} must use HIP thread indices", name);
+            assert!(
+                src.contains("blockIdx.x") && src.contains("threadIdx.x"),
+                "{} must use HIP thread indices",
+                name
+            );
         }
         assert!(HIP_RMS_NORM.contains("rsqrtf"));
         assert!(HIP_RMS_NORM.contains("weight"));
-        assert!(HIP_ROPE.contains("powf") && HIP_ROPE.contains("cosf") && HIP_ROPE.contains("sinf"));
+        assert!(
+            HIP_ROPE.contains("powf") && HIP_ROPE.contains("cosf") && HIP_ROPE.contains("sinf")
+        );
         assert!(HIP_SILU_MUL.contains("expf"));
     }
 
@@ -1099,7 +1124,11 @@ mod tests {
         novium_virt_kernels::silu_mul_into(&mut out, &gate, &up);
         for i in 0..4 {
             let expected = (gate[i] / (1.0 + (-gate[i]).exp())) * up[i];
-            assert!((out[i] - expected).abs() < 1e-6, "silu_mul mismatch at {}", i);
+            assert!(
+                (out[i] - expected).abs() < 1e-6,
+                "silu_mul mismatch at {}",
+                i
+            );
         }
 
         // RoPE host fallback leaves a single pair rotated as expected.

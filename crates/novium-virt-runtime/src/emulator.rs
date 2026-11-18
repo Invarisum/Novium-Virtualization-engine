@@ -71,17 +71,17 @@ const SCRATCH_B: u32 = 0x140;
 
 fn prefill_program() -> Vec<u32> {
     vec![
-        movi(5, SCRATCH_A),   // r5 = scratchpad A base (DMA dest / load_vr base)
-        movi(6, SCRATCH_B),   // r6 = scratchpad B base
-        movi(7, 0),           // r7 = main_ram source A
-        rtype(OP_DMA_LOAD, 5, 7, 0, 64),   // main_ram[0..64) -> scratchpad[r5 ..]
-        movi(8, 64),          // r8 = main_ram source B
-        rtype(OP_DMA_LOAD, 6, 8, 0, 64),   // main_ram[64..128) -> scratchpad[r6 ..]
-        itype(OP_LOAD_VR, 0, 5, 0),        // v0 = scratchpad[r5 + 0]
-        itype(OP_LOAD_VR, 1, 6, 0),        // v1 = scratchpad[r6 + 0]
-        rtype(OP_VEC_ADD, 2, 0, 1, 0),     // v2 = v0 + v1
+        movi(5, SCRATCH_A), // r5 = scratchpad A base (DMA dest / load_vr base)
+        movi(6, SCRATCH_B), // r6 = scratchpad B base
+        movi(7, 0),         // r7 = main_ram source A
+        rtype(OP_DMA_LOAD, 5, 7, 0, 64), // main_ram[0..64) -> scratchpad[r5 ..]
+        movi(8, 64),        // r8 = main_ram source B
+        rtype(OP_DMA_LOAD, 6, 8, 0, 64), // main_ram[64..128) -> scratchpad[r6 ..]
+        itype(OP_LOAD_VR, 0, 5, 0), // v0 = scratchpad[r5 + 0]
+        itype(OP_LOAD_VR, 1, 6, 0), // v1 = scratchpad[r6 + 0]
+        rtype(OP_VEC_ADD, 2, 0, 1, 0), // v2 = v0 + v1
         rtype(OP_MATMUL_TILE, 3, 0, 1, 4), // v3 = v0 * v1, N = 4
-        itype(OP_STORE_VR, 3, 5, 0),       // scratchpad[r5 + 0] = v3
+        itype(OP_STORE_VR, 3, 5, 0), // scratchpad[r5 + 0] = v3
         OP_HALT << OPCODE_SHIFT,
     ]
 }
@@ -200,7 +200,10 @@ impl VirtualAccelerator {
             reset_light: unsafe { lib.get::<AismReset>(b"aism_reset_light\0").ok().map(|s| *s) },
             load_program: sym!(b"aism_load_program\0", AismLoadProgram),
             set_asic_target: sym!(b"aism_set_target_asic\0", AismSetAsicTarget),
-            set_instruction_budget: sym!(b"aism_set_instruction_budget\0", AismSetInstructionBudget),
+            set_instruction_budget: sym!(
+                b"aism_set_instruction_budget\0",
+                AismSetInstructionBudget
+            ),
             set_verbose: sym!(b"aism_set_verbose\0", AismSetVerbose),
             run_fast: sym!(b"aism_run_fast\0", AismRunFast),
             cycle_count: sym!(b"aism_cycle_count\0", AismCycleCount),
@@ -215,7 +218,11 @@ impl VirtualAccelerator {
         if handle.is_null() {
             anyhow::bail!("aism_create returned null");
         }
-        Ok(Self { lib, syms, emu: Mutex::new(handle) })
+        Ok(Self {
+            lib,
+            syms,
+            emu: Mutex::new(handle),
+        })
     }
 
     /// The virtual accelerator device to register in the mesh when the toggle is on.
@@ -241,7 +248,10 @@ impl VirtualAccelerator {
             "prefill" => prefill_program(),
             _ => decode_program(), // decode / embed / custom: latency path
         };
-        let emu = self.emu.lock().map_err(|_| anyhow!("emulator mutex poisoned"))?;
+        let emu = self
+            .emu
+            .lock()
+            .map_err(|_| anyhow!("emulator mutex poisoned"))?;
         let handle = *emu;
         unsafe {
             match self.syms.reset_light {

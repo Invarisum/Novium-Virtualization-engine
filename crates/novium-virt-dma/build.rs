@@ -22,7 +22,16 @@ fn main() {
 
     build.compile("novium_virt_cpp");
 
-    println!("cargo:rerun-if-changed={}", cxx_dir.join("nve_dma.cc").display());
-    println!("cargo:rerun-if-changed={}", cxx_dir.join("nve_kvcache.cc").display());
-    println!("cargo:rerun-if-changed={}", include_dir.join("novium_virt.h").display());
+    println!(
+        "cargo:rerun-if-changed={}",
+        cxx_dir.join("nve_dma.cc").display()
+    );
+    println!(
+        "cargo:rerun-if-changed={}",
+        cxx_dir.join("nve_kvcache.cc").display()
+    );
+    println!(
+        "cargo:rerun-if-changed={}",
+        include_dir.join("novium_virt.h").display()
+    );
 }

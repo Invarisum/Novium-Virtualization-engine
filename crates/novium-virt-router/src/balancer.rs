@@ -110,11 +110,9 @@ impl LoadBalancer {
         let now = now_ms();
         let eligible: Vec<usize> = (0..state.members.len())
             .filter(|&i| {
-                state.members[i].health.is_healthy(
-                    now,
-                    DEFAULT_MAX_FAILURES,
-                    DEFAULT_STALE_MS,
-                )
+                state.members[i]
+                    .health
+                    .is_healthy(now, DEFAULT_MAX_FAILURES, DEFAULT_STALE_MS)
             })
             .collect();
         if eligible.is_empty() {
@@ -158,7 +156,8 @@ impl LoadBalancer {
                 let counter = state.p2;
                 state.p2 = state.p2.wrapping_add(1);
                 let a = eligible[(counter as usize) % eligible.len()];
-                let b = eligible[(counter.wrapping_mul(7).wrapping_add(3) as usize) % eligible.len()];
+                let b =
+                    eligible[(counter.wrapping_mul(7).wrapping_add(3) as usize) % eligible.len()];
                 match load(&state.members[b]).partial_cmp(&load(&state.members[a])) {
                     Some(Ordering::Less) => b,
                     _ => a,
@@ -301,14 +300,30 @@ mod tests {
     #[test]
     fn least_inflight_and_power_of_two_use_reports() {
         let balancer = LoadBalancer::new(Policy::LeastInflight);
-        balancer.add(Endpoint { id: "busy".into(), url: "u".into(), weight: 1.0 });
-        balancer.add(Endpoint { id: "free".into(), url: "u".into(), weight: 1.0 });
+        balancer.add(Endpoint {
+            id: "busy".into(),
+            url: "u".into(),
+            weight: 1.0,
+        });
+        balancer.add(Endpoint {
+            id: "free".into(),
+            url: "u".into(),
+            weight: 1.0,
+        });
         balancer.report("busy", 50, 900.0, true);
         assert_eq!(balancer.pick("k").unwrap().id, "free");
 
         let balancer = LoadBalancer::new(Policy::Weighted);
-        balancer.add(Endpoint { id: "heavy".into(), url: "u".into(), weight: 9.0 });
-        balancer.add(Endpoint { id: "light".into(), url: "u".into(), weight: 1.0 });
+        balancer.add(Endpoint {
+            id: "heavy".into(),
+            url: "u".into(),
+            weight: 9.0,
+        });
+        balancer.add(Endpoint {
+            id: "light".into(),
+            url: "u".into(),
+            weight: 1.0,
+        });
         let ids = pick_ids(&balancer, 1000);
         let heavy = ids.iter().filter(|id| id.as_str() == "heavy").count();
         assert!(heavy > 800 && heavy < 950, "heavy got {heavy}/1000");
@@ -318,20 +333,36 @@ mod tests {
     fn consistent_hash_remaps_less_than_30_percent() {
         let balancer = LoadBalancer::new(Policy::ConsistentHash);
         for id in ["a", "b", "c"] {
-            balancer.add(Endpoint { id: id.into(), url: "u".into(), weight: 1.0 });
+            balancer.add(Endpoint {
+                id: id.into(),
+                url: "u".into(),
+                weight: 1.0,
+            });
         }
         let before = pick_ids(&balancer, 2000);
-        balancer.add(Endpoint { id: "d".into(), url: "u".into(), weight: 1.0 });
+        balancer.add(Endpoint {
+            id: "d".into(),
+            url: "u".into(),
+            weight: 1.0,
+        });
         let after = pick_ids(&balancer, 2000);
         let moved = before.iter().zip(&after).filter(|(a, b)| a != b).count();
         let ratio = moved as f64 / 2000.0;
-        assert!(ratio > 0.0 && ratio < 0.35, "remapped {:.1}%", ratio * 100.0);
+        assert!(
+            ratio > 0.0 && ratio < 0.35,
+            "remapped {:.1}%",
+            ratio * 100.0
+        );
     }
 
     #[test]
     fn ring_uses_128_virtual_nodes_per_endpoint() {
         let balancer = LoadBalancer::new(Policy::ConsistentHash);
-        balancer.add(Endpoint { id: "only".into(), url: "u".into(), weight: 1.0 });
+        balancer.add(Endpoint {
+            id: "only".into(),
+            url: "u".into(),
+            weight: 1.0,
+        });
         let state = balancer.state.lock().unwrap();
         assert_eq!(state.ring.len(), VIRTUAL_NODES);
     }

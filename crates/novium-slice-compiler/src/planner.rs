@@ -131,9 +131,7 @@ pub fn compile(
 
         // 2. Deadline override: fall back to the fastest *actual* device when
         //    the affinity-flavoured pick would miss the phase deadline.
-        let deadline = phase
-            .deadline_ms
-            .filter(|d| d.is_finite() && *d > 0.0);
+        let deadline = phase.deadline_ms.filter(|d| d.is_finite() && *d > 0.0);
         let deadline_missed = match deadline {
             Some(limit) if base_cost > limit => true,
             _ => false,
@@ -178,8 +176,7 @@ pub fn compile(
             }
         }
 
-        let placement = placement
-            .unwrap_or_else(|| vec![(primary, base_cost)]);
+        let placement = placement.unwrap_or_else(|| vec![(primary, base_cost)]);
 
         // 4. Materialise nodes and wire them to the preceding phase.
         let mut current_nodes: Vec<usize> = Vec::new();
@@ -221,11 +218,7 @@ pub fn compile(
 }
 
 /// Candidate device indices after architecture / shared-memory filters.
-fn candidate_indices(
-    mesh: &DeviceMesh,
-    phase: &PhaseDecl,
-    policy: &PlacementPolicy,
-) -> Vec<usize> {
+fn candidate_indices(mesh: &DeviceMesh, phase: &PhaseDecl, policy: &PlacementPolicy) -> Vec<usize> {
     let mut indices: Vec<usize> = (0..mesh.devices.len()).collect();
 
     if let Some(arch) = phase.arch_filter() {
@@ -244,8 +237,7 @@ fn candidate_indices(
             .iter()
             .copied()
             .filter(|&i| {
-                mesh.devices[i].is_integrated()
-                    || mesh.devices[i].vram_mb == SHARED_SYSTEM_RAM_MB
+                mesh.devices[i].is_integrated() || mesh.devices[i].vram_mb == SHARED_SYSTEM_RAM_MB
             })
             .collect();
         if !shared.is_empty() {

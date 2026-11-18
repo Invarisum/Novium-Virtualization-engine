@@ -171,7 +171,10 @@ preferred_arch = "CudaGpu" # GPUs only
         assert_eq!(dag.nodes[0].shard, 0);
         assert_eq!(dag.nodes[1].shard, 1);
         assert!(dag.nodes.iter().all(|n| n.device_id != "edge-npu0"));
-        assert!(dag.total_ms() < 4.78, "split should beat the unsharded cost");
+        assert!(
+            dag.total_ms() < 4.78,
+            "split should beat the unsharded cost"
+        );
     }
 
     #[test]

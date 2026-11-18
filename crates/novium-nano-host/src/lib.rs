@@ -55,14 +55,12 @@ pub fn load_file(path: impl AsRef<std::path::Path>) -> anyhow::Result<Nano> {
 /// The engine is reset first so repeated calls are independent. Output is
 /// buffered in a fixed [`GENERATE_BUFFER_TOKENS`]-token stack array and then
 /// trimmed to the number of tokens the engine actually produced.
-pub fn generate(
-    engine: &mut Nano,
-    prompt: &[u32],
-    max_tokens: usize,
-) -> anyhow::Result<Vec<u32>> {
+pub fn generate(engine: &mut Nano, prompt: &[u32], max_tokens: usize) -> anyhow::Result<Vec<u32>> {
     let mut out = [0u32; GENERATE_BUFFER_TOKENS];
     engine.reset();
-    let written = engine.infer(prompt, max_tokens, &mut out).map_err(nano_err)?;
+    let written = engine
+        .infer(prompt, max_tokens, &mut out)
+        .map_err(nano_err)?;
     Ok(out[..written.min(out.len())].to_vec())
 }
 
@@ -123,7 +121,10 @@ mod tests {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        path.push(format!("nve-nano-not-gguf-{}-{nanos}.bin", std::process::id()));
+        path.push(format!(
+            "nve-nano-not-gguf-{}-{nanos}.bin",
+            std::process::id()
+        ));
         std::fs::write(&path, b"not a GGUF file: no magic, no header").unwrap();
 
         let result = load_file(&path);

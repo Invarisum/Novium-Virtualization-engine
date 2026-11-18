@@ -122,7 +122,11 @@ struct MtlSize {
 impl MtlSize {
     /// 1-D thread count/grid as required by these kernels.
     fn d1(n: usize) -> Self {
-        Self { width: n, height: 1, depth: 1 }
+        Self {
+            width: n,
+            height: 1,
+            depth: 1,
+        }
     }
 }
 
@@ -143,7 +147,11 @@ unsafe fn register_sel(
 ) -> Option<*mut c_void> {
     let c = CString::new(name).ok()?;
     let sel = f(c.as_ptr());
-    if sel.is_null() { None } else { Some(sel) }
+    if sel.is_null() {
+        None
+    } else {
+        Some(sel)
+    }
 }
 
 /// Raw Objective-C / Metal handles needed for native fused kernels.
@@ -221,7 +229,8 @@ impl NativeMetal {
             *sym as *const () as *mut c_void
         };
 
-        let s_new_library = unsafe { register_sel(sel_register, "newLibraryWithSource:options:error:")? };
+        let s_new_library =
+            unsafe { register_sel(sel_register, "newLibraryWithSource:options:error:")? };
         let s_new_function = unsafe { register_sel(sel_register, "newFunctionWithName:")? };
         let s_new_pipeline =
             unsafe { register_sel(sel_register, "newComputePipelineStateWithFunction:error:")? };
@@ -239,7 +248,10 @@ impl NativeMetal {
         let s_wait = unsafe { register_sel(sel_register, "waitUntilCompleted")? };
         let s_string_utf8 = unsafe { register_sel(sel_register, "stringWithUTF8String:")? };
         let s_new_buffer_no_copy = unsafe {
-            register_sel(sel_register, "newBufferWithBytesNoCopy:length:options:deallocator:")?
+            register_sel(
+                sel_register,
+                "newBufferWithBytesNoCopy:length:options:deallocator:",
+            )?
         };
         let s_new_buffer_len =
             unsafe { register_sel(sel_register, "newBufferWithLength:options:")? };
@@ -327,7 +339,11 @@ impl NativeMetal {
             self.sel_string_utf8,
             c.as_ptr()
         );
-        if obj.is_null() { None } else { Some(obj) }
+        if obj.is_null() {
+            None
+        } else {
+            Some(obj)
+        }
     }
 
     unsafe fn error_description(&self, err: *mut c_void) -> Option<String> {
@@ -439,10 +455,14 @@ impl NativeMetal {
             self.sel_new_buffer_no_copy,
             ptr as *mut c_void,
             bytes,
-            0usize, // MTLStorageModeShared | MTLCPUCacheModeDefaultCache
+            0usize,               // MTLStorageModeShared | MTLCPUCacheModeDefaultCache
             std::ptr::null_mut(), // no deallocator: DmaBuf owns the memory
         );
-        if buf.is_null() { None } else { Some(buf) }
+        if buf.is_null() {
+            None
+        } else {
+            Some(buf)
+        }
     }
 
     /// Metal-allocate a tiny shared buffer for a scalar uniform and fill it via
@@ -584,7 +604,11 @@ impl NativeMetal {
         let ibytes = len.saturating_mul(4).min(input.len());
         let total = ibytes / 4;
         let weight_elems = weight.len() / 4;
-        let dim = if weight_elems == 0 { total } else { weight_elems.min(total) };
+        let dim = if weight_elems == 0 {
+            total
+        } else {
+            weight_elems.min(total)
+        };
         if total == 0 || dim == 0 {
             return Ok(());
         }
@@ -608,10 +632,22 @@ impl NativeMetal {
             self.wrap_pointer(output.as_ptr() as *mut u8, ibytes)
                 .context("wrap rms_norm output")?,
         );
-        bufs.push(self.uniform_bytes(&(dim as u32).to_le_bytes()).context("wrap n")?);
-        bufs.push(self.uniform_bytes(&(weight_elems as u32).to_le_bytes()).context("wrap wlen")?);
-        bufs.push(self.uniform_bytes(&(rows as u32).to_le_bytes()).context("wrap rows")?);
-        bufs.push(self.uniform_bytes(&(total as u32).to_le_bytes()).context("wrap total")?);
+        bufs.push(
+            self.uniform_bytes(&(dim as u32).to_le_bytes())
+                .context("wrap n")?,
+        );
+        bufs.push(
+            self.uniform_bytes(&(weight_elems as u32).to_le_bytes())
+                .context("wrap wlen")?,
+        );
+        bufs.push(
+            self.uniform_bytes(&(rows as u32).to_le_bytes())
+                .context("wrap rows")?,
+        );
+        bufs.push(
+            self.uniform_bytes(&(total as u32).to_le_bytes())
+                .context("wrap total")?,
+        );
         bufs.push(self.uniform_bytes(&eps.to_le_bytes()).context("wrap eps")?);
 
         const THREADS: usize = 128;
@@ -645,10 +681,22 @@ impl NativeMetal {
             self.wrap_pointer(input.as_ptr() as *mut u8, pairs * 8)
                 .context("wrap rope input")?,
         );
-        bufs.push(self.uniform_bytes(&(head_dim as u32).to_le_bytes()).context("wrap head_dim")?);
-        bufs.push(self.uniform_bytes(&(pos as u32).to_le_bytes()).context("wrap pos")?);
-        bufs.push(self.uniform_bytes(&(pairs as u32).to_le_bytes()).context("wrap pairs")?);
-        bufs.push(self.uniform_bytes(&theta.to_le_bytes()).context("wrap theta")?);
+        bufs.push(
+            self.uniform_bytes(&(head_dim as u32).to_le_bytes())
+                .context("wrap head_dim")?,
+        );
+        bufs.push(
+            self.uniform_bytes(&(pos as u32).to_le_bytes())
+                .context("wrap pos")?,
+        );
+        bufs.push(
+            self.uniform_bytes(&(pairs as u32).to_le_bytes())
+                .context("wrap pairs")?,
+        );
+        bufs.push(
+            self.uniform_bytes(&theta.to_le_bytes())
+                .context("wrap theta")?,
+        );
 
         const THREADS: usize = 128;
         let groups = (pairs + THREADS - 1) / THREADS;
@@ -670,17 +718,32 @@ impl NativeMetal {
         len: usize,
     ) -> Result<()> {
         ensure!(!self.pipe_silu.is_null(), "silu_mul pipeline not compiled");
-        let n = len.min(gate.len() / 4).min(up.len() / 4).min(output.len() / 4);
+        let n = len
+            .min(gate.len() / 4)
+            .min(up.len() / 4)
+            .min(output.len() / 4);
         if n == 0 {
             return Ok(());
         }
         let bytes = n * 4;
 
         let mut bufs: Vec<*mut c_void> = Vec::with_capacity(4);
-        bufs.push(self.wrap_pointer(gate.as_ptr() as *mut u8, bytes).context("wrap gate")?);
-        bufs.push(self.wrap_pointer(up.as_ptr() as *mut u8, bytes).context("wrap up")?);
-        bufs.push(self.wrap_pointer(output.as_ptr() as *mut u8, bytes).context("wrap output")?);
-        bufs.push(self.uniform_bytes(&(n as u32).to_le_bytes()).context("wrap len")?);
+        bufs.push(
+            self.wrap_pointer(gate.as_ptr() as *mut u8, bytes)
+                .context("wrap gate")?,
+        );
+        bufs.push(
+            self.wrap_pointer(up.as_ptr() as *mut u8, bytes)
+                .context("wrap up")?,
+        );
+        bufs.push(
+            self.wrap_pointer(output.as_ptr() as *mut u8, bytes)
+                .context("wrap output")?,
+        );
+        bufs.push(
+            self.uniform_bytes(&(n as u32).to_le_bytes())
+                .context("wrap len")?,
+        );
 
         const THREADS: usize = 128;
         let groups = (n + THREADS - 1) / THREADS;
@@ -700,7 +763,13 @@ impl Drop for NativeMetal {
         unsafe {
             // Pipelines and library are +1 (new* convention); device was
             // explicitly retained. Release each exactly once.
-            for p in [self.pipe_rms, self.pipe_rope, self.pipe_silu, self.library, self.device] {
+            for p in [
+                self.pipe_rms,
+                self.pipe_rope,
+                self.pipe_silu,
+                self.library,
+                self.device,
+            ] {
                 if !p.is_null() {
                     (self.objc_release)(p);
                 }
@@ -723,8 +792,7 @@ unsafe impl Sync for MetalBackend {}
 
 impl MetalBackend {
     pub fn new(device_id: i32) -> Result<Self> {
-        let lib = unsafe { Library::new(metal_lib_name()) }
-            .context("Metal framework not found")?;
+        let lib = unsafe { Library::new(metal_lib_name()) }.context("Metal framework not found")?;
 
         let ctx_create: Symbol<unsafe extern "C" fn(*mut u64, i32) -> i32> =
             unsafe { lib.get(b"nve_metal_ctx_create") }?;
@@ -751,9 +819,7 @@ impl MetalBackend {
         // null and the fused ops transparently use the host fallback.
         let native = NativeMetal::try_init();
         if native.is_none() {
-            tracing::info!(
-                "Metal native fused kernels unavailable; fused ops use host fallback"
-            );
+            tracing::info!("Metal native fused kernels unavailable; fused ops use host fallback");
         }
 
         tracing::info!(device = device_id, name = %device_name, "Metal backend initialized");
@@ -787,7 +853,11 @@ impl MetalBackend {
         self.copy_d2h(weight, &mut w_bytes)?;
         let mut x = bytes_to_f32(&in_bytes);
         let w = bytes_to_f32(&w_bytes);
-        let dim = if w.is_empty() { x.len() } else { w.len().min(x.len()) };
+        let dim = if w.is_empty() {
+            x.len()
+        } else {
+            w.len().min(x.len())
+        };
         if dim > 0 {
             for row in 0..(x.len() / dim) {
                 novium_virt_kernels::rmsnorm_inplace(&mut x[row * dim..(row + 1) * dim], &w, eps);
@@ -804,13 +874,7 @@ impl MetalBackend {
         self.copy_h2d(&f32_to_bytes(&x), input)
     }
 
-    fn host_silu_mul(
-        &self,
-        gate: &DmaBuf,
-        up: &DmaBuf,
-        output: &DmaBuf,
-        len: usize,
-    ) -> Result<()> {
+    fn host_silu_mul(&self, gate: &DmaBuf, up: &DmaBuf, output: &DmaBuf, len: usize) -> Result<()> {
         let gb = len.saturating_mul(4).min(gate.len());
         let ub = len.saturating_mul(4).min(up.len());
         let mut g_bytes = vec![0u8; gb];
@@ -849,7 +913,14 @@ impl ComputeBackend for MetalBackend {
     fn copy_h2d(&self, host: &[u8], device: &DmaBuf) -> Result<()> {
         let copy_fn: Symbol<unsafe extern "C" fn(u64, u64, *const u8, usize) -> i32> =
             unsafe { self.lib.get(b"nve_metal_copy_h2d") }?;
-        let result = unsafe { copy_fn(self.ctx(), device.as_ptr() as u64, host.as_ptr(), host.len()) };
+        let result = unsafe {
+            copy_fn(
+                self.ctx(),
+                device.as_ptr() as u64,
+                host.as_ptr(),
+                host.len(),
+            )
+        };
         if result != 0 {
             anyhow::bail!("Metal copy H2D failed with error {}", result);
         }
@@ -859,7 +930,14 @@ impl ComputeBackend for MetalBackend {
     fn copy_d2h(&self, device: &DmaBuf, host: &mut [u8]) -> Result<()> {
         let copy_fn: Symbol<unsafe extern "C" fn(u64, *mut u8, u64, usize) -> i32> =
             unsafe { self.lib.get(b"nve_metal_copy_d2h") }?;
-        let result = unsafe { copy_fn(self.ctx(), host.as_mut_ptr(), device.as_ptr() as u64, host.len()) };
+        let result = unsafe {
+            copy_fn(
+                self.ctx(),
+                host.as_mut_ptr(),
+                device.as_ptr() as u64,
+                host.len(),
+            )
+        };
         if result != 0 {
             anyhow::bail!("Metal copy D2H failed with error {}", result);
         }
@@ -875,9 +953,8 @@ impl ComputeBackend for MetalBackend {
         b: &DmaBuf,
         c: &DmaBuf,
     ) -> Result<()> {
-        let gemm_fn: Symbol<
-            unsafe extern "C" fn(u64, i32, i32, i32, u64, u64, u64) -> i32,
-        > = unsafe { self.lib.get(b"nve_metal_gemm_f32") }?;
+        let gemm_fn: Symbol<unsafe extern "C" fn(u64, i32, i32, i32, u64, u64, u64) -> i32> =
+            unsafe { self.lib.get(b"nve_metal_gemm_f32") }?;
         let result = unsafe {
             gemm_fn(
                 self.ctx(),
@@ -912,20 +989,12 @@ impl ComputeBackend for MetalBackend {
                 ),
             }
         } else {
-            tracing::warn!(
-                "Metal native kernels unavailable; rms_norm_f32 using host fallback"
-            );
+            tracing::warn!("Metal native kernels unavailable; rms_norm_f32 using host fallback");
         }
         self.host_rms_norm(input, weight, output, len, eps)
     }
 
-    fn rope_f32(
-        &self,
-        input: &DmaBuf,
-        pos: usize,
-        head_dim: usize,
-        theta: f32,
-    ) -> Result<()> {
+    fn rope_f32(&self, input: &DmaBuf, pos: usize, head_dim: usize, theta: f32) -> Result<()> {
         if let Some(native) = &self.native {
             match unsafe { native.try_rope_device(input, pos, head_dim, theta) } {
                 Ok(()) => return Ok(()),
@@ -940,13 +1009,7 @@ impl ComputeBackend for MetalBackend {
         self.host_rope(input, pos, head_dim, theta)
     }
 
-    fn silu_mul_f32(
-        &self,
-        gate: &DmaBuf,
-        up: &DmaBuf,
-        output: &DmaBuf,
-        len: usize,
-    ) -> Result<()> {
+    fn silu_mul_f32(&self, gate: &DmaBuf, up: &DmaBuf, output: &DmaBuf, len: usize) -> Result<()> {
         if let Some(native) = &self.native {
             match unsafe { native.try_silu_mul_device(gate, up, output, len) } {
                 Ok(()) => return Ok(()),

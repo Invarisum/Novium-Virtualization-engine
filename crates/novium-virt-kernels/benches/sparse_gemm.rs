@@ -1,7 +1,5 @@
 use criterion::{black_box, criterion_group, criterion_main, Criterion};
-use novium_virt_kernels::gemm_deep::{
-    dequant_e4m3, gemm_fp8_blockwise, quantize_fp8_matrix,
-};
+use novium_virt_kernels::gemm_deep::{dequant_e4m3, gemm_fp8_blockwise, quantize_fp8_matrix};
 use novium_virt_kernels::sparse::{flash_attention_varlen, sparse_attention_decode};
 use novium_virt_kernels::{matmul_f32, paged_attention_decode};
 
@@ -199,12 +197,8 @@ fn naive_varlen(
             d,
             scale,
         );
-        let piece = novium_virt_kernels::flash_attention_output(
-            &v[ko * d..(ko + kvl) * d],
-            &scores,
-            d,
-            ql,
-        );
+        let piece =
+            novium_virt_kernels::flash_attention_output(&v[ko * d..(ko + kvl) * d], &scores, d, ql);
         out.extend_from_slice(&piece);
         qo += ql;
         ko += kvl;
@@ -252,5 +246,10 @@ fn bench_varlen_flash(c: &mut Criterion) {
     });
 }
 
-criterion_group!(benches, bench_fp8_gemm, bench_sparse_attention, bench_varlen_flash);
+criterion_group!(
+    benches,
+    bench_fp8_gemm,
+    bench_sparse_attention,
+    bench_varlen_flash
+);
 criterion_main!(benches);

@@ -21,9 +21,8 @@ fn main() {
     let manifest_dir = env::var_os("CARGO_MANIFEST_DIR").map(PathBuf::from);
     // The manifest lives at <workspace>/crates/novium-virt-build-info, so the
     // workspace root (and its .git directory) is two levels up.
-    let workspace_root: Option<PathBuf> = manifest_dir
-        .as_ref()
-        .map(|dir| dir.join("..").join(".."));
+    let workspace_root: Option<PathBuf> =
+        manifest_dir.as_ref().map(|dir| dir.join("..").join(".."));
 
     let sha = env_override("NOVIUM_GIT_SHA")
         .or_else(|| run_git(&["rev-parse", "HEAD"], workspace_root.as_deref()))
@@ -52,8 +51,7 @@ fn main() {
         None => is_dirty(workspace_root.as_deref()),
     };
 
-    let timestamp = env_override("NOVIUM_BUILD_TIMESTAMP")
-        .unwrap_or_else(build_timestamp);
+    let timestamp = env_override("NOVIUM_BUILD_TIMESTAMP").unwrap_or_else(build_timestamp);
 
     let target = env::var("TARGET").unwrap_or_else(|_| UNKNOWN.to_string());
 
@@ -125,9 +123,7 @@ fn format_epoch(secs: i64) -> String {
     let hour = seconds_of_day / 3600;
     let minute = (seconds_of_day % 3600) / 60;
     let second = seconds_of_day % 60;
-    format!(
-        "{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z"
-    )
+    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z")
 }
 
 /// Convert a count of days since 1970-01-01 into a (year, month, day) tuple.

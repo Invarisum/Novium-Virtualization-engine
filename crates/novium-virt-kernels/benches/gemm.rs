@@ -14,7 +14,12 @@ fn bench_gemm_int4_256(c: &mut Criterion) {
 
     c.bench_function("gemm_int4_64x64x256", |bench| {
         bench.iter(|| {
-            gemm(black_box(&a), black_box(&b), black_box(&mut out), black_box(&params));
+            gemm(
+                black_box(&a),
+                black_box(&b),
+                black_box(&mut out),
+                black_box(&params),
+            );
         });
     });
 }
@@ -32,7 +37,12 @@ fn bench_gemm_int4_1024(c: &mut Criterion) {
 
     c.bench_function("gemm_int4_128x128x1024", |bench| {
         bench.iter(|| {
-            gemm(black_box(&a), black_box(&b), black_box(&mut out), black_box(&params));
+            gemm(
+                black_box(&a),
+                black_box(&b),
+                black_box(&mut out),
+                black_box(&params),
+            );
         });
     });
 }

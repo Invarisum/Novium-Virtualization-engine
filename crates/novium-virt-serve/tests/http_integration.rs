@@ -9,11 +9,29 @@ use tokio::sync::mpsc;
 struct Mock;
 
 impl TextGenerator for Mock {
-    fn model_name(&self) -> &str { "mock-model" }
-    fn generate_stream(&self, _prompt: String, _params: GenParams) -> anyhow::Result<mpsc::UnboundedReceiver<StreamEvent>> {
+    fn model_name(&self) -> &str {
+        "mock-model"
+    }
+    fn generate_stream(
+        &self,
+        _prompt: String,
+        _params: GenParams,
+    ) -> anyhow::Result<mpsc::UnboundedReceiver<StreamEvent>> {
         let (tx, rx) = mpsc::unbounded_channel();
-        tx.send(StreamEvent { text: "hi".into(), finish: false, tokens: 1, logprob: None }).unwrap();
-        tx.send(StreamEvent { text: String::new(), finish: true, tokens: 1, logprob: None }).unwrap();
+        tx.send(StreamEvent {
+            text: "hi".into(),
+            finish: false,
+            tokens: 1,
+            logprob: None,
+        })
+        .unwrap();
+        tx.send(StreamEvent {
+            text: String::new(),
+            finish: true,
+            tokens: 1,
+            logprob: None,
+        })
+        .unwrap();
         Ok(rx)
     }
 }
@@ -38,10 +56,21 @@ async fn health_models_and_completion() {
     tokio::spawn(async move { run_server(Arc::new(Mock), &addr).await.unwrap() });
     tokio::time::sleep(std::time::Duration::from_millis(50)).await;
 
-    let health = request(port, "GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n").await;
-    assert!(health.contains("200 OK") && health.contains("\"status\":\"ok\""), "{health}");
+    let health = request(
+        port,
+        "GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert!(
+        health.contains("200 OK") && health.contains("\"status\":\"ok\""),
+        "{health}"
+    );
 
-    let models = request(port, "GET /v1/models HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n").await;
+    let models = request(
+        port,
+        "GET /v1/models HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+    )
+    .await;
     assert!(models.contains("mock-model"), "{models}");
 
     let body = r#"{"model":"mock-model","prompt":"hello","max_tokens":4}"#;
@@ -50,5 +79,8 @@ async fn health_models_and_completion() {
         body.len(), body
     );
     let resp = request(port, &req).await;
-    assert!(resp.contains("200 OK") && resp.contains("\"text\":\"hi\""), "{resp}");
+    assert!(
+        resp.contains("200 OK") && resp.contains("\"text\":\"hi\""),
+        "{resp}"
+    );
 }

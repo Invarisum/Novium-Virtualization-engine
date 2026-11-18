@@ -80,7 +80,10 @@ impl Runtime {
                 self.mesh.devices.push(VirtualAccelerator::device_spec());
             }
             self.virtual_accelerator_on = true;
-            info!("virtual accelerator enabled: all phases -> {}", EMU_DEVICE_ID);
+            info!(
+                "virtual accelerator enabled: all phases -> {}",
+                EMU_DEVICE_ID
+            );
         } else {
             self.mesh.devices.retain(|d| d.id != EMU_DEVICE_ID);
             self.virtual_accelerator_on = false;
@@ -102,22 +105,28 @@ impl Runtime {
     /// With the virtual-accelerator toggle on, every phase is placed on the
     /// emulator device; the analytical cost model still estimates each slice.
     pub fn plan(&self, wl: &Workload) -> Vec<SlicePlan> {
-        wl.phases.iter().map(|p| {
-            let idx = if self.virtual_accelerator_on {
-                self.emu_index().expect("emu device registered while toggle is on")
-            } else {
-                self.mesh.best_for(p.flops, p.bytes, p.affinity).unwrap_or(0)
-            };
-            let d = &self.mesh.devices[idx];
-            SlicePlan {
-                phase: p.name.clone(),
-                device_id: d.id.clone(),
-                device_index: idx,
-                expect_ms: d.cost_ms(p.flops, p.bytes),
-                migrate_bytes: p.bytes,
-                emu_cycles: None,
-            }
-        }).collect()
+        wl.phases
+            .iter()
+            .map(|p| {
+                let idx = if self.virtual_accelerator_on {
+                    self.emu_index()
+                        .expect("emu device registered while toggle is on")
+                } else {
+                    self.mesh
+                        .best_for(p.flops, p.bytes, p.affinity)
+                        .unwrap_or(0)
+                };
+                let d = &self.mesh.devices[idx];
+                SlicePlan {
+                    phase: p.name.clone(),
+                    device_id: d.id.clone(),
+                    device_index: idx,
+                    expect_ms: d.cost_ms(p.flops, p.bytes),
+                    migrate_bytes: p.bytes,
+                    emu_cycles: None,
+                }
+            })
+            .collect()
     }
 
     /// Execute the plan with KV-cache integration: prefill allocates blocks,
@@ -128,7 +137,9 @@ impl Runtime {
         let mut plan = self.plan(wl);
         let mut prev: Option<Vec<u8>> = None;
         for (phase_idx, s) in plan.iter_mut().enumerate() {
-            let payload = prev.take().unwrap_or_else(|| vec![7u8; s.migrate_bytes.min(1 << 20) as usize]);
+            let payload = prev
+                .take()
+                .unwrap_or_else(|| vec![7u8; s.migrate_bytes.min(1 << 20) as usize]);
             let mut out = vec![0u8; payload.len()];
             let (ticket, ms) = self.dma.transfer(&payload, &mut out)?;
 
@@ -191,8 +202,15 @@ impl Runtime {
     /// framed TCP/RDMA transport. Returns payload bytes sent.
     pub fn export_kv(&self, endpoint: &str, req_id: u64, layer: usize) -> Result<usize> {
         let mut blocks = Vec::new();
-        for pos in 0..self.kv_store.tables.get(&(req_id, layer)).map_or(0, |t| t.len()) {
-            let data = self.kv_store.get_block(req_id, layer, pos)
+        for pos in 0..self
+            .kv_store
+            .tables
+            .get(&(req_id, layer))
+            .map_or(0, |t| t.len())
+        {
+            let data = self
+                .kv_store
+                .get_block(req_id, layer, pos)
                 .map(|b| b.data.clone())
                 .unwrap_or_default();
             blocks.push((req_id, layer * 1_000_000 + pos, data));
@@ -217,7 +235,8 @@ impl Runtime {
         let table = self.kv_store.tables.get(&(src_req, layer)).cloned();
         if let Some(t) = table {
             for pos in 0..t.len() {
-                self.kv_store.share_block(src_req, layer, pos, dst_req, layer)?;
+                self.kv_store
+                    .share_block(src_req, layer, pos, dst_req, layer)?;
                 migrated += 1;
             }
         }
@@ -243,7 +262,12 @@ mod tests {
     }
 
     fn reading(id: &str, temp_c: f32, power_w: f32, throttled: bool) -> ThermalReading {
-        ThermalReading { device_id: id.to_string(), temp_c, power_w, throttled }
+        ThermalReading {
+            device_id: id.to_string(),
+            temp_c,
+            power_w,
+            throttled,
+        }
     }
 
     fn device(id: &str, tflops: f64) -> DeviceSpec {
@@ -252,7 +276,10 @@ mod tests {
 
     #[test]
     fn thermal_score_is_monotonic_and_bounded() {
-        let policy = ThermalPolicy { throttle_temp_c: 80.0, max_power_w: 300.0 };
+        let policy = ThermalPolicy {
+            throttle_temp_c: 80.0,
+            max_power_w: 300.0,
+        };
         let d = device("d0", 1.0);
 
         let cool = policy.score(&d, Some(&reading("d0", 40.0, 50.0, false)));
@@ -262,7 +289,10 @@ mod tests {
 
         assert!(cool > warm, "cool {cool} should outscore warm {warm}");
         assert!(warm > hot, "warm {warm} should outscore hot {hot}");
-        assert!(hot > throttled, "hot {hot} should outscore throttled {throttled}");
+        assert!(
+            hot > throttled,
+            "hot {hot} should outscore throttled {throttled}"
+        );
 
         let low_power = policy.score(&d, Some(&reading("d0", 40.0, 100.0, false)));
         let high_power = policy.score(&d, Some(&reading("d0", 40.0, 600.0, false)));
@@ -285,7 +315,10 @@ mod tests {
         let bytes = 1_000_000u64;
         assert_eq!(mesh.best_for(flops, bytes, Affinity::Any), Some(0));
 
-        let policy = ThermalPolicy { throttle_temp_c: 80.0, max_power_w: 300.0 };
+        let policy = ThermalPolicy {
+            throttle_temp_c: 80.0,
+            max_power_w: 300.0,
+        };
 
         // Device 0 is healthy, device 1 is hot/throttled: healthy one wins.
         let source = MockThermalSource {

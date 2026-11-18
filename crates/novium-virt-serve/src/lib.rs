@@ -127,12 +127,7 @@ pub struct Metrics {
 }
 
 impl Metrics {
-    fn record(
-        buckets: &[AtomicU64; NUM_BUCKETS],
-        sum: &AtomicU64,
-        count: &AtomicU64,
-        ms: u64,
-    ) {
+    fn record(buckets: &[AtomicU64; NUM_BUCKETS], sum: &AtomicU64, count: &AtomicU64, ms: u64) {
         // Prometheus histogram buckets are cumulative: an observation bumps
         // every bucket whose upper bound is >= the observed value.
         for (bucket, &upper) in buckets.iter().zip(LATENCY_BUCKETS_MS.iter()) {
@@ -183,7 +178,11 @@ impl Metrics {
             count.load(Ordering::Relaxed)
         ));
         out.push_str(&format!("{}_sum {}\n", name, sum.load(Ordering::Relaxed)));
-        out.push_str(&format!("{}_count {}\n", name, count.load(Ordering::Relaxed)));
+        out.push_str(&format!(
+            "{}_count {}\n",
+            name,
+            count.load(Ordering::Relaxed)
+        ));
     }
 
     /// Render metrics as plain text (Prometheus text exposition format).
@@ -349,7 +348,13 @@ pub async fn run_server_with_policy(
 /// Bind `addr` and serve requests until the process is stopped. Each accepted
 /// connection is spawned onto the Tokio runtime so requests run concurrently.
 pub async fn run_server(generator: Arc<dyn TextGenerator>, addr: &str) -> anyhow::Result<()> {
-    run_server_with_limits(generator, addr, ServerLimits::default(), ShutdownSignal::new()).await
+    run_server_with_limits(
+        generator,
+        addr,
+        ServerLimits::default(),
+        ShutdownSignal::new(),
+    )
+    .await
 }
 
 /// A running server, returned by [`spawn_server`].
@@ -393,7 +398,10 @@ pub async fn spawn_server_with_policy(
         }
     });
 
-    Ok(ServerHandle { addr: bound_addr, shutdown })
+    Ok(ServerHandle {
+        addr: bound_addr,
+        shutdown,
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -483,9 +491,7 @@ fn params_from(
         max_tokens,
         // Frequency/presence penalties are approximated by the
         // generator's repetition penalty when no native field is supplied.
-        repetition_penalty: frequency_penalty
-            .or(presence_penalty)
-            .map(|p| 1.0 + p),
+        repetition_penalty: frequency_penalty.or(presence_penalty).map(|p| 1.0 + p),
         seed,
         stop: stop.map(OneOrMany::into_vec),
         stream,
@@ -693,8 +699,7 @@ mod tests {
 
     #[test]
     fn completion_request_accepts_prompt_array() {
-        let r: CompletionRequest =
-            serde_json::from_str(r#"{"prompt":["a","b"]}"#).unwrap();
+        let r: CompletionRequest = serde_json::from_str(r#"{"prompt":["a","b"]}"#).unwrap();
         assert_eq!(r.prompt.into_text(), "a\nb");
     }
 
@@ -753,8 +758,7 @@ mod tests {
         assert_eq!(many.encoding_format.as_deref(), Some("float"));
         assert_eq!(many.dimensions, Some(2));
 
-        let bad: EmbeddingRequest =
-            serde_json::from_str(r#"{"model":"m","input":42}"#).unwrap();
+        let bad: EmbeddingRequest = serde_json::from_str(r#"{"model":"m","input":42}"#).unwrap();
         assert!(bad.input_texts().is_err());
     }
 
@@ -763,11 +767,22 @@ mod tests {
         let response = EmbeddingResponse {
             object: "list",
             data: vec![
-                EmbeddingData { object: "embedding", index: 0, embedding: vec![0.1, 0.2] },
-                EmbeddingData { object: "embedding", index: 1, embedding: vec![0.3, 0.4] },
+                EmbeddingData {
+                    object: "embedding",
+                    index: 0,
+                    embedding: vec![0.1, 0.2],
+                },
+                EmbeddingData {
+                    object: "embedding",
+                    index: 1,
+                    embedding: vec![0.3, 0.4],
+                },
             ],
             model: "m".into(),
-            usage: EmbeddingUsage { prompt_tokens: 2, total_tokens: 2 },
+            usage: EmbeddingUsage {
+                prompt_tokens: 2,
+                total_tokens: 2,
+            },
         };
         let value = serde_json::to_value(response).unwrap();
         assert_eq!(value["object"], "list");

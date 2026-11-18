@@ -62,7 +62,11 @@ pub fn ring_index<T>(ring: &[(u64, T)], key_hash: u64) -> usize {
             hi = mid;
         }
     }
-    if lo == ring.len() { 0 } else { lo }
+    if lo == ring.len() {
+        0
+    } else {
+        lo
+    }
 }
 
 /// Owner of `key` in `ring`, if the ring is non-empty.
@@ -105,7 +109,11 @@ mod tests {
             if ring[i].1 != node {
                 continue;
             }
-            let next = if i + 1 == ring.len() { ring[0].0 } else { ring[i + 1].0 };
+            let next = if i + 1 == ring.len() {
+                ring[0].0
+            } else {
+                ring[i + 1].0
+            };
             owned += (next as u128 + modulus - ring[i].0 as u128) % modulus;
         }
         owned as f64 / modulus as f64

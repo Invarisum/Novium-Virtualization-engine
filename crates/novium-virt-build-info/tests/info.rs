@@ -7,7 +7,10 @@ fn build_info_fields_are_populated() {
     assert!(!info.version.is_empty(), "version must not be empty");
     assert!(!info.git_sha.is_empty(), "git_sha must not be empty");
     assert!(!info.git_branch.is_empty(), "git_branch must not be empty");
-    assert!(!info.git_describe.is_empty(), "git_describe must not be empty");
+    assert!(
+        !info.git_describe.is_empty(),
+        "git_describe must not be empty"
+    );
     assert!(
         !info.build_timestamp.is_empty(),
         "build_timestamp must not be empty"

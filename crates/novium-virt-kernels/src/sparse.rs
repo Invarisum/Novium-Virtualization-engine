@@ -133,14 +133,8 @@ pub fn block_scores(
         let t1 = (t0 + tokens_per_block - 1).min(pos);
         for t in t0..=t1 {
             for kh in 0..num_kv_heads {
-                let base = match token_base(
-                    t,
-                    block_table,
-                    tokens_per_block,
-                    kv_dim,
-                    kh,
-                    head_dim,
-                ) {
+                let base = match token_base(t, block_table, tokens_per_block, kv_dim, kh, head_dim)
+                {
                     Some(v) => v,
                     None => continue,
                 };
@@ -260,14 +254,8 @@ pub fn select_top_k_tokens(
             let mut best = f32::NEG_INFINITY;
             for h in 0..num_heads {
                 let kh = h % num_kv_heads;
-                let base = match token_base(
-                    t,
-                    block_table,
-                    tokens_per_block,
-                    kv_dim,
-                    kh,
-                    head_dim,
-                ) {
+                let base = match token_base(t, block_table, tokens_per_block, kv_dim, kh, head_dim)
+                {
                     Some(v) => v,
                     None => continue,
                 };
@@ -350,14 +338,7 @@ fn sparse_attention_head(
     let mut acc = vec![0.0f32; head_dim];
 
     for &t in selected_tokens {
-        let base = match token_base(
-            t,
-            block_table,
-            tokens_per_block,
-            kv_dim,
-            kv_head,
-            head_dim,
-        ) {
+        let base = match token_base(t, block_table, tokens_per_block, kv_dim, kv_head, head_dim) {
             Some(v) => v,
             None => continue,
         };
@@ -604,11 +585,7 @@ pub fn flash_attention_varlen(
 
         if ql == 0 {
             // nothing to emit for this sequence
-        } else if kvl == 0
-            || q_end > q.len()
-            || kv_end > k.len()
-            || kv_end > v.len()
-        {
+        } else if kvl == 0 || q_end > q.len() || kv_end > k.len() || kv_end > v.len() {
             out.resize(out.len() + qn, 0.0);
         } else {
             let start = out.len();
@@ -714,31 +691,11 @@ mod tests {
         let f = fixture(9, 7); // pos spans all 3 logical blocks
         let all_blocks = f.pos / f.tpb + 1;
         let got = sparse_attention_decode(
-            &f.q,
-            &f.k,
-            &f.v,
-            &f.table,
-            f.tpb,
-            f.kv_dim,
-            f.head_dim,
-            f.nh,
-            f.nkv,
-            f.pos,
-            all_blocks,
-            f.scale,
+            &f.q, &f.k, &f.v, &f.table, f.tpb, f.kv_dim, f.head_dim, f.nh, f.nkv, f.pos,
+            all_blocks, f.scale,
         );
         let want = paged_attention_decode(
-            &f.q,
-            &f.k,
-            &f.v,
-            &f.table,
-            f.tpb,
-            f.kv_dim,
-            f.head_dim,
-            f.nh,
-            f.nkv,
-            f.pos,
-            f.scale,
+            &f.q, &f.k, &f.v, &f.table, f.tpb, f.kv_dim, f.head_dim, f.nh, f.nkv, f.pos, f.scale,
         );
         assert_eq!(got.len(), f.nh * f.head_dim);
         assert_close(&got, &want, 1e-4);
@@ -750,32 +707,11 @@ mod tests {
         let all_blocks = f.pos / f.tpb + 1;
         let all_tokens = f.pos + 1;
         let got = sparse_attention_decode_v2(
-            &f.q,
-            &f.k,
-            &f.v,
-            &f.table,
-            f.tpb,
-            f.kv_dim,
-            f.head_dim,
-            f.nh,
-            f.nkv,
-            f.pos,
-            all_blocks,
-            all_tokens,
-            f.scale,
+            &f.q, &f.k, &f.v, &f.table, f.tpb, f.kv_dim, f.head_dim, f.nh, f.nkv, f.pos,
+            all_blocks, all_tokens, f.scale,
         );
         let want = paged_attention_decode(
-            &f.q,
-            &f.k,
-            &f.v,
-            &f.table,
-            f.tpb,
-            f.kv_dim,
-            f.head_dim,
-            f.nh,
-            f.nkv,
-            f.pos,
-            f.scale,
+            &f.q, &f.k, &f.v, &f.table, f.tpb, f.kv_dim, f.head_dim, f.nh, f.nkv, f.pos, f.scale,
         );
         assert_close(&got, &want, 1e-4);
     }
@@ -784,77 +720,27 @@ mod tests {
     fn test_selection_counts_and_sparse_shape() {
         let f = fixture(9, 23);
         let scores = block_scores(
-            &f.q,
-            &f.k,
-            &f.table,
-            f.tpb,
-            f.kv_dim,
-            f.head_dim,
-            f.nh,
-            f.nkv,
-            f.pos,
-            f.scale,
+            &f.q, &f.k, &f.table, f.tpb, f.kv_dim, f.head_dim, f.nh, f.nkv, f.pos, f.scale,
         );
         assert_eq!(scores.len(), 3);
 
         let one = select_top_k_blocks(
-            &f.q,
-            &f.k,
-            &f.table,
-            f.tpb,
-            f.kv_dim,
-            f.head_dim,
-            f.nh,
-            f.nkv,
-            f.pos,
-            1,
-            f.scale,
+            &f.q, &f.k, &f.table, f.tpb, f.kv_dim, f.head_dim, f.nh, f.nkv, f.pos, 1, f.scale,
         );
         assert_eq!(one.len(), 1);
         let all = select_top_k_blocks(
-            &f.q,
-            &f.k,
-            &f.table,
-            f.tpb,
-            f.kv_dim,
-            f.head_dim,
-            f.nh,
-            f.nkv,
-            f.pos,
-            99,
-            f.scale,
+            &f.q, &f.k, &f.table, f.tpb, f.kv_dim, f.head_dim, f.nh, f.nkv, f.pos, 99, f.scale,
         );
         assert_eq!(all.len(), 3);
 
         let few = select_top_k_tokens(
-            &f.q,
-            &f.k,
-            &f.table,
-            f.tpb,
-            f.kv_dim,
-            f.head_dim,
-            f.nh,
-            f.nkv,
-            f.pos,
-            f.scale,
-            &all,
-            5,
+            &f.q, &f.k, &f.table, f.tpb, f.kv_dim, f.head_dim, f.nh, f.nkv, f.pos, f.scale, &all, 5,
         );
         assert_eq!(few.len(), 5);
         assert!(few.windows(2).all(|w| w[0] < w[1]), "tokens must be sorted");
 
         let all_tokens = select_top_k_tokens(
-            &f.q,
-            &f.k,
-            &f.table,
-            f.tpb,
-            f.kv_dim,
-            f.head_dim,
-            f.nh,
-            f.nkv,
-            f.pos,
-            f.scale,
-            &all,
+            &f.q, &f.k, &f.table, f.tpb, f.kv_dim, f.head_dim, f.nh, f.nkv, f.pos, f.scale, &all,
             1000,
         );
         assert_eq!(all_tokens.len(), f.pos + 1);
@@ -862,35 +748,13 @@ mod tests {
 
         // Sparse kernels still return correctly shaped, finite outputs.
         let got = sparse_attention_decode(
-            &f.q,
-            &f.k,
-            &f.v,
-            &f.table,
-            f.tpb,
-            f.kv_dim,
-            f.head_dim,
-            f.nh,
-            f.nkv,
-            f.pos,
-            1,
-            f.scale,
+            &f.q, &f.k, &f.v, &f.table, f.tpb, f.kv_dim, f.head_dim, f.nh, f.nkv, f.pos, 1, f.scale,
         );
         assert_eq!(got.len(), f.nh * f.head_dim);
         assert!(got.iter().all(|x| x.is_finite()));
 
         let got2 = sparse_attention_decode_v2(
-            &f.q,
-            &f.k,
-            &f.v,
-            &f.table,
-            f.tpb,
-            f.kv_dim,
-            f.head_dim,
-            f.nh,
-            f.nkv,
-            f.pos,
-            2,
-            4,
+            &f.q, &f.k, &f.v, &f.table, f.tpb, f.kv_dim, f.head_dim, f.nh, f.nkv, f.pos, 2, 4,
             f.scale,
         );
         assert_eq!(got2.len(), f.nh * f.head_dim);
@@ -905,7 +769,17 @@ mod tests {
         let src = f.q[2 * d..3 * d].to_vec();
         f.q[0..d].copy_from_slice(&src);
         let got = sparse_attention_decode_v2(
-            &f.q,
+            &f.q, &f.k, &f.v, &f.table, f.tpb, f.kv_dim, f.head_dim, f.nh, f.nkv, f.pos, 2, 8,
+            f.scale,
+        );
+        assert_close(&got[0..d], &got[2 * d..3 * d], 0.0);
+    }
+
+    #[test]
+    fn test_sparse_edge_guards() {
+        let f = fixture(7, 41);
+        assert!(sparse_attention_decode(
+            &[],
             &f.k,
             &f.v,
             &f.table,
@@ -916,27 +790,17 @@ mod tests {
             f.nkv,
             f.pos,
             2,
-            8,
             f.scale,
-        );
-        assert_close(&got[0..d], &got[2 * d..3 * d], 0.0);
-    }
-
-    #[test]
-    fn test_sparse_edge_guards() {
-        let f = fixture(7, 41);
+        )
+        .is_empty());
         assert!(sparse_attention_decode(
-            &[], &f.k, &f.v, &f.table, f.tpb, f.kv_dim, f.head_dim,
-            f.nh, f.nkv, f.pos, 2, f.scale,
-        ).is_empty());
-        assert!(sparse_attention_decode(
-            &f.q, &f.k, &f.v, &f.table, 0, f.kv_dim, f.head_dim,
-            f.nh, f.nkv, f.pos, 2, f.scale,
-        ).is_empty());
+            &f.q, &f.k, &f.v, &f.table, 0, f.kv_dim, f.head_dim, f.nh, f.nkv, f.pos, 2, f.scale,
+        )
+        .is_empty());
         assert!(sparse_attention_decode_v2(
-            &f.q, &f.k, &f.v, &f.table, f.tpb, f.kv_dim, 0,
-            f.nh, f.nkv, f.pos, 2, 4, f.scale,
-        ).is_empty());
+            &f.q, &f.k, &f.v, &f.table, f.tpb, f.kv_dim, 0, f.nh, f.nkv, f.pos, 2, 4, f.scale,
+        )
+        .is_empty());
         assert!(flash_attention_varlen(&f.q, &f.k, &f.v, &[1], &[], 8, f.scale).is_empty());
     }
 

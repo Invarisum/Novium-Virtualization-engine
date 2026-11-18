@@ -1,8 +1,8 @@
 //! Compressed KV-cache store: wraps PagedKvStore with transparent compression.
 
 use crate::formats::*;
-use novium_virt_kvcache::PagedKvStore;
 use anyhow::Result;
+use novium_virt_kvcache::PagedKvStore;
 use std::collections::HashMap;
 
 pub struct CompressedKvStore {
@@ -57,11 +57,21 @@ impl CompressedKvStore {
 
     pub fn read(&self, req_id: u64, layer: usize, pos: usize) -> Result<Vec<f32>> {
         let block_idx = pos / (self.inner.block_size() / 4);
-        let block = self.inner.get_block(req_id, layer, block_idx)
+        let block = self
+            .inner
+            .get_block(req_id, layer, block_idx)
             .ok_or_else(|| anyhow::anyhow!("block not found"))?;
-        let scale = self.scales.get(&(req_id, layer, pos)).copied().unwrap_or(1.0);
+        let scale = self
+            .scales
+            .get(&(req_id, layer, pos))
+            .copied()
+            .unwrap_or(1.0);
         let data = match self.format {
-            CompressionFormat::None => block.data.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect(),
+            CompressionFormat::None => block
+                .data
+                .chunks_exact(4)
+                .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                .collect(),
             CompressionFormat::Fp16 => decompress_fp16_to_fp32(&block.data),
             CompressionFormat::Fp8E4M3 => decompress_fp8_e4m3_to_fp32(&block.data),
             CompressionFormat::Fp8E5M2 => decompress_fp8_e5m2_to_fp32(&block.data),

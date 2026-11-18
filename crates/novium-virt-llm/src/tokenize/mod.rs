@@ -190,7 +190,10 @@ impl Tokenizer {
             let mut best_rank: Option<u32> = None;
             let mut best_idx = 0usize;
             for i in 0..symbols.len() - 1 {
-                if let Some(&rank) = self.merge_ranks.get(&(symbols[i].clone(), symbols[i + 1].clone())) {
+                if let Some(&rank) = self
+                    .merge_ranks
+                    .get(&(symbols[i].clone(), symbols[i + 1].clone()))
+                {
                     if best_rank.map_or(true, |r| rank < r) {
                         best_rank = Some(rank);
                         best_idx = i;
@@ -234,10 +237,7 @@ impl Tokenizer {
     /// UTF-8 codepoint across the boundary are re-assembled correctly.
     pub fn decode_piece(&self, prev: &[u32], tokens: &[u32]) -> String {
         let mut common = 0usize;
-        while common < prev.len()
-            && common < tokens.len()
-            && prev[common] == tokens[common]
-        {
+        while common < prev.len() && common < tokens.len() && prev[common] == tokens[common] {
             common += 1;
         }
 
@@ -468,10 +468,27 @@ mod tests {
 
     fn test_vocab() -> Vec<String> {
         sv(&[
-            "<s>", "</s>", "<unk>", "<|im_start|>", "<|im_end|>", // 0..4
-            "h", "e", "l", "o", "w", "r", "d", " ", "!", // 5..13
-            "he", "hel", "hell", "hello", // 14..17
-            "<0xE2>", "<0x82>", "<0xAC>", // 18..20
+            "<s>",
+            "</s>",
+            "<unk>",
+            "<|im_start|>",
+            "<|im_end|>", // 0..4
+            "h",
+            "e",
+            "l",
+            "o",
+            "w",
+            "r",
+            "d",
+            " ",
+            "!", // 5..13
+            "he",
+            "hel",
+            "hell",
+            "hello", // 14..17
+            "<0xE2>",
+            "<0x82>",
+            "<0xAC>", // 18..20
         ])
     }
 

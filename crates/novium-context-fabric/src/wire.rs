@@ -77,7 +77,10 @@ mod tests {
     #[test]
     fn tag_roundtrip() {
         for &(layer, pos) in &[(0usize, 0usize), (1, 7), (42, 999_999), (3, 12)] {
-            assert_eq!(decode_block_tag(encode_block_tag(layer, pos)).unwrap(), (layer, pos));
+            assert_eq!(
+                decode_block_tag(encode_block_tag(layer, pos)).unwrap(),
+                (layer, pos)
+            );
         }
     }
 

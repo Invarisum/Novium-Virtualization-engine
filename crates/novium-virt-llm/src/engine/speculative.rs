@@ -246,7 +246,11 @@ fn verify_batched(
     }
     let next = target.decode_batch(&mut items)?;
     if next.len() != n {
-        bail!("decode_batch returned {} tokens, expected {}", next.len(), n);
+        bail!(
+            "decode_batch returned {} tokens, expected {}",
+            next.len(),
+            n
+        );
     }
 
     let mut emitted = Vec::with_capacity(n + 1);
@@ -334,17 +338,38 @@ pub fn speculative_decode_with_stats(
         // Target verification: batched when enabled and γ > 1, with a safe
         // fallback to the original sequential sweep.
         let (emitted, accepted, hidden) = if config.use_batched_verify && drafted.len() > 1 {
-            match verify_batched(target, &target_hidden, &drafted, base_pos, target_req, &prefix) {
+            match verify_batched(
+                target,
+                &target_hidden,
+                &drafted,
+                base_pos,
+                target_req,
+                &prefix,
+            ) {
                 Ok(v) => v,
                 Err(_) => {
                     // A failed decode_batch may have left speculative K/V behind;
                     // drop it before falling back to the sequential verifier.
                     let _ = target.kv_store.truncate_request(target_req, base_pos);
-                    verify_sequential(target, &target_hidden, &drafted, base_pos, target_req, &prefix)?
+                    verify_sequential(
+                        target,
+                        &target_hidden,
+                        &drafted,
+                        base_pos,
+                        target_req,
+                        &prefix,
+                    )?
                 }
             }
         } else {
-            verify_sequential(target, &target_hidden, &drafted, base_pos, target_req, &prefix)?
+            verify_sequential(
+                target,
+                &target_hidden,
+                &drafted,
+                base_pos,
+                target_req,
+                &prefix,
+            )?
         };
 
         // Update acceptance EMA and adapt γ for the next round.
@@ -374,7 +399,9 @@ pub fn speculative_decode_with_stats(
         // and frees every block beyond it, dropping all rejected / speculative
         // KV. No prefix replay is performed. Remaining positions are exactly
         // the committed ones, so the next round resumes at the rejected slot.
-        target.kv_store.truncate_request(target_req, committed_len)?;
+        target
+            .kv_store
+            .truncate_request(target_req, committed_len)?;
         draft.kv_store.truncate_request(draft_req, committed_len)?;
         target_pos = committed_len;
         draft_pos = committed_len;
@@ -454,9 +481,8 @@ mod tests {
         // A round always emits one extra token: the correction on rejection or
         // the bonus on a perfect match. Its round-level acceptance rate is
         // (accepted + 1) / (gamma + 1).
-        let round_rate = |accepted: usize, gamma: usize| -> f32 {
-            acceptance_stats(accepted + 1, gamma + 1)
-        };
+        let round_rate =
+            |accepted: usize, gamma: usize| -> f32 { acceptance_stats(accepted + 1, gamma + 1) };
         assert!((round_rate(4, 4) - 1.0).abs() < 1e-6); // all matched + bonus
         assert!((round_rate(2, 4) - 0.6).abs() < 1e-6); // 2 accepted + correction
         assert!((round_rate(0, 4) - 0.2).abs() < 1e-6); // immediate rejection

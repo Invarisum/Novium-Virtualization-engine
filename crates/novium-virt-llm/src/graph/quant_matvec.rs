@@ -61,7 +61,10 @@ pub fn quantized_matvec(
 
     #[cfg(target_arch = "x86_64")]
     let use_avx = in_dim % bs == 0
-        && matches!(typ, GgufTensorType::F32 | GgufTensorType::Q8_0 | GgufTensorType::Q4_0)
+        && matches!(
+            typ,
+            GgufTensorType::F32 | GgufTensorType::Q8_0 | GgufTensorType::Q4_0
+        )
         && is_x86_feature_detected!("avx2")
         && is_x86_feature_detected!("fma");
     #[cfg(not(target_arch = "x86_64"))]
@@ -120,7 +123,12 @@ unsafe fn avx_matvec(
             GgufTensorType::F32 => {
                 for j in 0..in_dim {
                     let o = (i * in_dim + j) * 4;
-                    row[j] = f32::from_le_bytes([packed[o], packed[o + 1], packed[o + 2], packed[o + 3]]);
+                    row[j] = f32::from_le_bytes([
+                        packed[o],
+                        packed[o + 1],
+                        packed[o + 2],
+                        packed[o + 3],
+                    ]);
                 }
             }
             _ => {
@@ -128,7 +136,11 @@ unsafe fn avx_matvec(
                 for b in 0..bpr {
                     let blk = i * bpr + b;
                     let boff = blk * bb;
-                    dequant_block(typ, &packed[boff..boff + bb], &mut row[b * bs..(b + 1) * bs]);
+                    dequant_block(
+                        typ,
+                        &packed[boff..boff + bb],
+                        &mut row[b * bs..(b + 1) * bs],
+                    );
                 }
             }
         }
@@ -317,10 +329,18 @@ fn dequant_block(typ: GgufTensorType, b: &[u8], d: &mut [f32]) {
             for _ in 0..2 {
                 for l in 0..32 {
                     let is = l / 16;
-                    let q1 = (((b[ql + l] & 0x0f) as u32) | (((b[qh + l] >> 0) as u32 & 3) << 4)) as i32 - 32;
-                    let q2 = (((b[ql + l + 32] & 0x0f) as u32) | (((b[qh + l] >> 2) as u32 & 3) << 4)) as i32 - 32;
-                    let q3 = (((b[ql + l] >> 4) as u32) | (((b[qh + l] >> 4) as u32 & 3) << 4)) as i32 - 32;
-                    let q4 = (((b[ql + l + 32] >> 4) as u32) | (((b[qh + l] >> 6) as u32 & 3) << 4)) as i32 - 32;
+                    let q1 = (((b[ql + l] & 0x0f) as u32) | (((b[qh + l] >> 0) as u32 & 3) << 4))
+                        as i32
+                        - 32;
+                    let q2 = (((b[ql + l + 32] & 0x0f) as u32)
+                        | (((b[qh + l] >> 2) as u32 & 3) << 4)) as i32
+                        - 32;
+                    let q3 = (((b[ql + l] >> 4) as u32) | (((b[qh + l] >> 4) as u32 & 3) << 4))
+                        as i32
+                        - 32;
+                    let q4 = (((b[ql + l + 32] >> 4) as u32) | (((b[qh + l] >> 6) as u32 & 3) << 4))
+                        as i32
+                        - 32;
                     let s0 = (b[sc + is] as i8) as f32;
                     let s2 = (b[sc + is + 2] as i8) as f32;
                     let s4 = (b[sc + is + 4] as i8) as f32;
@@ -422,7 +442,13 @@ mod tests {
         }
     }
 
-    fn reference(input: &[f32], packed: &[u8], typ: GgufTensorType, in_dim: usize, out_dim: usize) -> Vec<f32> {
+    fn reference(
+        input: &[f32],
+        packed: &[u8],
+        typ: GgufTensorType,
+        in_dim: usize,
+        out_dim: usize,
+    ) -> Vec<f32> {
         let dq = dequantize(typ, packed, in_dim * out_dim).unwrap();
         matvec(input, &dq, in_dim, out_dim)
     }
@@ -440,18 +466,36 @@ mod tests {
     #[test]
     fn test_supports_fast_path() {
         for t in [
-            GgufTensorType::F32, GgufTensorType::F16, GgufTensorType::Bf16,
-            GgufTensorType::Q4_0, GgufTensorType::Q4_1, GgufTensorType::Q5_0,
-            GgufTensorType::Q5_1, GgufTensorType::Q8_0, GgufTensorType::Q8_1,
-            GgufTensorType::Q4K, GgufTensorType::Q5K, GgufTensorType::Q6K,
-            GgufTensorType::MXFP4, GgufTensorType::NVFP4, GgufTensorType::F8E4M3,
-            GgufTensorType::Q1_0, GgufTensorType::Q2_0,
-            GgufTensorType::TQ1_0, GgufTensorType::TQ2_0,
+            GgufTensorType::F32,
+            GgufTensorType::F16,
+            GgufTensorType::Bf16,
+            GgufTensorType::Q4_0,
+            GgufTensorType::Q4_1,
+            GgufTensorType::Q5_0,
+            GgufTensorType::Q5_1,
+            GgufTensorType::Q8_0,
+            GgufTensorType::Q8_1,
+            GgufTensorType::Q4K,
+            GgufTensorType::Q5K,
+            GgufTensorType::Q6K,
+            GgufTensorType::MXFP4,
+            GgufTensorType::NVFP4,
+            GgufTensorType::F8E4M3,
+            GgufTensorType::Q1_0,
+            GgufTensorType::Q2_0,
+            GgufTensorType::TQ1_0,
+            GgufTensorType::TQ2_0,
         ] {
             assert!(supports_fast_path(t), "{t:?}");
         }
-        for t in [GgufTensorType::Q4_2, GgufTensorType::Q2K, GgufTensorType::Q3K,
-                  GgufTensorType::Q8K, GgufTensorType::IQ2Xxs, GgufTensorType::F64] {
+        for t in [
+            GgufTensorType::Q4_2,
+            GgufTensorType::Q2K,
+            GgufTensorType::Q3K,
+            GgufTensorType::Q8K,
+            GgufTensorType::IQ2Xxs,
+            GgufTensorType::F64,
+        ] {
             assert!(!supports_fast_path(t), "{t:?}");
         }
     }
@@ -461,7 +505,9 @@ mod tests {
         let mut v = Vec::new();
         for _ in 0..nb {
             v.extend_from_slice(&0x3800u16.to_le_bytes());
-            for _ in 0..16 { v.push(rng.next()); }
+            for _ in 0..16 {
+                v.push(rng.next());
+            }
         }
         v
     }
@@ -471,7 +517,9 @@ mod tests {
         let mut v = Vec::new();
         for _ in 0..nb {
             v.extend_from_slice(&0x3800u16.to_le_bytes());
-            for _ in 0..32 { v.push(rng.next()); }
+            for _ in 0..32 {
+                v.push(rng.next());
+            }
         }
         v
     }
@@ -482,7 +530,9 @@ mod tests {
         for _ in 0..nb {
             v.extend_from_slice(&0x3000u16.to_le_bytes());
             v.extend_from_slice(&0x3000u16.to_le_bytes());
-            for _ in 0..140 { v.push(rng.next()); }
+            for _ in 0..140 {
+                v.push(rng.next());
+            }
         }
         v
     }
@@ -538,7 +588,9 @@ mod tests {
     }
 
     fn signal(in_dim: usize) -> Vec<f32> {
-        (0..in_dim).map(|j| ((j as f32 * 0.37).sin() * 0.5).max(-0.5)).collect()
+        (0..in_dim)
+            .map(|j| ((j as f32 * 0.37).sin() * 0.5).max(-0.5))
+            .collect()
     }
 
     fn check(typ: GgufTensorType, packed: &[u8], in_dim: usize, out_dim: usize) {
@@ -599,10 +651,24 @@ mod tests {
     #[test]
     fn test_guards() {
         let p = packed_q4_0(1);
-        assert!(quantized_matvec(&[0.0; 32], &p, GgufTensorType::Q4_2, 32, 1).iter().all(|&v| v == 0.0));
-        assert!(quantized_matvec(&[1.0; 4], &p, GgufTensorType::Q4_0, 32, 1).iter().all(|&v| v == 0.0));
-        assert!(quantized_matvec(&[1.0; 32], &[0u8; 3], GgufTensorType::Q4_0, 32, 1).iter().all(|&v| v == 0.0));
+        assert!(
+            quantized_matvec(&[0.0; 32], &p, GgufTensorType::Q4_2, 32, 1)
+                .iter()
+                .all(|&v| v == 0.0)
+        );
+        assert!(quantized_matvec(&[1.0; 4], &p, GgufTensorType::Q4_0, 32, 1)
+            .iter()
+            .all(|&v| v == 0.0));
+        assert!(
+            quantized_matvec(&[1.0; 32], &[0u8; 3], GgufTensorType::Q4_0, 32, 1)
+                .iter()
+                .all(|&v| v == 0.0)
+        );
         assert!(quantized_matvec(&[1.0; 32], &p, GgufTensorType::Q4_0, 32, 0).is_empty());
-        assert!(quantized_matvec(&[1.0], &p, GgufTensorType::Q4_0, usize::MAX, 2).iter().all(|&v| v == 0.0));
+        assert!(
+            quantized_matvec(&[1.0], &p, GgufTensorType::Q4_0, usize::MAX, 2)
+                .iter()
+                .all(|&v| v == 0.0)
+        );
     }
 }

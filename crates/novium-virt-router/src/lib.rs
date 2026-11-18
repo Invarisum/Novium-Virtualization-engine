@@ -20,7 +20,9 @@ mod consistent;
 mod health;
 
 pub use balancer::{BalancerStats, LoadBalancer};
-pub use consistent::{build_ring, hash_ring_key, lookup, ring_index, virtual_node_key, VIRTUAL_NODES};
+pub use consistent::{
+    build_ring, hash_ring_key, lookup, ring_index, virtual_node_key, VIRTUAL_NODES,
+};
 pub use health::HealthTracker;
 
 /// A single inference replica.

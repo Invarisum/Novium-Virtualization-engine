@@ -128,11 +128,13 @@ impl ContextFabric {
 
         let req = self.alloc_req();
         for layer in 0..layers {
-            if let Err(e) = self.store.allocate_blocks(req, layer, self.blocks_per_layer) {
+            if let Err(e) = self
+                .store
+                .allocate_blocks(req, layer, self.blocks_per_layer)
+            {
                 let _ = self.store.free_request(req);
-                return Err(e).with_context(|| {
-                    format!("allocating layer {} for context '{}'", layer, name)
-                });
+                return Err(e)
+                    .with_context(|| format!("allocating layer {} for context '{}'", layer, name));
             }
         }
 
@@ -347,10 +349,7 @@ impl ContextFabric {
                         *dst += byte as u32;
                     }
                 }
-                let averaged: Vec<u8> = sums
-                    .iter()
-                    .map(|&sum| ((sum + n / 2) / n) as u8)
-                    .collect();
+                let averaged: Vec<u8> = sums.iter().map(|&sum| ((sum + n / 2) / n) as u8).collect();
                 let target = self
                     .store
                     .get_block_mut(new_req, layer, pos)
@@ -398,7 +397,13 @@ impl ContextFabric {
             bytes += data.len();
         }
         self.published += frames.len() as u64;
-        tracing::info!(name, endpoint, blocks = frames.len(), bytes, "published context");
+        tracing::info!(
+            name,
+            endpoint,
+            blocks = frames.len(),
+            bytes,
+            "published context"
+        );
         Ok(bytes)
     }
 
@@ -440,7 +445,8 @@ impl ContextFabric {
             .ok_or_else(|| anyhow!("layer/block count overflow"))?;
 
         let new_req = self.alloc_req();
-        let result = self.import_blocks(name, endpoint, new_req, layers, blocks_per_layer, expected);
+        let result =
+            self.import_blocks(name, endpoint, new_req, layers, blocks_per_layer, expected);
         if result.is_err() {
             let _ = self.store.free_request(new_req);
         }
@@ -508,7 +514,14 @@ impl ContextFabric {
                 );
             }
             block.data.copy_from_slice(&data);
-            tracing::debug!(name, publisher_req, layer, pos, bytes = data.len(), "imported KV block");
+            tracing::debug!(
+                name,
+                publisher_req,
+                layer,
+                pos,
+                bytes = data.len(),
+                "imported KV block"
+            );
         }
         Ok(())
     }
@@ -586,7 +599,9 @@ mod tests {
     }
 
     fn send_frame(stream: &mut TcpStream, frame: &[u8]) {
-        stream.write_all(&(frame.len() as u64).to_le_bytes()).unwrap();
+        stream
+            .write_all(&(frame.len() as u64).to_le_bytes())
+            .unwrap();
         stream.write_all(frame).unwrap();
         stream.flush().unwrap();
     }
@@ -620,7 +635,13 @@ mod tests {
         fill(&mut f, "src", 0, 0, 10);
         let free_before = f.store().free_count();
         let block_before = req_of(&f, "src");
-        let src_phys = f.store().tables.get(&(block_before, 0)).unwrap().get(0).unwrap();
+        let src_phys = f
+            .store()
+            .tables
+            .get(&(block_before, 0))
+            .unwrap()
+            .get(0)
+            .unwrap();
 
         f.fork("src", "fork").unwrap();
         // No new blocks allocated; the physical block is merely shared.

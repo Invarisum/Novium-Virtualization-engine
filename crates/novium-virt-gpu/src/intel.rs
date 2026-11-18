@@ -263,17 +263,13 @@ impl OpenCl {
         macro_rules! load_sym {
             ($name:expr, $ty:ty) => {{
                 let symbol: Symbol<$ty> = unsafe { lib.get($name) }.with_context(|| {
-                    format!(
-                        "OpenCL symbol {} not found",
-                        String::from_utf8_lossy($name)
-                    )
+                    format!("OpenCL symbol {} not found", String::from_utf8_lossy($name))
                 })?;
                 *symbol
             }};
         }
 
-        let get_platform_ids: FnGetPlatformIds =
-            load_sym!(b"clGetPlatformIDs", FnGetPlatformIds);
+        let get_platform_ids: FnGetPlatformIds = load_sym!(b"clGetPlatformIDs", FnGetPlatformIds);
         let get_device_ids: FnGetDeviceIds = load_sym!(b"clGetDeviceIDs", FnGetDeviceIds);
         let create_context: FnCreateContext = load_sym!(b"clCreateContext", FnCreateContext);
         let create_program_with_source: FnCreateProgramWithSource =
@@ -287,7 +283,9 @@ impl OpenCl {
             load_sym!(b"clEnqueueNDRangeKernel", FnEnqueueNdrangeKernel);
         let finish: FnFinish = load_sym!(b"clFinish", FnFinish);
         let get_program_build_info: Option<FnGetProgramBuildInfo> =
-            unsafe { lib.get(b"clGetProgramBuildInfo") }.ok().map(|s| *s);
+            unsafe { lib.get(b"clGetProgramBuildInfo") }
+                .ok()
+                .map(|s| *s);
         let release_program: FnReleaseProgram = load_sym!(b"clReleaseProgram", FnReleaseProgram);
         let release_kernel: FnReleaseKernel = load_sym!(b"clReleaseKernel", FnReleaseKernel);
         let release_command_queue: FnReleaseCommandQueue =
@@ -302,7 +300,11 @@ impl OpenCl {
         let shim_context = unsafe {
             shim_handle(
                 shim_lib,
-                &[b"nve_oneapi_cl_context", b"nve_oneapi_get_cl_context", b"nve_oneapi_cl_ctx"],
+                &[
+                    b"nve_oneapi_cl_context",
+                    b"nve_oneapi_get_cl_context",
+                    b"nve_oneapi_cl_ctx",
+                ],
                 shim_ctx,
             )
         };
@@ -316,7 +318,11 @@ impl OpenCl {
         let shim_queue = unsafe {
             shim_handle(
                 shim_lib,
-                &[b"nve_oneapi_cl_queue", b"nve_oneapi_get_cl_command_queue", b"nve_oneapi_cl_cmd_queue"],
+                &[
+                    b"nve_oneapi_cl_queue",
+                    b"nve_oneapi_get_cl_command_queue",
+                    b"nve_oneapi_cl_cmd_queue",
+                ],
                 shim_ctx,
             )
         };
@@ -336,7 +342,10 @@ impl OpenCl {
                     unsafe { get_platform_ids(n_platforms, &mut platform, ptr::null_mut()) },
                     "clGetPlatformIDs(list)",
                 )?;
-                anyhow::ensure!(!platform.is_null(), "clGetPlatformIDs returned a null platform");
+                anyhow::ensure!(
+                    !platform.is_null(),
+                    "clGetPlatformIDs returned a null platform"
+                );
 
                 let mut dev: ClDeviceId = ptr::null_mut();
                 let mut n_devices: ClUint = 0;
@@ -369,14 +378,7 @@ impl OpenCl {
 
                 let mut err = 0;
                 let ctx = unsafe {
-                    create_context(
-                        ptr::null(),
-                        1,
-                        &dev,
-                        ptr::null(),
-                        ptr::null_mut(),
-                        &mut err,
-                    )
+                    create_context(ptr::null(), 1, &dev, ptr::null(), ptr::null_mut(), &mut err)
                 };
                 anyhow::ensure!(
                     err == 0 && !ctx.is_null(),
@@ -472,8 +474,7 @@ impl OpenCl {
 
         state.kernel_rms_norm =
             unsafe { create_cl_kernel(create_kernel, state.program, "rms_norm_f32") }?;
-        state.kernel_rope =
-            unsafe { create_cl_kernel(create_kernel, state.program, "rope_f32") }?;
+        state.kernel_rope = unsafe { create_cl_kernel(create_kernel, state.program, "rope_f32") }?;
         state.kernel_silu_mul =
             unsafe { create_cl_kernel(create_kernel, state.program, "silu_mul_f32") }?;
 
@@ -515,7 +516,12 @@ impl OpenCl {
         }
     }
 
-    unsafe fn set_ptr_arg(&self, kernel: ClKernel, index: ClUint, ptr_value: *const u8) -> Result<()> {
+    unsafe fn set_ptr_arg(
+        &self,
+        kernel: ClKernel,
+        index: ClUint,
+        ptr_value: *const u8,
+    ) -> Result<()> {
         let value = ptr_value as u64;
         cl_check(
             (self.set_kernel_arg)(
@@ -635,8 +641,7 @@ unsafe impl Sync for OneApiBackend {}
 
 impl OneApiBackend {
     pub fn new(device_id: i32) -> Result<Self> {
-        let lib = unsafe { Library::new(oneapi_lib_name()) }
-            .context("oneAPI library not found")?;
+        let lib = unsafe { Library::new(oneapi_lib_name()) }.context("oneAPI library not found")?;
 
         let ctx_create: Symbol<unsafe extern "C" fn(*mut u64, i32) -> i32> =
             unsafe { lib.get(b"nve_oneapi_ctx_create") }?;
@@ -839,13 +844,7 @@ impl OneApiBackend {
         self.copy_h2d(&f32_to_bytes(&x), input)
     }
 
-    fn host_silu_mul(
-        &self,
-        gate: &DmaBuf,
-        up: &DmaBuf,
-        output: &DmaBuf,
-        len: usize,
-    ) -> Result<()> {
+    fn host_silu_mul(&self, gate: &DmaBuf, up: &DmaBuf, output: &DmaBuf, len: usize) -> Result<()> {
         let gb = len.saturating_mul(4).min(gate.len());
         let ub = len.saturating_mul(4).min(up.len());
         let mut g_bytes = vec![0u8; gb];
@@ -931,21 +930,27 @@ impl ComputeBackend for OneApiBackend {
         } else {
             b"nve_oneapi_copy_h2d"
         };
-        let copy_fn: Symbol<unsafe extern "C" fn(u64, u64, *const u8, usize) -> i32> =
-            match unsafe {
+        let copy_fn: Symbol<unsafe extern "C" fn(u64, u64, *const u8, usize) -> i32> = match unsafe {
+            self.lib
+                .get::<unsafe extern "C" fn(u64, u64, *const u8, usize) -> i32>(copy_symbol)
+        } {
+            Ok(f) => f,
+            Err(_) if device.is_shared() => unsafe {
                 self.lib
-                    .get::<unsafe extern "C" fn(u64, u64, *const u8, usize) -> i32>(copy_symbol)
-            } {
-                Ok(f) => f,
-                Err(_) if device.is_shared() => unsafe {
-                    self.lib
-                        .get::<unsafe extern "C" fn(u64, u64, *const u8, usize) -> i32>(
-                            b"nve_oneapi_copy_h2d",
-                        )
-                }?,
-                Err(e) => return Err(e.into()),
-            };
-        let result = unsafe { copy_fn(self.ctx(), device.as_ptr() as u64, host.as_ptr(), host.len()) };
+                    .get::<unsafe extern "C" fn(u64, u64, *const u8, usize) -> i32>(
+                        b"nve_oneapi_copy_h2d",
+                    )
+            }?,
+            Err(e) => return Err(e.into()),
+        };
+        let result = unsafe {
+            copy_fn(
+                self.ctx(),
+                device.as_ptr() as u64,
+                host.as_ptr(),
+                host.len(),
+            )
+        };
         if result != 0 {
             anyhow::bail!("oneAPI copy H2D failed with error {}", result);
         }
@@ -964,21 +969,27 @@ impl ComputeBackend for OneApiBackend {
         } else {
             b"nve_oneapi_copy_d2h"
         };
-        let copy_fn: Symbol<unsafe extern "C" fn(u64, *mut u8, u64, usize) -> i32> =
-            match unsafe {
+        let copy_fn: Symbol<unsafe extern "C" fn(u64, *mut u8, u64, usize) -> i32> = match unsafe {
+            self.lib
+                .get::<unsafe extern "C" fn(u64, *mut u8, u64, usize) -> i32>(copy_symbol)
+        } {
+            Ok(f) => f,
+            Err(_) if device.is_shared() => unsafe {
                 self.lib
-                    .get::<unsafe extern "C" fn(u64, *mut u8, u64, usize) -> i32>(copy_symbol)
-            } {
-                Ok(f) => f,
-                Err(_) if device.is_shared() => unsafe {
-                    self.lib
-                        .get::<unsafe extern "C" fn(u64, *mut u8, u64, usize) -> i32>(
-                            b"nve_oneapi_copy_d2h",
-                        )
-                }?,
-                Err(e) => return Err(e.into()),
-            };
-        let result = unsafe { copy_fn(self.ctx(), host.as_mut_ptr(), device.as_ptr() as u64, host.len()) };
+                    .get::<unsafe extern "C" fn(u64, *mut u8, u64, usize) -> i32>(
+                        b"nve_oneapi_copy_d2h",
+                    )
+            }?,
+            Err(e) => return Err(e.into()),
+        };
+        let result = unsafe {
+            copy_fn(
+                self.ctx(),
+                host.as_mut_ptr(),
+                device.as_ptr() as u64,
+                host.len(),
+            )
+        };
         if result != 0 {
             anyhow::bail!("oneAPI copy D2H failed with error {}", result);
         }
@@ -994,9 +1005,8 @@ impl ComputeBackend for OneApiBackend {
         b: &DmaBuf,
         c: &DmaBuf,
     ) -> Result<()> {
-        let gemm_fn: Symbol<
-            unsafe extern "C" fn(u64, i32, i32, i32, u64, u64, u64) -> i32,
-        > = unsafe { self.lib.get(b"nve_oneapi_gemm_f32") }?;
+        let gemm_fn: Symbol<unsafe extern "C" fn(u64, i32, i32, i32, u64, u64, u64) -> i32> =
+            unsafe { self.lib.get(b"nve_oneapi_gemm_f32") }?;
         let result = unsafe {
             gemm_fn(
                 self.ctx(),
@@ -1034,13 +1044,7 @@ impl ComputeBackend for OneApiBackend {
         }
     }
 
-    fn rope_f32(
-        &self,
-        input: &DmaBuf,
-        pos: usize,
-        head_dim: usize,
-        theta: f32,
-    ) -> Result<()> {
+    fn rope_f32(&self, input: &DmaBuf, pos: usize, head_dim: usize, theta: f32) -> Result<()> {
         match self.try_rope_f32_device(input, pos, head_dim, theta) {
             Ok(()) => Ok(()),
             Err(e) => {
@@ -1053,13 +1057,7 @@ impl ComputeBackend for OneApiBackend {
         }
     }
 
-    fn silu_mul_f32(
-        &self,
-        gate: &DmaBuf,
-        up: &DmaBuf,
-        output: &DmaBuf,
-        len: usize,
-    ) -> Result<()> {
+    fn silu_mul_f32(&self, gate: &DmaBuf, up: &DmaBuf, output: &DmaBuf, len: usize) -> Result<()> {
         match self.try_silu_mul_f32_device(gate, up, output, len) {
             Ok(()) => Ok(()),
             Err(e) => {
@@ -1086,7 +1084,11 @@ impl ComputeBackend for OneApiBackend {
 // ---- pure host-compute helpers (no GPU required, directly testable) --------
 
 fn rms_norm_host_compute(x: &mut [f32], w: &[f32], eps: f32) {
-    let dim = if w.is_empty() { x.len() } else { w.len().min(x.len()) };
+    let dim = if w.is_empty() {
+        x.len()
+    } else {
+        w.len().min(x.len())
+    };
     if dim == 0 {
         return;
     }

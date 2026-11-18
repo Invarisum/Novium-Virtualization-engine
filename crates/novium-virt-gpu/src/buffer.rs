@@ -22,7 +22,10 @@ pub enum DmaMemKind {
 impl DmaMemKind {
     /// Whether this allocation lives in memory shared with the host CPU.
     pub fn is_shared(self) -> bool {
-        matches!(self, Self::CudaManaged | Self::HipManaged | Self::OneApiShared)
+        matches!(
+            self,
+            Self::CudaManaged | Self::HipManaged | Self::OneApiShared
+        )
     }
 }
 
@@ -52,7 +55,13 @@ impl DmaBuf {
         kind: DmaMemKind,
         owner_ctx: u64,
     ) -> Self {
-        Self { ptr, len, device_id, kind, owner_ctx }
+        Self {
+            ptr,
+            len,
+            device_id,
+            kind,
+            owner_ctx,
+        }
     }
 
     /// CUDA unified/managed memory (host and device share one pointer).
@@ -142,8 +151,7 @@ impl Drop for DmaBuf {
                         // Only SVM-specific symbols are tried: calling a
                         // device-free entry point with an SVM pointer (or with
                         // a guessed ABI) would be unsafe.
-                        let symbols: [&[u8]; 2] =
-                            [b"nve_oneapi_svm_free", b"nve_oneapi_free_svm"];
+                        let symbols: [&[u8]; 2] = [b"nve_oneapi_svm_free", b"nve_oneapi_free_svm"];
                         for symbol in symbols {
                             if let Ok(free) =
                                 lib.get::<unsafe extern "C" fn(u64, u64) -> i32>(symbol)
@@ -152,7 +160,9 @@ impl Drop for DmaBuf {
                                 return;
                             }
                         }
-                        tracing::warn!("oneAPI SVM free symbol not exported; shared buffer not freed");
+                        tracing::warn!(
+                            "oneAPI SVM free symbol not exported; shared buffer not freed"
+                        );
                     }
                 }
             }
@@ -180,18 +190,30 @@ fn cuda_lib_name() -> &'static str {
 }
 
 #[cfg(target_os = "windows")]
-fn hip_lib_name() -> &'static str { "amdhip64.dll" }
+fn hip_lib_name() -> &'static str {
+    "amdhip64.dll"
+}
 #[cfg(target_os = "linux")]
-fn hip_lib_name() -> &'static str { "libamdhip64.so.6" }
+fn hip_lib_name() -> &'static str {
+    "libamdhip64.so.6"
+}
 #[cfg(target_os = "macos")]
-fn hip_lib_name() -> &'static str { "libamdhip64.dylib" }
+fn hip_lib_name() -> &'static str {
+    "libamdhip64.dylib"
+}
 #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
-fn hip_lib_name() -> &'static str { "libamdhip64.so" }
+fn hip_lib_name() -> &'static str {
+    "libamdhip64.so"
+}
 
 #[cfg(target_os = "windows")]
-fn oneapi_lib_name() -> &'static str { "novium_oneapi.dll" }
+fn oneapi_lib_name() -> &'static str {
+    "novium_oneapi.dll"
+}
 #[cfg(not(target_os = "windows"))]
-fn oneapi_lib_name() -> &'static str { "libnovium_oneapi.so" }
+fn oneapi_lib_name() -> &'static str {
+    "libnovium_oneapi.so"
+}
 
 #[cfg(test)]
 mod tests {

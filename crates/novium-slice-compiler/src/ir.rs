@@ -34,9 +34,7 @@ impl PhaseDecl {
         match key.as_str() {
             "max_flops" | "flops" | "compute" => Affinity::MaxFlops,
             "min_latency" | "minlatency" | "latency" => Affinity::MinLatency,
-            "max_mem_bw" | "mem_bw" | "membw" | "bandwidth" | "max_bandwidth" => {
-                Affinity::MaxMemBw
-            }
+            "max_mem_bw" | "mem_bw" | "membw" | "bandwidth" | "max_bandwidth" => Affinity::MaxMemBw,
             _ => Affinity::Any,
         }
     }
@@ -120,11 +118,7 @@ impl WorkloadDecl {
         let mut phases = Vec::with_capacity(phase_names.len());
         for phase_name in &phase_names {
             let table = find_table(&doc.tables, phase_name).ok_or_else(|| {
-                anyhow!(
-                    "missing table [{}] for phase '{}'",
-                    phase_name,
-                    phase_name
-                )
+                anyhow!("missing table [{}] for phase '{}'", phase_name, phase_name)
             })?;
             phases.push(parse_phase(phase_name, table)?);
         }
@@ -195,10 +189,18 @@ fn parse_document(text: &str) -> Result<RawDocument> {
         }
 
         let (key, value) = split_key_value(line).ok_or_else(|| {
-            anyhow!("line {}: expected `key = value`, got {:?}", line_no + 1, line)
+            anyhow!(
+                "line {}: expected `key = value`, got {:?}",
+                line_no + 1,
+                line
+            )
         })?;
         let table = current.ok_or_else(|| {
-            anyhow!("line {}: key `{}` appears before any table", line_no + 1, key)
+            anyhow!(
+                "line {}: key `{}` appears before any table",
+                line_no + 1,
+                key
+            )
         })?;
 
         if key == "phases" {
@@ -316,9 +318,7 @@ fn find_table<'a>(
 ) -> Option<&'a [(String, String)]> {
     tables
         .iter()
-        .find(|(header, _)| {
-            header == name || header.strip_prefix("phase.") == Some(name)
-        })
+        .find(|(header, _)| header == name || header.strip_prefix("phase.") == Some(name))
         .map(|(_, entries)| entries.as_slice())
 }
 
@@ -332,37 +332,40 @@ fn get<'a>(entries: &'a [(String, String)], key: &str) -> Option<&'a str> {
 
 fn parse_phase(name: &str, entries: &[(String, String)]) -> Result<PhaseDecl> {
     let flops = match get(entries, "flops") {
-        Some(value) => parse_f64(value)
-            .with_context(|| format!("phase '{}': invalid flops", name))?,
+        Some(value) => {
+            parse_f64(value).with_context(|| format!("phase '{}': invalid flops", name))?
+        }
         None => bail!("phase '{}' is missing `flops`", name),
     };
 
     let bytes = if let Some(mib) = get(entries, "bytes_mib") {
-        let mib = parse_f64(mib)
-            .with_context(|| format!("phase '{}': invalid bytes_mib", name))?;
+        let mib = parse_f64(mib).with_context(|| format!("phase '{}': invalid bytes_mib", name))?;
         (mib * 1024.0 * 1024.0).round().max(0.0) as u64
     } else if let Some(raw) = get(entries, "bytes") {
-        let raw = parse_f64(raw)
-            .with_context(|| format!("phase '{}': invalid bytes", name))?;
+        let raw = parse_f64(raw).with_context(|| format!("phase '{}': invalid bytes", name))?;
         raw.round().max(0.0) as u64
     } else {
         bail!("phase '{}' is missing `bytes_mib` (or `bytes`)", name)
     };
 
-    let affinity = get(entries, "affinity").map(unquote).unwrap_or_else(|| "any".into());
+    let affinity = get(entries, "affinity")
+        .map(unquote)
+        .unwrap_or_else(|| "any".into());
     let deadline_ms = match get(entries, "deadline_ms") {
         Some(value) => Some(
-            parse_f64(value)
-                .with_context(|| format!("phase '{}': invalid deadline_ms", name))?,
+            parse_f64(value).with_context(|| format!("phase '{}': invalid deadline_ms", name))?,
         ),
         None => None,
     };
     let splittable = match get(entries, "splittable") {
-        Some(value) => parse_bool(value)
-            .with_context(|| format!("phase '{}': invalid splittable", name))?,
+        Some(value) => {
+            parse_bool(value).with_context(|| format!("phase '{}': invalid splittable", name))?
+        }
         None => false,
     };
-    let preferred_arch = get(entries, "preferred_arch").map(unquote).unwrap_or_default();
+    let preferred_arch = get(entries, "preferred_arch")
+        .map(unquote)
+        .unwrap_or_default();
 
     Ok(PhaseDecl {
         name: name.to_string(),

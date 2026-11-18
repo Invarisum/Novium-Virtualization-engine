@@ -56,6 +56,11 @@ pub struct VerbsDevice {
     qp: *mut c_void,
 }
 
+// The handles are immutable opaque pointers owned by the device; the real
+// verbs backend will guard mutations internally. Safe to share by reference.
+unsafe impl Send for VerbsDevice {}
+unsafe impl Sync for VerbsDevice {}
+
 impl VerbsDevice {
     /// Open the first available IB device.
     /// On Linux this dynamically loads `libibverbs`; on other platforms it
@@ -638,7 +643,11 @@ pub mod collectives {
         }
         let size = sum.len() / n;
         let start = rank * size;
-        let end = if rank + 1 == n { sum.len() } else { start + size };
+        let end = if rank + 1 == n {
+            sum.len()
+        } else {
+            start + size
+        };
         sum[start..end].to_vec()
     }
 
@@ -688,7 +697,9 @@ pub mod collectives {
 
         /// Build the request/reply handler to pass to
         /// [`serve_tcp`](crate::serve_tcp).
-        pub fn handler(state: Arc<Self>) -> impl Fn(Vec<u8>) -> Result<Vec<u8>> + Send + Sync + 'static {
+        pub fn handler(
+            state: Arc<Self>,
+        ) -> impl Fn(Vec<u8>) -> Result<Vec<u8>> + Send + Sync + 'static {
             move |frame: Vec<u8>| -> Result<Vec<u8>> {
                 let (op, sender, values) = decode_frame(&frame)?;
                 let rank = sender as usize;
@@ -753,9 +764,7 @@ pub mod collectives {
                             inner.arrived_count += 1;
                             state.cv.notify_all();
                         }
-                        let inner = wait_for(&state.cv, inner, |i| {
-                            i.arrived_count == state.n
-                        })?;
+                        let inner = wait_for(&state.cv, inner, |i| i.arrived_count == state.n)?;
                         drop(inner);
                         Ok(encode_frame(OP_ACK, 0, &[]))
                     }
@@ -835,12 +844,7 @@ pub mod collectives {
     /// Broadcast `data` from `root` to every rank. Non-root ranks ignore their
     /// own `data` argument. All ranks return an identical copy of the root's
     /// vector.
-    pub fn broadcast(
-        peers: &[String],
-        rank: usize,
-        root: usize,
-        data: &[f32],
-    ) -> Result<Vec<f32>> {
+    pub fn broadcast(peers: &[String], rank: usize, root: usize, data: &[f32]) -> Result<Vec<f32>> {
         let _ = coordinator(peers, rank)?;
         if root >= peers.len() {
             anyhow::bail!("root {} out of range for {} peers", root, peers.len());
@@ -926,11 +930,7 @@ pub mod collectives {
 
         #[test]
         fn test_all_gather_three_ranks() {
-            let locals: Vec<Vec<f32>> = vec![
-                vec![1.0, 2.0],
-                vec![3.0, 4.0, 5.0],
-                vec![6.0],
-            ];
+            let locals: Vec<Vec<f32>> = vec![vec![1.0, 2.0], vec![3.0, 4.0, 5.0], vec![6.0]];
             let results: Vec<Vec<f32>> = run_all(3, move |peers, rank| {
                 all_gather(&peers, rank, &locals[rank]).unwrap()
             });
@@ -946,7 +946,11 @@ pub mod collectives {
             let expected = payload.clone();
             let results: Vec<Vec<f32>> = run_all(3, move |peers, rank| {
                 // Root is rank 1; other ranks pass irrelevant local data.
-                let local = if rank == 1 { payload.clone() } else { vec![-1.0] };
+                let local = if rank == 1 {
+                    payload.clone()
+                } else {
+                    vec![-1.0]
+                };
                 broadcast(&peers, rank, 1, &local).unwrap()
             });
             for got in results {
@@ -1169,7 +1173,10 @@ mod tests {
         let tcp = RdmaTransport::Tcp {
             endpoint: addr.clone(),
         };
-        assert_eq!(tcp.transfer_blocks("src", &addr, &blocks).unwrap(), expected);
+        assert_eq!(
+            tcp.transfer_blocks("src", &addr, &blocks).unwrap(),
+            expected
+        );
 
         // Verbs transport falls back to TCP (stub backend).
         let verbs = RdmaTransport::Verbs(VerbsDevice::open_first().unwrap());

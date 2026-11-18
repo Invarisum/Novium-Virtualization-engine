@@ -153,8 +153,7 @@ pub fn plan_migration(
         if !link_bw.is_finite() || link_bw <= 0.0 {
             continue;
         }
-        let copy_ms = req_bytes as f64 / (link_bw * 1e6) * 1e3
-            + device.latency_us.max(0.0) / 1e3;
+        let copy_ms = req_bytes as f64 / (link_bw * 1e6) * 1e3 + device.latency_us.max(0.0) / 1e3;
         let gain_ms = source_ms - dest_ms - copy_ms;
         if !gain_ms.is_finite() || gain_ms <= 0.0 {
             continue;
@@ -289,14 +288,22 @@ mod tests {
     }
 
     fn devices() -> Vec<DeviceSpec> {
-        vec![dev("cuda:0", 32.0), dev("cuda:1", 32.0), dev("cuda:2", 32.0)]
+        vec![
+            dev("cuda:0", 32.0),
+            dev("cuda:1", 32.0),
+            dev("cuda:2", 32.0),
+        ]
     }
 
     #[test]
     fn hot_device_triggers_cool_target() {
         let p = MigrationPolicy::default();
         let d = devices();
-        let r = vec![reading("cuda:0", 82.0, false), reading("cuda:1", 68.0, false), reading("cuda:2", 45.0, false)];
+        let r = vec![
+            reading("cuda:0", 82.0, false),
+            reading("cuda:1", 68.0, false),
+            reading("cuda:2", 45.0, false),
+        ];
         let plan = plan_migration(&d, &r, 0, 64 << 20, &p).expect("plan expected");
         assert_eq!(plan.from, 0);
         assert_eq!(plan.to, 2);
@@ -307,7 +314,11 @@ mod tests {
     fn no_migration_when_all_cool() {
         let p = MigrationPolicy::default();
         let d = devices();
-        let r = vec![reading("cuda:0", 50.0, false), reading("cuda:1", 40.0, false), reading("cuda:2", 30.0, false)];
+        let r = vec![
+            reading("cuda:0", 50.0, false),
+            reading("cuda:1", 40.0, false),
+            reading("cuda:2", 30.0, false),
+        ];
         assert!(plan_migration(&d, &r, 0, 64 << 20, &p).is_none());
     }
 
@@ -328,7 +339,10 @@ mod tests {
     fn bandwidth_rejection() {
         let p = MigrationPolicy::default();
         let d = vec![dev("cuda:0", 32.0), dev("cuda:1", 4.0)];
-        let r = vec![reading("cuda:0", 80.0, false), reading("cuda:1", 40.0, false)];
+        let r = vec![
+            reading("cuda:0", 80.0, false),
+            reading("cuda:1", 40.0, false),
+        ];
         assert!(plan_migration(&d, &r, 0, 64 << 20, &p).is_none());
     }
 
@@ -352,7 +366,10 @@ mod tests {
     fn expected_gain_is_positive_and_log_records() {
         let p = MigrationPolicy::default();
         let d = devices();
-        let r = vec![reading("cuda:0", 82.0, false), reading("cuda:1", 35.0, false)];
+        let r = vec![
+            reading("cuda:0", 82.0, false),
+            reading("cuda:1", 35.0, false),
+        ];
         let plan = plan_migration(&d, &r, 0, 32 << 20, &p).expect("plan expected");
         assert!(plan.expected_gain_ms > 0.0);
         assert!(plan.reason.contains("thermal"));
