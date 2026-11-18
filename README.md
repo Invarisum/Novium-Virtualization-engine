@@ -164,6 +164,13 @@ and can shard work when no single member fits. Tensor parallelism is one
 mechanism *inside* a fusion plan, not the feature itself. Use `nve fuse` to
 inspect the plan, or `Runtime::fuse_devices` / `InferenceEngine::enable_device_fusion`.
 
+`novium-transport` supplies the physical links underneath fusion: Ethernet,
+USB-C, USB, Thunderbolt, Wi-Fi, QSFP, RDMA and loopback profiles, with framed
+TCP transfer for IP-capable links (`NVE_LINKS=ethernet=host:port,10,50;...`).
+The weight router inside Device Fusion chooses ComputeLocal / FetchRemote /
+ShardAcross / StageInRam / Replicate / OffloadToDisk using member specs and
+link transfer time — `nve fuse` prints both the link list and weight routes.
+
 ### Custom scheduling and fusion
 
 - **Prefill/decode overlap**: `plan_iteration` allocates each tick to decode

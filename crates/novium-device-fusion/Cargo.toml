@@ -8,6 +8,7 @@ repository.workspace = true
 
 [dependencies]
 novium-virt-core.workspace = true
+novium-transport.workspace = true
 anyhow.workspace = true
 serde.workspace = true
 tracing.workspace = true

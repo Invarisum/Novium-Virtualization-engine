@@ -33,5 +33,8 @@ pub mod session;
 mod tests;
 
 pub use device::{FusionMember, FusionPolicy, FusionRole, FUSED_DEVICE_ID};
-pub use planner::{plan, FusionPlan, Placement};
-pub use session::{fused_from_mesh, FusionSession, FusionStats};
+pub use planner::{
+    plan, route_all, route_all_transport, route_weight, route_weight_transport, FusionPlan,
+    LinkEndpoint, LinkKind, LinkProfile, Placement, RouteAction, WeightRequest, WeightRoute,
+};
+pub use session::{fused_from_mesh, FusionSession, FusionStats, RouterState, RouterStats};

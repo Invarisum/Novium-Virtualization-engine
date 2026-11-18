@@ -536,6 +536,7 @@ name = "novium-device-fusion"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "novium-transport",
  "novium-virt-core",
  "serde",
  "tracing",
@@ -574,6 +575,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "novium-transport"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "serde",
+ "tracing",
+]
+
+[[package]]
 name = "novium-virt-build-info"
 version = "0.1.0"
 dependencies = [
@@ -587,6 +597,7 @@ dependencies = [
  "anyhow",
  "novium-device-fusion",
  "novium-slice-compiler",
+ "novium-transport",
  "novium-virt-build-info",
  "novium-virt-core",
  "novium-virt-gpu",

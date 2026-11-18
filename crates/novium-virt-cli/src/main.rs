@@ -171,7 +171,7 @@ async fn main() -> Result<()> {
             };
             let tokens: usize = arg(&args, "--tokens", "4096").parse()?;
             let kv_mib: u64 = arg(&args, "--kv-mib", "1024").parse()?;
-            let session = novium_device_fusion::fused_from_mesh(
+            let mut session = novium_device_fusion::fused_from_mesh(
                 &demo_mesh(),
                 policy,
                 tokens,
@@ -189,6 +189,33 @@ async fn main() -> Result<()> {
                 );
             }
             println!("stats: {:?}", session.stats());
+
+            let manager = novium_transport::TransportManager::from_env();
+            for link in manager.links() {
+                println!(
+                    "  link {:8} {:24} {:.1} Gbps {:.0} us {}",
+                    link.profile.kind,
+                    link.profile.name,
+                    link.profile.bandwidth_gbps,
+                    link.profile.latency_us,
+                    link.addr
+                );
+            }
+            let req = novium_device_fusion::WeightRequest {
+                tensor_name: "blk.0.attn_q.weight".into(),
+                bytes: 64 << 20,
+                compute_flops: 2e9,
+                quant_bits: 8,
+                reusable: true,
+            };
+            let routes = session.route_weights_transport(&[req], manager.links())?;
+            for r in routes {
+                println!(
+                    "  route {:18} -> {:12} via {:?} {:.2} ms ({})",
+                    r.tensor, r.target_member_id, r.link_kind, r.estimated_ms, r.reason
+                );
+            }
+            println!("router: {:?}", session.router_stats());
         }
         "info" => {
             println!("{}", novium_virt_build_info::display());

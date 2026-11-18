@@ -228,3 +228,240 @@ fn fused_from_mesh_builds_a_session() {
         "cuda0"
     );
 }
+
+// ---------------------------------------------------------------------------
+// Link-aware weight router
+// ---------------------------------------------------------------------------
+
+fn link(kind: LinkKind, name: &str, gbps: f64, latency_us: f64) -> LinkEndpoint {
+    LinkEndpoint {
+        profile: LinkProfile {
+            kind,
+            name: name.to_string(),
+            bandwidth_gbps: gbps,
+            latency_us,
+            mtu: 4096,
+            reliable: true,
+            ip_based: matches!(
+                kind,
+                LinkKind::Ethernet | LinkKind::Infiniband | LinkKind::Rdma
+            ),
+        },
+        addr: format!("{name}:0"),
+    }
+}
+
+fn weight(name: &str, gib_bytes: u64, flops: f64, reusable: bool) -> WeightRequest {
+    WeightRequest {
+        tensor_name: name.to_string(),
+        bytes: gib_bytes * GIB,
+        compute_flops: flops,
+        quant_bits: 16,
+        reusable,
+    }
+}
+
+#[test]
+fn route_compute_local_uses_fastest_member() {
+    let route = route_weight(
+        &weight("w0", 2, 1e12, false),
+        &trio(),
+        &[],
+        FusionPolicy::Balanced,
+    )
+    .unwrap();
+
+    assert_eq!(route.tensor, "w0");
+    assert_eq!(route.action, RouteAction::ComputeLocal);
+    assert_eq!(route.target_member_id, "cuda0");
+    assert_eq!(route.link_kind, None);
+    assert!(route.estimated_ms > 0.0);
+    assert!(route.reason.contains("compute local"));
+}
+
+#[test]
+fn fast_link_changes_the_target() {
+    // Two identical members; only the per-index link speed differs.
+    let members = vec![
+        member("a", Arch::CudaGpu, 10.0, 100.0, 16, 2.0, false, false),
+        member("b", Arch::CudaGpu, 10.0, 100.0, 16, 2.0, false, false),
+    ];
+    let req = weight("w0", 8, 1e12, false);
+    let slow = link(LinkKind::Pcie, "slow", 1.0, 10.0);
+    let fast = link(LinkKind::Nvlink, "fast", 1000.0, 1.0);
+
+    let route = route_weight(
+        &req,
+        &members,
+        &[slow.clone(), fast.clone()],
+        FusionPolicy::Balanced,
+    )
+    .unwrap();
+    assert_eq!(route.action, RouteAction::ComputeLocal);
+    assert_eq!(route.target_member_id, "b");
+    assert_eq!(route.link_kind, Some(LinkKind::Nvlink));
+
+    let route = route_weight(&req, &members, &[fast, slow], FusionPolicy::Balanced).unwrap();
+    assert_eq!(route.target_member_id, "a");
+    assert_eq!(route.link_kind, Some(LinkKind::Nvlink));
+}
+
+#[test]
+fn route_fetch_remote_splits_storage_and_compute() {
+    let members = vec![
+        member("ram0", Arch::X86_64, 0.0, 40.0, 64, 4.0, true, false),
+        member("gpu0", Arch::CudaGpu, 120.0, 900.0, 1, 8.0, false, false),
+    ];
+    let route = route_weight(
+        &weight("w0", 2, 1e12, false),
+        &members,
+        &[],
+        FusionPolicy::Balanced,
+    )
+    .unwrap();
+
+    assert_eq!(route.action, RouteAction::FetchRemote);
+    assert_eq!(route.target_member_id, "gpu0");
+    assert!(route.reason.contains("ram0"));
+}
+
+#[test]
+fn route_shard_across_tensor_parallel_members() {
+    let members = vec![
+        member(
+            "igpu-a",
+            Arch::IntegratedGpu,
+            50.0,
+            100.0,
+            8,
+            1.5,
+            true,
+            true,
+        ),
+        member(
+            "igpu-b",
+            Arch::IntegratedGpu,
+            50.0,
+            100.0,
+            8,
+            1.5,
+            true,
+            true,
+        ),
+    ];
+    let route = route_weight(
+        &weight("w0", 12, 1e12, false),
+        &members,
+        &[],
+        FusionPolicy::Balanced,
+    )
+    .unwrap();
+
+    assert_eq!(route.action, RouteAction::ShardAcross);
+    assert_eq!(route.target_member_id, "igpu-a"); // deterministic id tie-break
+    assert!(route.reason.contains("tensor-parallel"));
+}
+
+#[test]
+fn route_replicate_for_reusable_weight_on_cheap_link() {
+    let members = vec![
+        member("cpu0", Arch::X86_64, 2.0, 40.0, 8, 4.0, true, false),
+        member("cpu1", Arch::X86_64, 2.0, 40.0, 8, 4.0, true, false),
+    ];
+    let links = vec![link(LinkKind::Nvlink, "nv0", 200.0, 1.0)];
+    let route = route_weight(
+        &weight("w0", 10, 1e12, true),
+        &members,
+        &links,
+        FusionPolicy::Balanced,
+    )
+    .unwrap();
+
+    assert_eq!(route.action, RouteAction::Replicate);
+    assert!(route.reason.contains("reusable"));
+    assert_eq!(route.link_kind, Some(LinkKind::Nvlink));
+}
+
+#[test]
+fn route_stage_in_ram_without_cheap_link() {
+    let members = vec![
+        member("cpu0", Arch::X86_64, 2.0, 40.0, 8, 4.0, true, false),
+        member("cpu1", Arch::X86_64, 2.0, 40.0, 8, 4.0, true, false),
+    ];
+    let links = vec![link(LinkKind::Ethernet, "eth0", 10.0, 50.0)];
+    let route = route_weight(
+        &weight("w0", 10, 1e12, true),
+        &members,
+        &links,
+        FusionPolicy::Balanced,
+    )
+    .unwrap();
+
+    assert_eq!(route.action, RouteAction::StageInRam);
+    assert!(route.reason.contains("host RAM"));
+}
+
+#[test]
+fn route_offload_to_disk_when_no_ram_fits() {
+    let members = vec![
+        member("cpu0", Arch::X86_64, 2.0, 40.0, 8, 4.0, true, false),
+        member("cpu1", Arch::X86_64, 2.0, 40.0, 8, 4.0, true, false),
+    ];
+    let route = route_weight(
+        &weight("w0", 100, 1e12, false),
+        &members,
+        &[],
+        FusionPolicy::Balanced,
+    )
+    .unwrap();
+
+    assert_eq!(route.action, RouteAction::OffloadToDisk);
+    assert!(route.estimated_ms > 0.0);
+    assert!(route.reason.contains("offload to disk"));
+}
+
+#[test]
+fn route_all_is_deterministic() {
+    let members = trio();
+    let links = vec![
+        link(LinkKind::Pcie, "pcie0", 32.0, 5.0),
+        link(LinkKind::Pcie, "pcie1", 16.0, 6.0),
+        link(LinkKind::Ethernet, "eth0", 25.0, 20.0),
+    ];
+    let reqs = vec![
+        weight("a", 2, 1e12, false),
+        weight("b", 40, 1e12, false),
+        weight("c", 10, 5e12, true),
+    ];
+
+    let first = route_all(&reqs, &members, &links, FusionPolicy::Balanced).unwrap();
+    let second = route_all(&reqs, &members, &links, FusionPolicy::Balanced).unwrap();
+    assert_eq!(first, second);
+    assert_eq!(
+        first.iter().map(|r| r.tensor.as_str()).collect::<Vec<_>>(),
+        vec!["a", "b", "c"]
+    );
+}
+
+#[test]
+fn session_routing_and_transfer_stats() {
+    let mut session = FusionSession::new(trio(), FusionPolicy::Balanced, 128, 2 * GIB).unwrap();
+    let reqs = vec![
+        weight("small", 2, 1e12, false),
+        weight("huge", 100, 1e12, false),
+    ];
+
+    {
+        let routes = session.route_weights(&reqs, &[]).unwrap();
+        assert_eq!(routes.len(), 2);
+        assert_eq!(routes[0].action, RouteAction::ComputeLocal);
+        assert_eq!(routes[1].action, RouteAction::OffloadToDisk);
+    }
+
+    session.note_transfer(reqs[0].bytes);
+    session.note_transfer(reqs[1].bytes);
+    let stats = session.router_stats();
+    assert_eq!(stats.routes, 2);
+    assert_eq!(stats.transfers, 102 * GIB);
+    assert!(session.plan.describe().contains("weight_routes: 2"));
+}
