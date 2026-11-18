@@ -92,6 +92,15 @@ pub struct ClusterSession {
 }
 
 impl ClusterSession {
+    /// Build a session without mounting a server. Useful for tests or for ranks
+    /// that share an externally managed collective coordinator.
+    pub fn without_server(config: ClusterConfig) -> Self {
+        Self {
+            config,
+            _server: None,
+        }
+    }
+
     /// Mount a collective handler on `config.endpoint` and return the session.
     ///
     /// When there are zero or one peers there is nobody to exchange messages

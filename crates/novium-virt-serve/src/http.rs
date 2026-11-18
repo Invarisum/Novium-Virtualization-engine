@@ -20,9 +20,11 @@ use tokio::time::timeout;
 
 use crate::limits::validate_request;
 use crate::{
-    build_prompt_with_tools, next_request_id, ApiError, AppState, ChatCompletionRequest,
-    ChatMessageResponse, Choice, CompletionRequest, CompletionResponse, EmbeddingData,
-    EmbeddingRequest, EmbeddingResponse, EmbeddingUsage, GenParams, Metrics, ModelInfo, ModelList,
+    build_prompt, build_prompt_with_tools, extract_tool_calls, next_request_id, tool_prompt,
+    ApiError, AppState, ChatCompletionRequest, ChatMessageResponse, Choice, CompletionRequest,
+    CompletionResponse, EmbeddingData, EmbeddingRequest, EmbeddingResponse, EmbeddingUsage,
+    GenParams, MessagesContent, MessagesRequest, MessagesResponse, MessagesUsage, Metrics,
+    ModelInfo, ModelList, ReasoningParser, RerankRequest, RerankResponse, RerankResult,
     ServerLimits, StreamEvent, Usage,
 };
 
@@ -303,18 +305,29 @@ async fn dispatch(request: &Request, state: &Arc<AppState>, peer: &SocketAddr) -
                 object: "model",
                 created: now_secs(),
                 owned_by: "novium".into(),
+                permission: vec![],
             };
-            match serde_json::to_value(ModelList {
+            let build = serde_json::to_value(novium_virt_build_info::BUILD_INFO)
+                .unwrap_or_else(|_| json!({ "version": "unknown" }));
+            let built_list = serde_json::to_value(ModelList {
                 object: "list",
                 data: vec![model],
-            }) {
-                Ok(value) => Response::json(200, value),
+                build: build.clone(),
+            });
+            match built_list {
+                Ok(mut value) => {
+                    // Alias for clients that look for `build_info` by name.
+                    value["build_info"] = build;
+                    Response::json(200, value)
+                }
                 Err(err) => error(500, format!("serialization failed: {err}")),
             }
         }
         ("POST", "/v1/completions") => handle_completions(request, state, false).await,
         ("POST", "/v1/chat/completions") => handle_completions(request, state, true).await,
+        ("POST", "/v1/messages") => handle_messages(request, state).await,
         ("POST", "/v1/embeddings") => handle_embeddings(request, state),
+        ("POST", "/v1/rerank") => handle_rerank(request, state),
         ("GET", "/metrics") => Response::text(200, state.metrics.render()),
         (_, path) if is_known_path(path) => error(405, "method not allowed"),
         _ => error(404, "not found"),
@@ -331,7 +344,9 @@ fn is_known_path(path: &str) -> bool {
             | "/v1/models"
             | "/v1/completions"
             | "/v1/chat/completions"
+            | "/v1/messages"
             | "/v1/embeddings"
+            | "/v1/rerank"
             | "/metrics"
     )
 }
@@ -454,6 +469,201 @@ fn handle_embeddings(request: &Request, state: &Arc<AppState>) -> Response {
     }
 }
 
+/// Anthropic-style `POST /v1/messages`. Uses the same generator as the OpenAI
+/// endpoints and returns a buffered `message` object.
+async fn handle_messages(request: &Request, state: &Arc<AppState>) -> Response {
+    let parsed: MessagesRequest = match serde_json::from_slice(&request.body) {
+        Ok(parsed) => parsed,
+        Err(err) => return error(400, format!("invalid request: {err}")),
+    };
+    if parsed.messages.is_empty() {
+        return error(400, "messages must not be empty");
+    }
+
+    let model = parsed
+        .model
+        .clone()
+        .unwrap_or_else(|| state.generator.model_name().to_string());
+
+    let mut chat_messages = Vec::with_capacity(parsed.messages.len() + 1);
+    let system = parsed.system_text();
+    if !system.is_empty() {
+        chat_messages.push(crate::ChatMessage {
+            role: "system".into(),
+            content: system,
+        });
+    }
+    for message in &parsed.messages {
+        chat_messages.push(crate::ChatMessage {
+            role: message.role.clone(),
+            content: message.text(),
+        });
+    }
+
+    let mut prompt = build_prompt(&chat_messages, &model);
+    if let Some(tools) = parsed.tools.as_ref() {
+        let block = tool_prompt(tools);
+        if !block.is_empty() {
+            prompt.push('\n');
+            prompt.push_str(&block);
+        }
+    }
+    if let Some(response) = apply_limits(&prompt, parsed.max_tokens, &state.limits) {
+        return response;
+    }
+
+    let started = Instant::now();
+    let params = parsed.into_gen_params();
+    let mut receiver = match state.generator.generate_stream(prompt.clone(), params) {
+        Ok(receiver) => receiver,
+        Err(err) => return error(500, format!("generation failed: {err}")),
+    };
+
+    let mut text = String::new();
+    let mut tokens = 0usize;
+    let mut first = true;
+    while let Some(event) = receiver.recv().await {
+        if first {
+            state
+                .metrics
+                .observe_ttft(started.elapsed().as_millis() as u64);
+            first = false;
+        }
+        text.push_str(&event.text);
+        tokens += event.tokens;
+        if event.finish {
+            break;
+        }
+    }
+    state
+        .metrics
+        .tokens
+        .fetch_add(tokens as u64, Ordering::Relaxed);
+    if tokens == 0 {
+        tokens = estimate_tokens(&text);
+    }
+
+    let (_, answer) = ReasoningParser::new("think").split(&text);
+    let answer = if answer.is_empty() {
+        crate::strip_tags(&text)
+    } else {
+        answer
+    };
+    let counter = state.next_id.fetch_add(1, Ordering::Relaxed);
+    let response = MessagesResponse {
+        id: format!("msg-{counter}"),
+        kind: "message",
+        role: "assistant",
+        content: vec![MessagesContent {
+            kind: "text",
+            text: answer,
+        }],
+        model,
+        stop_reason: "end_turn",
+        usage: MessagesUsage {
+            input_tokens: estimate_tokens(&prompt),
+            output_tokens: tokens,
+        },
+    };
+    match serde_json::to_value(response) {
+        Ok(value) => Response::json(200, value),
+        Err(err) => error(500, format!("serialization failed: {err}")),
+    }
+}
+
+/// Cohere-style `POST /v1/rerank`. Reuses [`crate::TextGenerator::embed`] to
+/// embed the query and documents, then sorts by cosine similarity.
+fn handle_rerank(request: &Request, state: &Arc<AppState>) -> Response {
+    let parsed: RerankRequest = match serde_json::from_slice(&request.body) {
+        Ok(parsed) => parsed,
+        Err(err) => return error(400, format!("invalid request: {err}")),
+    };
+    if parsed.query.trim().is_empty() {
+        return error(400, "query must not be empty");
+    }
+    if parsed.documents.is_empty() {
+        return error(400, "documents must not be empty");
+    }
+    if parsed.documents.len() > state.limits.max_batch {
+        return error(
+            400,
+            format!(
+                "rerank batch of {} exceeds the limit of {}",
+                parsed.documents.len(),
+                state.limits.max_batch
+            ),
+        );
+    }
+
+    let count = parsed.documents.len() + 1;
+    let mut texts = Vec::with_capacity(count);
+    texts.push(parsed.query.clone());
+    texts.extend(parsed.documents.iter().cloned());
+
+    let embeddings = match state.generator.embed(texts) {
+        Ok(embeddings) => embeddings,
+        // The default `embed` implementation is the "unsupported" signal.
+        Err(err) => return error(501, format!("rerank unavailable: {err}")),
+    };
+    if embeddings.len() != count {
+        return error(
+            500,
+            format!(
+                "embedding count mismatch: expected {count}, got {}",
+                embeddings.len()
+            ),
+        );
+    }
+
+    let query_embedding = &embeddings[0];
+    let mut results: Vec<RerankResult> = embeddings
+        .iter()
+        .skip(1)
+        .enumerate()
+        .map(|(index, embedding)| RerankResult {
+            index,
+            relevance_score: cosine_similarity(query_embedding, embedding),
+        })
+        .collect();
+    results.sort_by(|a, b| {
+        b.relevance_score
+            .partial_cmp(&a.relevance_score)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    if let Some(top_n) = parsed.top_n {
+        results.truncate(top_n);
+    }
+
+    let model = parsed
+        .model
+        .unwrap_or_else(|| state.generator.model_name().to_string());
+    let response = RerankResponse {
+        object: "rerank",
+        model,
+        results,
+    };
+    match serde_json::to_value(response) {
+        Ok(value) => Response::json(200, value),
+        Err(err) => error(500, format!("serialization failed: {err}")),
+    }
+}
+
+fn cosine_similarity(a: &[f32], b: &[f32]) -> f32 {
+    let len = a.len().min(b.len());
+    let mut dot = 0.0f32;
+    let mut norm_a = 0.0f32;
+    let mut norm_b = 0.0f32;
+    for i in 0..len {
+        dot += a[i] * b[i];
+        norm_a += a[i] * a[i];
+        norm_b += b[i] * b[i];
+    }
+    if norm_a == 0.0 || norm_b == 0.0 {
+        return 0.0;
+    }
+    dot / (norm_a.sqrt() * norm_b.sqrt())
+}
+
 async fn handle_completions(request: &Request, state: &Arc<AppState>, chat: bool) -> Response {
     let prepared = if chat {
         prepare_chat(request, state)
@@ -543,9 +753,20 @@ async fn collect_response(
         message: None,
     };
     if ctx.chat {
+        let parser = ReasoningParser::new("think");
+        let has_reasoning = parser.contains(&text);
+        let (reasoning, answer) = parser.split(&text);
+        let tool_calls = extract_tool_calls(&text);
+        let content = if has_reasoning { answer } else { text.clone() };
         choice.message = Some(ChatMessageResponse {
             role: "assistant".into(),
-            content: text,
+            content,
+            tool_calls: if tool_calls.is_empty() {
+                None
+            } else {
+                Some(tool_calls)
+            },
+            reasoning_content: if has_reasoning { Some(reasoning) } else { None },
         });
     }
 
@@ -651,6 +872,7 @@ fn reason_phrase(status: u16) -> &'static str {
         429 => "Too Many Requests",
         431 => "Request Header Fields Too Large",
         500 => "Internal Server Error",
+        501 => "Not Implemented",
         503 => "Service Unavailable",
         _ => "Unknown",
     }
@@ -910,6 +1132,8 @@ mod tests {
                 message: Some(ChatMessageResponse {
                     role: "assistant".into(),
                     content: "hi".into(),
+                    tool_calls: None,
+                    reasoning_content: None,
                 }),
             }],
             usage: Usage {
@@ -964,6 +1188,13 @@ mod tests {
     }
 
     #[test]
+    fn new_routes_are_registered_as_known_paths() {
+        assert!(is_known_path("/v1/messages"));
+        assert!(is_known_path("/v1/rerank"));
+        assert!(!is_known_path("/v1/unknown"));
+    }
+
+    #[test]
     fn sse_chunks_follow_delta_format() {
         let ctx = StreamCtx {
             id: "chatcmpl-1".into(),
@@ -1013,6 +1244,7 @@ mod tests {
         assert_eq!(reason_phrase(405), "Method Not Allowed");
         assert_eq!(reason_phrase(413), "Content Too Large");
         assert_eq!(reason_phrase(429), "Too Many Requests");
+        assert_eq!(reason_phrase(501), "Not Implemented");
         assert_eq!(reason_phrase(503), "Service Unavailable");
     }
 
@@ -1104,5 +1336,172 @@ mod tests {
         assert!(text.contains("200 OK"), "{text}");
         assert!(text.contains("X-Request-Id: req-"), "{text}");
         handle.shutdown.trigger();
+    }
+
+    // --- new serving APIs -------------------------------------------------
+
+    struct RichMock;
+
+    impl TextGenerator for RichMock {
+        fn model_name(&self) -> &str {
+            "rich"
+        }
+
+        fn generate_stream(
+            &self,
+            _prompt: String,
+            _params: GenParams,
+        ) -> anyhow::Result<UnboundedReceiver<StreamEvent>> {
+            let (tx, rx) = mpsc::unbounded_channel();
+            tx.send(StreamEvent {
+                text: "<think>checking the weather</think>Here you go. \
+                       {\"tool\":\"get_weather\",\"arguments\":{\"city\":\"Paris\"}}"
+                    .into(),
+                finish: true,
+                tokens: 5,
+                logprob: None,
+            })
+            .unwrap();
+            Ok(rx)
+        }
+    }
+
+    struct EmbedMock;
+
+    impl TextGenerator for EmbedMock {
+        fn model_name(&self) -> &str {
+            "embed"
+        }
+
+        fn generate_stream(
+            &self,
+            _prompt: String,
+            _params: GenParams,
+        ) -> anyhow::Result<UnboundedReceiver<StreamEvent>> {
+            Mock.generate_stream(_prompt, _params)
+        }
+
+        fn embed(&self, texts: Vec<String>) -> anyhow::Result<Vec<Vec<f32>>> {
+            Ok(texts
+                .iter()
+                .map(|text| {
+                    if text.contains("best") {
+                        vec![1.0, 0.0]
+                    } else {
+                        vec![0.0, 1.0]
+                    }
+                })
+                .collect())
+        }
+    }
+
+    fn state_with(generator: Arc<dyn TextGenerator>) -> Arc<AppState> {
+        Arc::new(AppState {
+            generator,
+            metrics: Arc::new(Metrics::default()),
+            next_id: AtomicU64::new(1),
+            limits: ServerLimits::default(),
+            shutdown: ShutdownSignal::new(),
+            rate_limiter: None,
+        })
+    }
+
+    #[tokio::test]
+    async fn messages_route_returns_anthropic_envelope() {
+        let state = test_state(ServerLimits::default(), None);
+        let request = post(
+            "/v1/messages",
+            r#"{"model":"mock","max_tokens":8,"system":"Be brief",
+                 "messages":[{"role":"user","content":"Hi"}]}"#,
+        );
+        let response = dispatch(&request, &state, &peer()).await;
+        match response {
+            Response::Json { status, value } => {
+                assert_eq!(status, 200);
+                assert_eq!(value["id"], "msg-1");
+                assert_eq!(value["type"], "message");
+                assert_eq!(value["role"], "assistant");
+                assert_eq!(value["content"][0]["type"], "text");
+                assert_eq!(value["content"][0]["text"], "hi");
+                assert_eq!(value["model"], "mock");
+                assert_eq!(value["stop_reason"], "end_turn");
+                assert!(value["usage"]["input_tokens"].as_u64().unwrap() > 0);
+                assert_eq!(value["usage"]["output_tokens"], 1);
+            }
+            _ => panic!("expected JSON response"),
+        }
+    }
+
+    #[tokio::test]
+    async fn chat_response_includes_tool_calls_and_reasoning_content() {
+        let state = state_with(Arc::new(RichMock));
+        let request = post(
+            "/v1/chat/completions",
+            r#"{"messages":[{"role":"user","content":"weather?"}]}"#,
+        );
+        let response = dispatch(&request, &state, &peer()).await;
+        match response {
+            Response::Json { status, value } => {
+                assert_eq!(status, 200);
+                let message = &value["choices"][0]["message"];
+                assert_eq!(message["reasoning_content"], "checking the weather");
+                assert_eq!(message["tool_calls"][0]["id"], "call_1");
+                assert_eq!(message["tool_calls"][0]["name"], "get_weather");
+                assert_eq!(message["tool_calls"][0]["arguments"]["city"], "Paris");
+                let content = message["content"].as_str().unwrap();
+                assert!(content.contains("Here you go."), "{content}");
+                assert!(!content.contains("<think>"), "{content}");
+            }
+            _ => panic!("expected JSON response"),
+        }
+    }
+
+    #[tokio::test]
+    async fn rerank_without_embed_support_returns_501() {
+        let state = test_state(ServerLimits::default(), None);
+        let request = post("/v1/rerank", r#"{"query":"q","documents":["a","b"]}"#);
+        let response = dispatch(&request, &state, &peer()).await;
+        assert_eq!(response.status_code(), 501);
+    }
+
+    #[tokio::test]
+    async fn rerank_returns_ranked_indices_and_scores() {
+        let state = state_with(Arc::new(EmbedMock));
+        let request = post(
+            "/v1/rerank",
+            r#"{"model":"embed","query":"best","documents":["best doc","other"],"top_n":2}"#,
+        );
+        let response = dispatch(&request, &state, &peer()).await;
+        match response {
+            Response::Json { status, value } => {
+                assert_eq!(status, 200);
+                assert_eq!(value["object"], "rerank");
+                assert_eq!(value["model"], "embed");
+                let results = value["results"].as_array().unwrap();
+                assert_eq!(results.len(), 2);
+                assert_eq!(results[0]["index"], 0);
+                assert_eq!(results[1]["index"], 1);
+                assert!(
+                    results[0]["relevance_score"].as_f64().unwrap()
+                        > results[1]["relevance_score"].as_f64().unwrap()
+                );
+            }
+            _ => panic!("expected JSON response"),
+        }
+    }
+
+    #[tokio::test]
+    async fn models_route_includes_permission_and_build_info() {
+        let state = test_state(ServerLimits::default(), None);
+        let response = dispatch(&get("/v1/models"), &state, &peer()).await;
+        match response {
+            Response::Json { status, value } => {
+                assert_eq!(status, 200);
+                assert_eq!(value["data"][0]["owned_by"], "novium");
+                assert_eq!(value["data"][0]["permission"], json!([]));
+                assert!(value["build"]["version"].is_string());
+            }
+            _ => panic!("expected JSON response"),
+        }
     }
 }

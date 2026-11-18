@@ -15,6 +15,8 @@ members = [
   "crates/novium-virt-build-info",
   "crates/novium-nano",
   "crates/novium-nano-host",
+  "crates/novium-model-registry",
+  "crates/novium-gguf-tools",
   "crates/novium-virt-gpu",
   "crates/novium-virt-compress",
   "crates/novium-virt-runtime",
@@ -45,6 +47,8 @@ novium-slice-compiler = { path = "crates/novium-slice-compiler" }
 novium-virt-build-info = { path = "crates/novium-virt-build-info" }
 novium-nano = { path = "crates/novium-nano" }
 novium-nano-host = { path = "crates/novium-nano-host" }
+novium-model-registry = { path = "crates/novium-model-registry" }
+novium-gguf-tools = { path = "crates/novium-gguf-tools" }
 novium-virt-gpu = { path = "crates/novium-virt-gpu" }
 novium-virt-compress = { path = "crates/novium-virt-compress" }
 novium-virt-runtime = { path = "crates/novium-virt-runtime" }

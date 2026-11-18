@@ -117,6 +117,31 @@ fn float_array(values: &[GgufMetadataValue]) -> Vec<f32> {
         .collect()
 }
 
+/// llama.cpp-style fallback names used when an architecture is not in the
+/// registry (or a role is absent from its spec). Keeps legacy behaviour intact.
+fn fallback_tensor_name(layer: usize, expert: Option<usize>, role: &str) -> String {
+    let expert = expert.unwrap_or(0);
+    match role {
+        "embed" => "token_embd.weight".to_owned(),
+        "attn_norm" => format!("blk.{}.attn_norm.weight", layer),
+        "ffn_norm" => format!("blk.{}.ffn_norm.weight", layer),
+        "q" => format!("blk.{}.attn_q.weight", layer),
+        "k" => format!("blk.{}.attn_k.weight", layer),
+        "v" => format!("blk.{}.attn_v.weight", layer),
+        "o" => format!("blk.{}.attn_output.weight", layer),
+        "gate" => format!("blk.{}.ffn_gate.weight", layer),
+        "up" => format!("blk.{}.ffn_up.weight", layer),
+        "down" => format!("blk.{}.ffn_down.weight", layer),
+        "final_norm" => "output_norm.weight".to_owned(),
+        "output" => "output.weight".to_owned(),
+        "expert_router" => format!("blk.{}.ffn_gate.weight", layer),
+        "expert_gate" => format!("blk.{}.ffn_gate.{}.weight", layer, expert),
+        "expert_up" => format!("blk.{}.ffn_up.{}.weight", layer, expert),
+        "expert_down" => format!("blk.{}.ffn_down.{}.weight", layer, expert),
+        _ => format!("blk.{}.{}", layer, role),
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ModelConfig {
     pub name: String,
@@ -438,6 +463,28 @@ impl Model {
 
     pub fn config(&self) -> &ModelConfig {
         &self.config
+    }
+
+    /// Declarative description of this model's architecture, if registered.
+    pub fn arch_spec(&self) -> Option<novium_model_registry::ArchSpec> {
+        novium_model_registry::lookup(&self.config.architecture)
+    }
+
+    /// Resolve a semantic weight role (see the registry's role keys) to the
+    /// concrete GGUF tensor name for `layer`, falling back to the legacy
+    /// llama.cpp naming scheme for unknown architectures/roles.
+    pub fn tensor_name(&self, layer: usize, role: &str) -> String {
+        novium_model_registry::resolve(&self.config.architecture, layer, None)
+            .and_then(|names| names.get(role).cloned())
+            .unwrap_or_else(|| fallback_tensor_name(layer, None, role))
+    }
+
+    /// Resolve a MoE expert weight role for `layer`/`expert`, with the same
+    /// fallback behaviour as [`Model::tensor_name`].
+    pub fn expert_tensor_name(&self, layer: usize, expert: usize, role: &str) -> String {
+        novium_model_registry::resolve(&self.config.architecture, layer, Some(expert))
+            .and_then(|names| names.get(role).cloned())
+            .unwrap_or_else(|| fallback_tensor_name(layer, Some(expert), role))
     }
 
     pub fn metadata(&self) -> &HashMap<String, GgufMetadataValue> {

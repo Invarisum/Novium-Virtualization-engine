@@ -2,7 +2,8 @@
 //!
 //! A tiny, dependency-free HTTP/1.1 server built directly on `tokio::net::TcpListener`.
 //! It exposes `/health`, `/v1/models`, `/v1/completions`, `/v1/chat/completions`,
-//! `/v1/embeddings` and `/metrics`. Generation is delegated to a user supplied
+//! `/v1/messages`, `/v1/embeddings`, `/v1/rerank` and `/metrics`. Generation is
+//! delegated to a user supplied
 //! [`TextGenerator`],
 //! which hands back a channel of [`StreamEvent`]s; the same channel drives both
 //! buffered responses and chunked SSE streaming.
@@ -11,7 +12,9 @@ pub mod chat;
 pub mod http;
 pub mod limits;
 pub mod ratelimit;
+pub mod reasoning;
 pub mod shutdown;
+pub mod tools;
 
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -19,13 +22,16 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use tokio::net::TcpListener;
 use tokio::sync::mpsc::UnboundedReceiver;
 
 pub use chat::{build_prompt, build_prompt_with_tools};
 pub use limits::{validate_request, ServerLimits};
 pub use ratelimit::{RateLimiter, TokenBucket};
+pub use reasoning::{strip_tags, ReasoningParser};
 pub use shutdown::{install_signal_handlers, ConnectionGuard, ShutdownSignal};
+pub use tools::{extract_tool_calls, tool_prompt, ToolCall};
 
 /// Process-wide counter used to tag requests and error envelopes. Kept
 /// independent from `AppState::next_id`, which numbers completion ids.
@@ -471,6 +477,96 @@ pub struct ChatCompletionRequest {
     pub response_format: Option<serde_json::Value>,
 }
 
+/// One message in an Anthropic-style `/v1/messages` request. `content` accepts
+/// either a plain string or an array of `{"type":"text","text":...}` blocks.
+#[derive(Debug, Clone, Deserialize)]
+pub struct MessagesMessage {
+    pub role: String,
+    pub content: Value,
+}
+
+impl MessagesMessage {
+    /// Flatten the message content into plain text.
+    pub fn text(&self) -> String {
+        match &self.content {
+            Value::String(text) => text.clone(),
+            Value::Array(blocks) => blocks
+                .iter()
+                .filter_map(|block| {
+                    block
+                        .as_str()
+                        .map(str::to_owned)
+                        .or_else(|| block.get("text").and_then(Value::as_str).map(str::to_owned))
+                })
+                .collect::<Vec<_>>()
+                .join("\n"),
+            other => other.to_string(),
+        }
+    }
+}
+
+/// Anthropic-style `POST /v1/messages` request.
+///
+/// `system` accepts a plain string, a list of strings, or a list of
+/// `{"type":"text","text":...}` blocks.
+#[derive(Debug, Clone, Deserialize)]
+pub struct MessagesRequest {
+    pub model: Option<String>,
+    pub max_tokens: Option<usize>,
+    pub messages: Vec<MessagesMessage>,
+    pub system: Option<Value>,
+    pub tools: Option<Value>,
+    pub stream: Option<bool>,
+    pub temperature: Option<f32>,
+    pub top_p: Option<f32>,
+    pub top_k: Option<usize>,
+    pub stop: Option<OneOrMany<String>>,
+}
+
+impl MessagesRequest {
+    /// Flatten the `system` field into a single text block.
+    pub fn system_text(&self) -> String {
+        match &self.system {
+            None => String::new(),
+            Some(Value::String(text)) => text.clone(),
+            Some(Value::Array(items)) => items
+                .iter()
+                .filter_map(|item| {
+                    item.as_str()
+                        .map(str::to_owned)
+                        .or_else(|| item.get("text").and_then(Value::as_str).map(str::to_owned))
+                })
+                .collect::<Vec<_>>()
+                .join("\n"),
+            Some(other) => other.to_string(),
+        }
+    }
+
+    pub fn into_gen_params(self) -> GenParams {
+        params_from(
+            self.temperature,
+            self.top_k,
+            self.top_p,
+            self.max_tokens,
+            self.stream,
+            self.stop,
+            None,
+            None,
+            None,
+            None,
+        )
+    }
+}
+
+/// Cohere-style `POST /v1/rerank` request.
+#[derive(Debug, Clone, Deserialize)]
+pub struct RerankRequest {
+    pub model: Option<String>,
+    pub query: String,
+    pub documents: Vec<String>,
+    pub top_n: Option<usize>,
+}
+
 fn params_from(
     temperature: Option<f32>,
     top_k: Option<usize>,
@@ -539,18 +635,28 @@ pub struct ModelInfo {
     pub object: &'static str,
     pub created: u64,
     pub owned_by: String,
+    /// OpenAI-compatible empty permission list (all models are unrestricted).
+    pub permission: Vec<Value>,
 }
 
 #[derive(Debug, Serialize)]
 pub struct ModelList {
     pub object: &'static str,
     pub data: Vec<ModelInfo>,
+    /// Provenance of the running binary (version, git metadata, target, ...).
+    pub build: Value,
 }
 
 #[derive(Debug, Serialize)]
 pub struct ChatMessageResponse {
     pub role: String,
     pub content: String,
+    /// Recovered tool calls, present when the completion emitted any.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tool_calls: Option<Vec<ToolCall>>,
+    /// Chain-of-thought extracted from a `<think>...</think>` block, if any.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reasoning_content: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -580,6 +686,53 @@ pub struct CompletionResponse {
     pub model: String,
     pub choices: Vec<Choice>,
     pub usage: Usage,
+}
+
+// ---------------------------------------------------------------------------
+// Anthropic-style messages
+// ---------------------------------------------------------------------------
+
+/// A single text content block in a `/v1/messages` response.
+#[derive(Debug, Clone, Serialize)]
+pub struct MessagesContent {
+    #[serde(rename = "type")]
+    pub kind: &'static str,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct MessagesUsage {
+    pub input_tokens: usize,
+    pub output_tokens: usize,
+}
+
+#[derive(Debug, Serialize)]
+pub struct MessagesResponse {
+    pub id: String,
+    #[serde(rename = "type")]
+    pub kind: &'static str,
+    pub role: &'static str,
+    pub content: Vec<MessagesContent>,
+    pub model: String,
+    pub stop_reason: &'static str,
+    pub usage: MessagesUsage,
+}
+
+// ---------------------------------------------------------------------------
+// Rerank
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Serialize)]
+pub struct RerankResult {
+    pub index: usize,
+    pub relevance_score: f32,
+}
+
+#[derive(Debug, Serialize)]
+pub struct RerankResponse {
+    pub object: &'static str,
+    pub model: String,
+    pub results: Vec<RerankResult>,
 }
 
 // ---------------------------------------------------------------------------
@@ -725,12 +878,84 @@ mod tests {
                 object: "model",
                 created: 0,
                 owned_by: "novium".into(),
+                permission: vec![],
             }],
+            build: serde_json::to_value(novium_virt_build_info::BUILD_INFO).unwrap(),
         })
         .unwrap();
         assert_eq!(v["object"], "list");
         assert_eq!(v["data"][0]["id"], "m");
         assert_eq!(v["data"][0]["owned_by"], "novium");
+        assert_eq!(v["data"][0]["permission"], serde_json::json!([]));
+        assert!(v["build"]["version"].is_string());
+    }
+
+    #[test]
+    fn messages_request_deserializes_string_and_block_content() {
+        let r: MessagesRequest = serde_json::from_str(
+            r#"{"model":"m","max_tokens":16,"system":"Be brief",
+                 "messages":[{"role":"user","content":"Hi"},
+                             {"role":"assistant","content":[{"type":"text","text":"Hello"}]}],
+                 "tools":[{"type":"function","function":{"name":"now","parameters":{}}}]}"#,
+        )
+        .unwrap();
+        assert_eq!(r.model.as_deref(), Some("m"));
+        assert_eq!(r.max_tokens, Some(16));
+        assert_eq!(r.system_text(), "Be brief");
+        assert_eq!(r.messages.len(), 2);
+        assert_eq!(r.messages[0].text(), "Hi");
+        assert_eq!(r.messages[1].text(), "Hello");
+        assert!(r.tools.is_some());
+        assert_eq!(r.into_gen_params().max_tokens, Some(16));
+    }
+
+    #[test]
+    fn messages_request_accepts_block_system() {
+        let r: MessagesRequest = serde_json::from_str(
+            r#"{"messages":[],"system":[{"type":"text","text":"First"},{"text":"Second"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(r.system_text(), "First\nSecond");
+    }
+
+    #[test]
+    fn messages_and_rerank_responses_serialize_expected_shapes() {
+        let message = MessagesResponse {
+            id: "msg-1".into(),
+            kind: "message",
+            role: "assistant",
+            content: vec![MessagesContent {
+                kind: "text",
+                text: "hi".into(),
+            }],
+            model: "m".into(),
+            stop_reason: "end_turn",
+            usage: MessagesUsage {
+                input_tokens: 2,
+                output_tokens: 1,
+            },
+        };
+        let value = serde_json::to_value(message).unwrap();
+        assert_eq!(value["id"], "msg-1");
+        assert_eq!(value["type"], "message");
+        assert_eq!(value["role"], "assistant");
+        assert_eq!(value["content"][0]["type"], "text");
+        assert_eq!(value["content"][0]["text"], "hi");
+        assert_eq!(value["stop_reason"], "end_turn");
+        assert_eq!(value["usage"]["input_tokens"], 2);
+
+        let rerank = RerankResponse {
+            object: "rerank",
+            model: "m".into(),
+            results: vec![RerankResult {
+                index: 1,
+                relevance_score: 0.5,
+            }],
+        };
+        let value = serde_json::to_value(rerank).unwrap();
+        assert_eq!(value["object"], "rerank");
+        assert_eq!(value["results"][0]["index"], 1);
+        assert_eq!(value["results"][0]["relevance_score"], 0.5);
     }
 
     #[test]

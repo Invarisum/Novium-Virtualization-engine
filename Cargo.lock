@@ -532,6 +532,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "novium-gguf-tools"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "novium-virt-llm",
+]
+
+[[package]]
+name = "novium-model-registry"
+version = "0.1.0"
+
+[[package]]
 name = "novium-nano"
 version = "0.1.0"
 
@@ -675,6 +687,7 @@ name = "novium-virt-llm"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "novium-model-registry",
  "novium-virt-core",
  "novium-virt-dma",
  "novium-virt-execution",

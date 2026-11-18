@@ -2,6 +2,7 @@
 //! GGUF-correct weight layout and sampling.
 
 pub mod batch;
+pub mod beam;
 pub mod decode_opt;
 pub mod disaggregated;
 pub mod expert_parallel;
@@ -9,6 +10,7 @@ pub mod experts;
 pub mod gpu_attention;
 pub mod lora;
 pub mod pipeline;
+pub mod sliding;
 pub mod speculative;
 
 use crate::graph::apply_rope;
@@ -137,14 +139,58 @@ fn kv_block_bytes(cfg: &AttentionConfig) -> usize {
     cfg.kv_token_bytes() * KV_TOKENS_PER_BLOCK
 }
 
+/// Resolve every per-layer weight name for `layer` up front, keyed by the
+/// legacy suffix used at the call sites (e.g. `attn_q.weight`). Building this
+/// owned map first means the closure below never borrows `self`, so it can be
+/// used freely alongside mutable weight/KV access.
+fn layer_tensor_names(model: &Model, layer: usize) -> HashMap<String, String> {
+    const ROLES: &[(&str, &str)] = &[
+        ("attn_norm.weight", "attn_norm"),
+        ("ffn_norm.weight", "ffn_norm"),
+        ("attn_q.weight", "q"),
+        ("attn_k.weight", "k"),
+        ("attn_v.weight", "v"),
+        ("attn_output.weight", "o"),
+        ("ffn_gate.weight", "gate"),
+        ("ffn_up.weight", "up"),
+        ("ffn_down.weight", "down"),
+    ];
+    ROLES
+        .iter()
+        .map(|(suffix, role)| ((*suffix).to_owned(), model.tensor_name(layer, role)))
+        .collect()
+}
+
+/// Resolve the MoE tensor names for `layer` (router plus each expert's
+/// gate/up/down), keyed by the legacy fully-qualified tensor name.
+fn expert_tensor_names(model: &Model, layer: usize, experts: usize) -> HashMap<String, String> {
+    let mut names = HashMap::new();
+    names.insert(
+        format!("blk.{}.ffn_gate.weight", layer),
+        model.expert_tensor_name(layer, 0, "expert_router"),
+    );
+    for expert in 0..experts.max(1) {
+        for (suffix, role) in [
+            ("ffn_gate", "expert_gate"),
+            ("ffn_up", "expert_up"),
+            ("ffn_down", "expert_down"),
+        ] {
+            names.insert(
+                format!("blk.{}.{}.{}.weight", layer, suffix, expert),
+                model.expert_tensor_name(layer, expert, role),
+            );
+        }
+    }
+    names
+}
+
 /// Place MoE experts on GPU VRAM first; overflow runs on CPU from system RAM.
 fn build_expert_placement(model: &Model, mesh: &DeviceMesh) -> Vec<experts::ExpertDevice> {
     let n = model.config().expert_count.max(1);
     let per_expert = (0..n)
         .filter_map(|e| {
-            model
-                .reader()
-                .find_tensor(&format!("blk.0.ffn_gate.{}.weight", e))
+            let name = model.expert_tensor_name(0, e, "expert_gate");
+            model.reader().find_tensor(&name)
         })
         .map(|t| t.byte_size())
         .sum::<u64>()
@@ -284,12 +330,11 @@ impl InferenceEngine {
 
     pub fn embed(&self, token_id: u32) -> Vec<f32> {
         let dim = self.model.config().embedding_dim;
+        let embed_name = self.model.tensor_name(0, "embed");
         let table = if self.model.tiered.is_some() {
-            self.model.tensor_f32_owned("token_embd.weight")
+            self.model.tensor_f32_owned(&embed_name)
         } else {
-            self.model
-                .tensor_f32("token_embd.weight")
-                .map(|c| c.into_owned())
+            self.model.tensor_f32(&embed_name).map(|c| c.into_owned())
         };
         match table {
             Some(table) => {
@@ -397,10 +442,8 @@ impl InferenceEngine {
     }
 
     fn has_experts(&self, layer: usize) -> bool {
-        self.model
-            .reader()
-            .find_tensor(&format!("blk.{}.ffn_gate.0.weight", layer))
-            .is_some()
+        let name = self.model.expert_tensor_name(layer, 0, "expert_gate");
+        self.model.reader().find_tensor(&name).is_some()
     }
 
     fn moe_ffn(
@@ -411,61 +454,61 @@ impl InferenceEngine {
         intermediate: usize,
     ) -> Result<Vec<f32>> {
         let experts = self.model.config().expert_count.max(1);
-        let router = self.matvec_named(&format!("blk.{}.ffn_gate.weight", layer), xn, dim, experts);
+        // Resolve names before any mutable borrow of `self`.
+        let names = expert_tensor_names(&self.model, layer, experts);
+        let lname = |s: &str| names.get(s).cloned().unwrap_or_else(|| s.to_owned());
+        let router = self.matvec_named(
+            &lname(&format!("blk.{}.ffn_gate.weight", layer)),
+            xn,
+            dim,
+            experts,
+        );
         if let Some(cfg) = self.expert_parallel.clone() {
             let routes = expert_parallel::route(&router, &cfg)?;
             let payloads = expert_parallel::dispatch(&[xn.to_vec()], &routes, &cfg)?;
             let mut results: Vec<(usize, usize, Vec<f32>)> = Vec::new();
             for &(token_idx, expert_id, ref vec) in &payloads[cfg.rank] {
-                let gate = self.matvec_named(
-                    &format!("blk.{}.ffn_gate.{}.weight", layer, expert_id),
-                    vec,
-                    dim,
-                    intermediate,
-                );
-                let up = self.matvec_named(
-                    &format!("blk.{}.ffn_up.{}.weight", layer, expert_id),
-                    vec,
-                    dim,
-                    intermediate,
-                );
+                let gate_name = lname(&format!("blk.{}.ffn_gate.{}.weight", layer, expert_id));
+                let up_name = lname(&format!("blk.{}.ffn_up.{}.weight", layer, expert_id));
+                let gate = self.matvec_named(&gate_name, vec, dim, intermediate);
+                let up = self.matvec_named(&up_name, vec, dim, intermediate);
                 let hidden: Vec<f32> = gate
                     .iter()
                     .zip(up.iter())
                     .map(|(&g, &u)| (g / (1.0 + (-g).exp())) * u)
                     .collect();
-                let down = self.matvec_named(
-                    &format!("blk.{}.ffn_down.{}.weight", layer, expert_id),
-                    &hidden,
-                    intermediate,
-                    dim,
-                );
+                let down_name = lname(&format!("blk.{}.ffn_down.{}.weight", layer, expert_id));
+                let down = self.matvec_named(&down_name, &hidden, intermediate, dim);
                 results.push((token_idx, expert_id, down));
             }
-            return expert_parallel::combine(&results, &routes, &cfg, dim);
+            let all_results = if let Some(session) = &self.cluster {
+                match expert_parallel::exchange_results(&results, session) {
+                    Ok(mut gathered) => {
+                        gathered.extend(results.iter().cloned());
+                        gathered.sort_by_key(|(t, e, _)| (*t, *e));
+                        gathered.dedup_by_key(|(t, e, _)| (*t, *e));
+                        gathered
+                    }
+                    Err(e) => {
+                        tracing::warn!(error = %e, "expert exchange failed; using local experts only");
+                        results
+                    }
+                }
+            } else {
+                results
+            };
+            return expert_parallel::combine(&all_results, &routes, &cfg, dim);
         }
         let selected =
             experts::top_k_experts(&router, self.model.config().expert_used_count.max(1));
         let mut weights = Vec::new();
         for (idx, _) in &selected {
-            let gate = self.matvec_named(
-                &format!("blk.{}.ffn_gate.{}.weight", layer, idx),
-                xn,
-                dim,
-                intermediate,
-            );
-            let up = self.matvec_named(
-                &format!("blk.{}.ffn_up.{}.weight", layer, idx),
-                xn,
-                dim,
-                intermediate,
-            );
-            let down = self.matvec_named(
-                &format!("blk.{}.ffn_down.{}.weight", layer, idx),
-                xn,
-                intermediate,
-                dim,
-            );
+            let gate_name = lname(&format!("blk.{}.ffn_gate.{}.weight", layer, idx));
+            let up_name = lname(&format!("blk.{}.ffn_up.{}.weight", layer, idx));
+            let down_name = lname(&format!("blk.{}.ffn_down.{}.weight", layer, idx));
+            let gate = self.matvec_named(&gate_name, xn, dim, intermediate);
+            let up = self.matvec_named(&up_name, xn, dim, intermediate);
+            let down = self.matvec_named(&down_name, xn, intermediate, dim);
             weights.push(experts::ExpertWeights { gate, up, down });
         }
         let placement = self.expert_placement.clone();
@@ -533,9 +576,16 @@ impl InferenceEngine {
 
         for layer in start_layer..end_layer.min(cfg.num_layers) {
             self.layer_boundary(layer);
-            let norm = self.norm_weight(&format!("blk.{}.attn_norm.weight", layer), dim);
+            // Resolve names once, before mutably borrowing `self`.
+            let names = layer_tensor_names(&self.model, layer);
+            let layer_name = |s: &str| {
+                names
+                    .get(s)
+                    .cloned()
+                    .unwrap_or_else(|| format!("blk.{}.{}", layer, s))
+            };
+            let norm = self.norm_weight(&layer_name("attn_norm.weight"), dim);
             let xn = rms_norm(&x, &norm, eps);
-            let layer_name = |s: &str| format!("blk.{}.{}", layer, s);
             let (q, k, v) = if self.fused_qkv {
                 let qw = cached_weight(
                     &mut self.weight_cache,
@@ -572,7 +622,7 @@ impl InferenceEngine {
                 x[i] += proj[i];
             }
 
-            let ffn_norm = self.norm_weight(&format!("blk.{}.ffn_norm.weight", layer), dim);
+            let ffn_norm = self.norm_weight(&layer_name("ffn_norm.weight"), dim);
             let xn2 = rms_norm(&x, &ffn_norm, eps);
             let ffn = if self.has_experts(layer) {
                 self.moe_ffn(layer, &xn2, dim, intermediate)?
@@ -601,9 +651,11 @@ impl InferenceEngine {
 
     pub fn logits(&mut self, hidden: &[f32]) -> Vec<f32> {
         let vocab = self.model.config().vocab_size;
-        let final_norm = self.norm_weight("output_norm.weight", hidden.len());
+        let final_norm_name = self.model.tensor_name(0, "final_norm");
+        let output_name = self.model.tensor_name(0, "output");
+        let final_norm = self.norm_weight(&final_norm_name, hidden.len());
         let x = rms_norm(hidden, &final_norm, self.model.config().rms_norm_eps);
-        let mut logits = self.matvec_named("output.weight", &x, hidden.len(), vocab);
+        let mut logits = self.matvec_named(&output_name, &x, hidden.len(), vocab);
         logits.truncate(vocab);
         logits
     }
@@ -808,7 +860,14 @@ impl InferenceEngine {
 
         for layer in 0..cfg.num_layers {
             self.layer_boundary(layer);
-            let lname = |s: &str| format!("blk.{}.{}", layer, s);
+            // Resolve names once, before mutably borrowing `self`.
+            let names = layer_tensor_names(&self.model, layer);
+            let lname = |s: &str| {
+                names
+                    .get(s)
+                    .cloned()
+                    .unwrap_or_else(|| format!("blk.{}.{}", layer, s))
+            };
             if self
                 .model
                 .reader()
@@ -960,9 +1019,16 @@ impl InferenceEngine {
 
         for layer in 0..cfg.num_layers {
             self.layer_boundary(layer);
-            let attn_norm = self.norm_weight(&format!("blk.{}.attn_norm.weight", layer), dim);
+            // Resolve names once, before mutably borrowing `self`.
+            let names = layer_tensor_names(&self.model, layer);
+            let lname = |s: &str| {
+                names
+                    .get(s)
+                    .cloned()
+                    .unwrap_or_else(|| format!("blk.{}.{}", layer, s))
+            };
+            let attn_norm = self.norm_weight(&lname("attn_norm.weight"), dim);
             let xn = rms_norm_rows(&x, &attn_norm, dim, eps);
-            let lname = |s: &str| format!("blk.{}.{}", layer, s);
             if self
                 .model
                 .reader()
@@ -998,7 +1064,7 @@ impl InferenceEngine {
                 x[i] += proj[i];
             }
 
-            let ffn_norm = self.norm_weight(&format!("blk.{}.ffn_norm.weight", layer), dim);
+            let ffn_norm = self.norm_weight(&lname("ffn_norm.weight"), dim);
             let xn2 = rms_norm_rows(&x, &ffn_norm, dim, eps);
             let mut g = vec![0.0f32; batch * intermediate];
             let mut u = vec![0.0f32; batch * intermediate];
@@ -1037,11 +1103,13 @@ impl InferenceEngine {
             }
         }
 
-        let final_norm = self.norm_weight("output_norm.weight", dim);
+        let final_norm_name = self.model.tensor_name(0, "final_norm");
+        let output_name = self.model.tensor_name(0, "output");
+        let final_norm = self.norm_weight(&final_norm_name, dim);
         let xn = rms_norm_rows(&x, &final_norm, dim, eps);
         let vocab = cfg.vocab_size;
         let mut logits_batch = vec![0.0f32; batch * vocab];
-        self.parallel_linear("output.weight", &xn, &mut logits_batch, batch, dim, vocab)?;
+        self.parallel_linear(&output_name, &xn, &mut logits_batch, batch, dim, vocab)?;
         let mut out = Vec::with_capacity(batch);
         for (i, item) in items.iter().enumerate() {
             let mut logits = logits_batch[i * vocab..(i + 1) * vocab].to_vec();
@@ -1067,6 +1135,55 @@ impl InferenceEngine {
         softmax(&mut logits);
         let ids: Vec<u32> = (0..logits.len() as u32).collect();
         logprobs(&logits, &ids, top)
+    }
+
+    /// Beam-search generation. Each step rebuilds each beam's KV from its
+    /// token prefix, so beams never collide and the result is deterministic.
+    pub fn generate_beam(
+        &mut self,
+        prompt: &str,
+        max_tokens: usize,
+        width: usize,
+    ) -> Result<Vec<Vec<u32>>> {
+        let prompt_tokens = self.tokenizer.encode(prompt);
+        let width = width.max(1);
+        let mut beams: Vec<beam::Beam> = (0..width)
+            .map(|_| {
+                self.req_id += 1;
+                beam::Beam::new(prompt_tokens.clone(), self.req_id)
+            })
+            .collect();
+        for _ in 0..max_tokens {
+            let mut scores = Vec::with_capacity(beams.len());
+            for b in &beams {
+                self.kv_store.reset_request(b.kv_req_id)?;
+                let hidden = self.prefill_chunk(&b.tokens, 0, b.kv_req_id)?;
+                let mut logits = self.logits(&hidden);
+                self.mask_logits(&mut logits);
+                softmax(&mut logits);
+                scores.push(logits.iter().map(|p| p.max(1e-12).ln()).collect::<Vec<_>>());
+            }
+            let picks = beam::step(&scores, &beams, width);
+            let mut next = Vec::with_capacity(picks.len());
+            for (idx, tok, score) in picks {
+                let mut b = beams[idx].clone();
+                b.tokens.push(tok as u32);
+                b.score = score;
+                next.push(b);
+            }
+            beams = next;
+            if beams
+                .iter()
+                .any(|b| self.tokenizer.is_special(*b.tokens.last().unwrap_or(&0)))
+            {
+                break;
+            }
+        }
+        Ok(beam::finish(&beams, self.tokenizer.eos_token)
+            .into_iter()
+            .take(width)
+            .map(|b| b.tokens)
+            .collect())
     }
 
     pub fn generate(&mut self, prompt: &str, max_tokens: usize) -> Result<String> {

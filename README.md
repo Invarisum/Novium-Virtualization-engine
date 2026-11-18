@@ -154,6 +154,20 @@ cargo run -p novium-virt-cli -- serve --model big.gguf --tiered --ram-cache-mb 4
 - **Deterministic mode**: `SamplingParams::deterministic(seed)` for reproducible
   greedy runs and ordered reductions.
 
+### Model coverage, tooling, and decoding
+
+- `novium-model-registry` maps 27 model families (plus aliases) to
+  architecture-specific GGUF config keys and tensor names; the engine resolves
+  names through it with a llama-style fallback.
+- `nve-gguf inspect|quantize|validate` inspects, requantizes (Q8_0/Q4_0/Q4_K/
+  MXFP4) and validates GGUF files — `cargo run -p novium-gguf-tools -- ...`.
+- Beam search (`InferenceEngine::generate_beam`) and parallel/gumbel sampling;
+  sliding-window bounded KV replay with memory estimates.
+- Serving API additions: `/v1/messages`, `/v1/rerank`, tool-call and reasoning
+  extraction, richer model cards with build provenance.
+- Sparse MoE expert parallelism now exchanges payloads/results across ranks via
+  collectives instead of running rank-local only.
+
 ### Memory & latency optimizations
 
 - No per-token weight copies in the decode hot path: packed weights are
@@ -264,6 +278,11 @@ falls back to verified host math on any failure. Cross-node layer pipelines and
 a portable paged-attention kernel are also included. Hardware validation on
 ROCm/Metal/oneAPI devices is still recommended; the test suite covers the
 fallbacks and kernel-source/marshalling invariants on machines without GPUs.
+
+Deliberately out of scope for this pass: kernel micro-tuning and real-model
+performance benchmarks. The model registry, quantizer, and registry-aware engine
+are ready so those can be run as soon as model files and target hardware are
+available.
 
 ## The "no rewrite" contract
 
