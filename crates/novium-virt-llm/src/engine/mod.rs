@@ -682,10 +682,20 @@ impl InferenceEngine {
         Ok(x)
     }
 
+    /// Use the tied embedding table when the GGUF has no separate output head.
+    fn output_projection_name(&self) -> String {
+        let name = self.model.tensor_name(0, "output");
+        if self.model.reader().find_tensor(&name).is_some() {
+            name
+        } else {
+            self.model.tensor_name(0, "embed")
+        }
+    }
+
     pub fn logits(&mut self, hidden: &[f32]) -> Vec<f32> {
         let vocab = self.model.config().vocab_size;
         let final_norm_name = self.model.tensor_name(0, "final_norm");
-        let output_name = self.model.tensor_name(0, "output");
+        let output_name = self.output_projection_name();
         let final_norm = self.norm_weight(&final_norm_name, hidden.len());
         let x = rms_norm(hidden, &final_norm, self.model.config().rms_norm_eps);
         let mut logits = self.matvec_named(&output_name, &x, hidden.len(), vocab);
@@ -1173,7 +1183,7 @@ impl InferenceEngine {
         }
 
         let final_norm_name = self.model.tensor_name(0, "final_norm");
-        let output_name = self.model.tensor_name(0, "output");
+        let output_name = self.output_projection_name();
         let final_norm = self.norm_weight(&final_norm_name, dim);
         let xn = rms_norm_rows(&x, &final_norm, dim, eps);
         let vocab = cfg.vocab_size;
