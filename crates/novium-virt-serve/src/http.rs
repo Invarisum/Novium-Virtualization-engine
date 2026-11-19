@@ -11,6 +11,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{bail, Result};
+use novium_errors::catalog::{self, ErrorCode};
 use serde::Serialize;
 use serde_json::{json, Value};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
@@ -110,6 +111,10 @@ async fn read_request<R: AsyncRead + Unpin>(
     let mut parts = request_line.split_whitespace();
     let method = parts.next().unwrap_or("").to_string();
     let target = parts.next().unwrap_or("").to_string();
+    let path = match normalize_path(&target) {
+        Ok(path) => path,
+        Err(_) => return Err(ReadFailure::Reject(400, "invalid request path".to_owned())),
+    };
 
     let mut content_length = 0usize;
     let mut headers = Vec::new();
@@ -124,6 +129,17 @@ async fn read_request<R: AsyncRead + Unpin>(
             }
             headers.push((name.to_ascii_lowercase(), value.to_string()));
         }
+    }
+    // HTTP/1.1 requires a Host header; reject ambiguous requests early so
+    // they cannot reach routing or be used for cache/poisoning attacks.
+    if !headers
+        .iter()
+        .any(|(name, value)| name.eq_ignore_ascii_case("host") && !value.is_empty())
+    {
+        return Err(ReadFailure::Reject(
+            400,
+            "missing or invalid Host header".to_owned(),
+        ));
     }
     if content_length > max_body {
         return Err(ReadFailure::Reject(
@@ -144,7 +160,6 @@ async fn read_request<R: AsyncRead + Unpin>(
     }
 
     let body = buf[header_end..header_end + content_length].to_vec();
-    let path = target.split('?').next().unwrap_or(&target).to_string();
     Ok(Some(Request {
         method,
         path,
@@ -155,6 +170,58 @@ async fn read_request<R: AsyncRead + Unpin>(
 
 fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     haystack.windows(needle.len()).position(|w| w == needle)
+}
+
+/// Validate and normalize a request target into a path safe for routing.
+///
+/// Rejects traversal (`..`), doubled slashes, backslashes, percent-encoded
+/// traversal (`%2e%2e`, `..%2f`, ...) and targets that are not absolute paths.
+/// The query string and fragment are discarded. The returned path is the
+/// original (still percent-encoded) path, so ordinary routes are unaffected.
+fn normalize_path(target: &str) -> std::result::Result<String, ()> {
+    let without_query = target.split('?').next().unwrap_or(target);
+    let path = without_query.split('#').next().unwrap_or(without_query);
+    if !path.starts_with('/') || path.contains("//") || path.contains('\\') || path.contains("..") {
+        return Err(());
+    }
+    let decoded = percent_decode(path);
+    if !decoded.starts_with('/')
+        || decoded.contains("//")
+        || decoded.contains('\\')
+        || decoded.contains("..")
+    {
+        return Err(());
+    }
+    Ok(path.to_owned())
+}
+
+/// Decode `%XX` escapes for validation only. Malformed escapes are kept
+/// verbatim; the resulting bytes are lossily decoded as UTF-8.
+fn percent_decode(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(hi), Some(lo)) = (hex_value(bytes[i + 1]), hex_value(bytes[i + 2])) {
+                out.push(hi * 16 + lo);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn hex_value(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -202,13 +269,74 @@ impl Response {
             }
         }
     }
+
+    /// Input tokens reported by a buffered response, if any.
+    fn tokens_in(&self) -> u64 {
+        if let Response::Json { value, .. } = self {
+            let usage = &value["usage"];
+            return usage
+                .get("prompt_tokens")
+                .or_else(|| usage.get("input_tokens"))
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+        }
+        0
+    }
+
+    /// Output tokens reported by a buffered response. Streaming responses
+    /// accumulate their total while writing, so they report zero here.
+    fn tokens_out(&self) -> u64 {
+        if let Response::Json { value, .. } = self {
+            let usage = &value["usage"];
+            return usage
+                .get("completion_tokens")
+                .or_else(|| usage.get("output_tokens"))
+                .or_else(|| usage.get("total_tokens"))
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+        }
+        0
+    }
+
+    /// Machine-readable error code from a JSON error envelope.
+    fn error_code(&self) -> Option<String> {
+        if let Response::Json { value, .. } = self {
+            return value
+                .get("error")
+                .and_then(|error| error.get("code"))
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+        }
+        None
+    }
 }
 
 fn error(status: u16, message: impl Into<String>) -> Response {
+    error_coded(status, catalog::code_for_status(status), message)
+}
+
+/// Build an error response with an explicit catalog code while preserving the
+/// HTTP status chosen by the caller.
+fn error_coded(status: u16, code: ErrorCode, message: impl Into<String>) -> Response {
     Response::json(
         status,
-        json!({ "error": ApiError::for_status(status, message) }),
+        json!({ "error": ApiError::for_code(code, message) }),
     )
+}
+
+/// Error envelope with an explicit reason code (e.g. `missing_api_key`).
+///
+/// Numeric code, remediation and error type come from the shared catalog; only
+/// the symbolic `code` is replaced with the precise authentication reason.
+fn error_with_code(
+    status: u16,
+    catalog_code: ErrorCode,
+    reason: &str,
+    message: impl Into<String>,
+) -> Response {
+    let mut api_error = ApiError::for_code(catalog_code, message);
+    api_error.code = Some(reason.to_owned());
+    Response::json(status, json!({ "error": api_error }))
 }
 
 // ---------------------------------------------------------------------------
@@ -233,16 +361,27 @@ pub(crate) async fn handle_connection(
         Err(ReadFailure::Reject(status, message)) => {
             let mut response = error(status, message);
             response.set_request_id(&request_id);
-            return send_with_timeout(
+            let status = response.status_code();
+            let error_code = response.error_code();
+            let headers = response_headers(state, None);
+            let result = send_with_timeout(
                 &mut socket,
                 response,
                 &request_id,
                 state.limits.write_timeout_ms,
+                &headers,
             )
             .await;
+            audit_request(state, &peer, &request_id, "", "", status, error_code, 0, 0);
+            return result.map(|_| ());
         }
         Err(ReadFailure::Io(err)) => return Err(err),
     };
+
+    // Security and CORS headers are attached to every response, including
+    // errors and preflight replies. The Origin is only ever reflected when the
+    // configured allowlist says so.
+    let headers = response_headers(state, request.header("origin"));
 
     state.metrics.requests.fetch_add(1, Ordering::Relaxed);
 
@@ -250,7 +389,19 @@ pub(crate) async fn handle_connection(
     // handshake and then streams text frames, so it bypasses the usual
     // request/response pipeline.
     if request.method == "GET" && request.path == "/ws" && state.ws_enabled {
-        return handle_ws_upgrade(&mut socket, &request, state, &request_id).await;
+        let result = handle_ws_upgrade(&mut socket, &request, state, &request_id, &headers).await;
+        audit_request(
+            state,
+            &peer,
+            &request_id,
+            &request.method,
+            &request.path,
+            if result.is_ok() { 101 } else { 500 },
+            None,
+            0,
+            0,
+        );
+        return result;
     }
 
     let started = Instant::now();
@@ -260,17 +411,78 @@ pub(crate) async fn handle_connection(
         state.metrics.errors.fetch_add(1, Ordering::Relaxed);
     }
 
+    let status = response.status_code();
+    let error_code = response.error_code();
+    let tokens_in = response.tokens_in();
     let result = send_with_timeout(
         &mut socket,
         response,
         &request_id,
         state.limits.write_timeout_ms,
+        &headers,
     )
     .await;
+    let tokens_out = *result.as_ref().unwrap_or(&0);
     state
         .metrics
         .observe_latency(started.elapsed().as_millis() as u64);
-    result
+    audit_request(
+        state,
+        &peer,
+        &request_id,
+        &request.method,
+        &request.path,
+        status,
+        error_code,
+        tokens_in,
+        tokens_out,
+    );
+    result.map(|_| ())
+}
+
+/// Static hardening headers plus the CORS headers allowed by policy.
+fn response_headers(state: &AppState, origin: Option<&str>) -> Vec<(String, String)> {
+    let mut headers = crate::cors::cors_headers(&state.cors, origin);
+    headers.extend([
+        ("x-content-type-options".to_owned(), "nosniff".to_owned()),
+        ("x-frame-options".to_owned(), "DENY".to_owned()),
+        ("referrer-policy".to_owned(), "no-referrer".to_owned()),
+        ("cache-control".to_owned(), "no-store".to_owned()),
+    ]);
+    headers
+}
+
+/// Append exactly one audit event per handled request.
+#[allow(clippy::too_many_arguments)]
+fn audit_request(
+    state: &AppState,
+    peer: &SocketAddr,
+    request_id: &str,
+    method: &str,
+    path: &str,
+    status: u16,
+    error_code: Option<String>,
+    tokens_in: u64,
+    tokens_out: u64,
+) {
+    state.audit.record(crate::audit::AuditEvent {
+        ts_ms: now_ms(),
+        request_id: request_id.to_owned(),
+        method: method.to_owned(),
+        path: path.to_owned(),
+        status,
+        client_ip: peer.ip().to_string(),
+        tokens_in,
+        tokens_out,
+        error_code,
+    });
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
 }
 
 /// Perform the RFC 6455 upgrade on `GET /ws`, then stream generation events
@@ -280,6 +492,7 @@ async fn handle_ws_upgrade(
     request: &Request,
     state: &Arc<AppState>,
     request_id: &str,
+    extra_headers: &[(String, String)],
 ) -> Result<()> {
     let upgrade = request.header("upgrade").unwrap_or("");
     let connection = request.header("connection").unwrap_or("");
@@ -299,8 +512,15 @@ async fn handle_ws_upgrade(
     if let Some(message) = handshake_error {
         let mut response = error(400, message);
         response.set_request_id(request_id);
-        return send_with_timeout(socket, response, request_id, state.limits.write_timeout_ms)
-            .await;
+        return send_with_timeout(
+            socket,
+            response,
+            request_id,
+            state.limits.write_timeout_ms,
+            extra_headers,
+        )
+        .await
+        .map(|_| ());
     }
 
     let key = request.header("sec-websocket-key").unwrap_or("");
@@ -309,11 +529,21 @@ async fn handle_ws_upgrade(
         Err(err) => {
             let mut response = error(400, format!("invalid websocket handshake: {err}"));
             response.set_request_id(request_id);
-            return send_with_timeout(socket, response, request_id, state.limits.write_timeout_ms)
-                .await;
+            return send_with_timeout(
+                socket,
+                response,
+                request_id,
+                state.limits.write_timeout_ms,
+                extra_headers,
+            )
+            .await
+            .map(|_| ());
         }
     };
 
+    // Add the same hardening/CORS headers to the 101 handshake as to every
+    // other response; the raw upgrade bytes from `ws` end in `\r\n\r\n`.
+    let handshake = inject_handshake_headers(handshake, extra_headers);
     socket.write_all(&handshake).await?;
     socket.flush().await?;
 
@@ -370,11 +600,19 @@ async fn handle_ws_upgrade(
 }
 
 /// Best-effort `503` for a connection rejected by admission control.
-pub(crate) async fn reject_busy(mut socket: TcpStream, write_timeout_ms: u64) {
+pub(crate) async fn reject_busy(mut socket: TcpStream, state: &Arc<AppState>) {
     let request_id = next_request_id();
     let mut response = error(503, "too many connections");
     response.set_request_id(&request_id);
-    if let Err(err) = send_with_timeout(&mut socket, response, &request_id, write_timeout_ms).await
+    let headers = response_headers(state, None);
+    if let Err(err) = send_with_timeout(
+        &mut socket,
+        response,
+        &request_id,
+        state.limits.write_timeout_ms,
+        &headers,
+    )
+    .await
     {
         tracing::debug!("failed to send connection-limit rejection: {err}");
     }
@@ -385,10 +623,11 @@ async fn send_with_timeout(
     response: Response,
     request_id: &str,
     write_timeout_ms: u64,
-) -> Result<()> {
+    extra_headers: &[(String, String)],
+) -> Result<u64> {
     match timeout(
         Duration::from_millis(write_timeout_ms),
-        send_response(socket, response, request_id),
+        send_response(socket, response, request_id, extra_headers),
     )
     .await
     {
@@ -398,6 +637,29 @@ async fn send_with_timeout(
 }
 
 async fn dispatch(request: &Request, state: &Arc<AppState>, peer: &SocketAddr) -> Response {
+    // Authentication runs before routing so protected paths cannot be
+    // probed through method/path differences, and so health endpoints are
+    // protected too when keys are configured.
+    if let Err(failure) = crate::auth::authorize(&state.auth, &request.headers) {
+        let catalog_code = match failure.code {
+            401 => catalog::E_SECURITY_UNAUTHORIZED,
+            403 => catalog::E_SECURITY_FORBIDDEN,
+            _ => catalog::E_SERVING_INTERNAL,
+        };
+        let message = match failure.reason {
+            "missing_api_key" => "missing API key",
+            "invalid_api_key" => "invalid API key",
+            "no_api_keys_configured" => "server has no API keys configured",
+            _ => "request rejected",
+        };
+        return error_with_code(failure.code, catalog_code, failure.reason, message);
+    }
+
+    // CORS preflight never reaches a resource handler.
+    if request.method == "OPTIONS" {
+        return Response::text(204, String::new());
+    }
+
     // Rate limiting is opt-in and applies to POST (generation) endpoints.
     if request.method == "POST" {
         if let Some(limiter) = &state.rate_limiter {
@@ -441,7 +703,11 @@ async fn dispatch(request: &Request, state: &Arc<AppState>, peer: &SocketAddr) -
                 Response::json(200, json!({ "status": "ready" }))
             }
         }
-        ("GET", "/ws") => error(404, "websocket support is disabled"),
+        ("GET", "/ws") => error_coded(
+            404,
+            novium_errors::E_IO_NOT_FOUND,
+            "websocket support is disabled",
+        ),
         ("POST", "/shutdown") => {
             // Manual shutdown hook: the primary mechanism on Windows, where no
             // POSIX signal handlers are installed.
@@ -479,7 +745,7 @@ async fn dispatch(request: &Request, state: &Arc<AppState>, peer: &SocketAddr) -
         ("POST", "/v1/rerank") => handle_rerank(request, state),
         ("GET", "/metrics") => Response::text(200, state.metrics.render()),
         (_, path) if is_known_path(path) => error(405, "method not allowed"),
-        _ => error(404, "not found"),
+        _ => error_coded(404, novium_errors::E_IO_NOT_FOUND, "not found"),
     }
 }
 
@@ -753,7 +1019,13 @@ fn handle_rerank(request: &Request, state: &Arc<AppState>) -> Response {
     let embeddings = match state.generator.embed(texts) {
         Ok(embeddings) => embeddings,
         // The default `embed` implementation is the "unsupported" signal.
-        Err(err) => return error(501, format!("rerank unavailable: {err}")),
+        Err(err) => {
+            return error_coded(
+                501,
+                novium_errors::E_KERNEL_UNSUPPORTED,
+                format!("rerank unavailable: {err}"),
+            )
+        }
     };
     if embeddings.len() != count {
         return error(
@@ -963,11 +1235,25 @@ fn now_secs() -> u64 {
 // Response writing
 // ---------------------------------------------------------------------------
 
-async fn send_response(socket: &mut TcpStream, response: Response, request_id: &str) -> Result<()> {
+async fn send_response(
+    socket: &mut TcpStream,
+    response: Response,
+    request_id: &str,
+    extra_headers: &[(String, String)],
+) -> Result<u64> {
+    let tokens_out = response.tokens_out();
     match response {
         Response::Json { status, value } => {
             let body = serde_json::to_vec(&value)?;
-            write_buffered(socket, status, "application/json", &body, request_id).await?;
+            write_buffered(
+                socket,
+                status,
+                "application/json",
+                &body,
+                request_id,
+                extra_headers,
+            )
+            .await?;
         }
         Response::Text { status, body } => {
             write_buffered(
@@ -976,6 +1262,7 @@ async fn send_response(socket: &mut TcpStream, response: Response, request_id: &
                 "text/plain; charset=utf-8",
                 body.as_bytes(),
                 request_id,
+                extra_headers,
             )
             .await?;
         }
@@ -984,11 +1271,11 @@ async fn send_response(socket: &mut TcpStream, response: Response, request_id: &
             ctx,
             metrics,
         } => {
-            write_sse(socket, &mut rx, ctx, &metrics, request_id).await?;
+            return write_sse(socket, &mut rx, ctx, &metrics, request_id, extra_headers).await;
         }
     }
     socket.flush().await?;
-    Ok(())
+    Ok(tokens_out)
 }
 
 async fn write_buffered(
@@ -997,24 +1284,62 @@ async fn write_buffered(
     content_type: &str,
     body: &[u8],
     request_id: &str,
+    extra_headers: &[(String, String)],
 ) -> Result<()> {
     let header = format!(
-        "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nX-Request-Id: {}\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nX-Request-Id: {}\r\nConnection: close\r\n",
         status,
         reason_phrase(status),
         content_type,
         body.len(),
         request_id
     );
+    let header = append_headers(header, extra_headers);
     socket.write_all(header.as_bytes()).await?;
     socket.write_all(body).await?;
     Ok(())
 }
 
+/// Insert response headers into a WebSocket `101` handshake just before its
+/// terminating blank line.
+fn inject_handshake_headers(handshake: Vec<u8>, extra: &[(String, String)]) -> Vec<u8> {
+    if !handshake.ends_with(b"\r\n\r\n") {
+        return handshake;
+    }
+    let prefix = String::from_utf8_lossy(&handshake[..handshake.len() - 2]).into_owned();
+    append_headers(prefix, extra).into_bytes()
+}
+
+/// Append validated headers and terminate the header block.
+///
+/// Names and values are stripped of CR/LF so a configured value can never
+/// inject additional headers or split the response.
+fn append_headers(mut base: String, extra: &[(String, String)]) -> String {
+    for (name, value) in extra {
+        let safe_name: String = name
+            .chars()
+            .filter(|c| *c != '\r' && *c != '\n' && *c != ':')
+            .collect();
+        let safe_value: String = value.chars().filter(|c| *c != '\r' && *c != '\n').collect();
+        if safe_name.is_empty() {
+            continue;
+        }
+        base.push_str(&safe_name);
+        base.push_str(": ");
+        base.push_str(&safe_value);
+        base.push_str("\r\n");
+    }
+    base.push_str("\r\n");
+    base
+}
+
 fn reason_phrase(status: u16) -> &'static str {
     match status {
         200 => "OK",
+        204 => "No Content",
         400 => "Bad Request",
+        401 => "Unauthorized",
+        403 => "Forbidden",
         404 => "Not Found",
         405 => "Method Not Allowed",
         408 => "Request Timeout",
@@ -1044,14 +1369,17 @@ async fn write_sse(
     ctx: StreamCtx,
     metrics: &Metrics,
     request_id: &str,
-) -> Result<()> {
+    extra_headers: &[(String, String)],
+) -> Result<u64> {
     let header = format!(
-        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nX-Request-Id: {}\r\nConnection: close\r\nTransfer-Encoding: chunked\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nX-Request-Id: {}\r\nConnection: close\r\nTransfer-Encoding: chunked\r\n",
         request_id
     );
+    let header = append_headers(header, extra_headers);
     socket.write_all(header.as_bytes()).await?;
 
     let mut first = true;
+    let mut tokens_out = 0u64;
     while let Some(event) = rx.recv().await {
         if first {
             metrics.observe_ttft(ctx.started.elapsed().as_millis() as u64);
@@ -1059,6 +1387,7 @@ async fn write_sse(
         metrics
             .tokens
             .fetch_add(event.tokens as u64, Ordering::Relaxed);
+        tokens_out += event.tokens as u64;
         write_http_chunk(socket, stream_chunk(&ctx, &event, false, first).as_bytes()).await?;
         first = false;
 
@@ -1070,7 +1399,8 @@ async fn write_sse(
 
     write_http_chunk(socket, b"data: [DONE]\n\n").await?;
     socket.write_all(b"0\r\n\r\n").await?;
-    Ok(())
+    socket.flush().await?;
+    Ok(tokens_out)
 }
 
 async fn write_http_chunk(socket: &mut TcpStream, data: &[u8]) -> Result<()> {
@@ -1221,6 +1551,9 @@ mod tests {
             rate_limiter: limiter,
             health: None,
             ws_enabled: false,
+            auth: crate::AuthConfig::default(),
+            cors: crate::CorsConfig::default(),
+            audit: Arc::new(crate::AuditLog::new(16)),
         })
     }
 
@@ -1314,7 +1647,10 @@ mod tests {
         };
         assert_eq!(value["error"]["message"], "bad input");
         assert_eq!(value["error"]["type"], "invalid_request_error");
-        assert!(value["error"]["code"].is_null());
+        assert_eq!(value["error"]["code"], "E_SERVING_BAD_REQUEST");
+        assert_eq!(value["error"]["numeric"], 5001);
+        assert!(!value["error"]["remediation"].as_str().unwrap().is_empty());
+        assert_eq!(value["error"]["retryable"], false);
         assert!(value["error"]["request_id"]
             .as_str()
             .unwrap()
@@ -1332,6 +1668,23 @@ mod tests {
         };
         assert_eq!(value["error"]["type"], "server_error");
         assert_eq!(value["error"]["message"], "boom");
+        assert_eq!(value["error"]["code"], "E_SERVING_INTERNAL");
+        assert_eq!(value["error"]["numeric"], 5005);
+    }
+
+    #[test]
+    fn explicit_code_envelope_uses_catalog_metadata() {
+        let value = match error_coded(404, novium_errors::E_IO_NOT_FOUND, "missing") {
+            Response::Json { status, value } => {
+                assert_eq!(status, 404);
+                value
+            }
+            _ => panic!("expected JSON response"),
+        };
+        assert_eq!(value["error"]["code"], "E_IO_NOT_FOUND");
+        assert_eq!(value["error"]["numeric"], 9001);
+        assert_eq!(value["error"]["retryable"], false);
+        assert!(!value["error"]["remediation"].as_str().unwrap().is_empty());
     }
 
     #[test]
@@ -1436,6 +1789,8 @@ mod tests {
             Response::Json { status, value } => {
                 assert_eq!(status, 400);
                 assert_eq!(value["error"]["type"], "invalid_request_error");
+                assert_eq!(value["error"]["code"], "E_SERVING_BAD_REQUEST");
+                assert_eq!(value["error"]["numeric"], 5001);
                 assert!(value["error"]["message"]
                     .as_str()
                     .unwrap()
@@ -1458,6 +1813,10 @@ mod tests {
             Response::Json { status, value } => {
                 assert_eq!(status, 429);
                 assert_eq!(value["error"]["type"], "rate_limit_error");
+                assert_eq!(value["error"]["code"], "E_SERVING_RATE_LIMIT");
+                assert_eq!(value["error"]["numeric"], 5002);
+                assert_eq!(value["error"]["retryable"], true);
+                assert!(!value["error"]["remediation"].as_str().unwrap().is_empty());
             }
             _ => panic!("expected JSON error envelope"),
         }
@@ -1559,6 +1918,9 @@ mod tests {
             rate_limiter: None,
             health: None,
             ws_enabled: false,
+            auth: crate::AuthConfig::default(),
+            cors: crate::CorsConfig::default(),
+            audit: Arc::new(crate::AuditLog::new(16)),
         })
     }
 
@@ -1618,6 +1980,13 @@ mod tests {
         let request = post("/v1/rerank", r#"{"query":"q","documents":["a","b"]}"#);
         let response = dispatch(&request, &state, &peer()).await;
         assert_eq!(response.status_code(), 501);
+        match response {
+            Response::Json { value, .. } => {
+                assert_eq!(value["error"]["code"], "E_KERNEL_UNSUPPORTED");
+                assert_eq!(value["error"]["numeric"], 8001);
+            }
+            _ => panic!("expected JSON error envelope"),
+        }
     }
 
     #[tokio::test]
@@ -1673,6 +2042,9 @@ mod tests {
             rate_limiter: None,
             health: Some(Arc::clone(&health)),
             ws_enabled: false,
+            auth: crate::AuthConfig::default(),
+            cors: crate::CorsConfig::default(),
+            audit: Arc::new(crate::AuditLog::new(16)),
         });
 
         let response = dispatch(&get("/health"), &state, &peer()).await;
@@ -1707,5 +2079,228 @@ mod tests {
     #[test]
     fn ws_path_is_registered_as_known() {
         assert!(is_known_path("/ws"));
+    }
+
+    // --- request hardening -------------------------------------------------
+
+    fn state_with_security(
+        auth: crate::AuthConfig,
+        cors: crate::CorsConfig,
+        audit: Arc<crate::AuditLog>,
+    ) -> Arc<AppState> {
+        Arc::new(AppState {
+            generator: Arc::new(Mock),
+            metrics: Arc::new(Metrics::default()),
+            next_id: AtomicU64::new(1),
+            limits: ServerLimits::default(),
+            shutdown: ShutdownSignal::new(),
+            rate_limiter: None,
+            health: None,
+            ws_enabled: false,
+            auth,
+            cors,
+            audit,
+        })
+    }
+
+    #[test]
+    fn normalize_path_accepts_ordinary_paths() {
+        assert_eq!(normalize_path("/health").unwrap(), "/health");
+        assert_eq!(normalize_path("/v1/models?limit=2").unwrap(), "/v1/models");
+        assert_eq!(normalize_path("/v1/models#frag").unwrap(), "/v1/models");
+    }
+
+    #[test]
+    fn normalize_path_rejects_traversal_and_encoded_traversal() {
+        for target in [
+            "/v1/../etc",
+            "/../etc",
+            "/v1/..",
+            "/v1//models",
+            "/v1\\models",
+            "/v1/%2e%2e/etc",
+            "/v1/..%2fetc",
+            "/v1/%2e%2e%2fetc",
+            "/v1/%2F%2Fmodels",
+            "/v1/%5c..%5c",
+            "http://localhost/v1/models",
+        ] {
+            assert!(normalize_path(target).is_err(), "should reject {target}");
+        }
+    }
+
+    #[tokio::test]
+    async fn missing_host_header_is_rejected_with_400() {
+        let raw = "GET /health HTTP/1.1\r\nConnection: close\r\n\r\n";
+        let mut reader = raw.as_bytes();
+        let err = read_request(&mut reader, 1024, 1000).await.unwrap_err();
+        match err {
+            ReadFailure::Reject(status, message) => {
+                assert_eq!(status, 400);
+                assert!(message.contains("Host"));
+            }
+            other => panic!("expected 400 rejection, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn traversal_in_request_target_is_rejected_with_400() {
+        let raw = "GET /v1/../etc HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
+        let mut reader = raw.as_bytes();
+        let err = read_request(&mut reader, 1024, 1000).await.unwrap_err();
+        match err {
+            ReadFailure::Reject(status, message) => {
+                assert_eq!(status, 400);
+                assert!(message.contains("path"));
+            }
+            other => panic!("expected 400 rejection, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn auth_is_applied_before_routing_with_error_codes() {
+        let state = state_with_security(
+            crate::AuthConfig::new(vec!["secret".to_owned()]),
+            crate::CorsConfig::default(),
+            Arc::new(crate::AuditLog::new(8)),
+        );
+
+        let mut request = get("/health");
+        let response = dispatch(&request, &state, &peer()).await;
+        match response {
+            Response::Json { status, value } => {
+                assert_eq!(status, 401);
+                assert_eq!(value["error"]["code"], "missing_api_key");
+                assert_eq!(value["error"]["numeric"], 6001);
+                assert_eq!(value["error"]["type"], "invalid_request_error");
+            }
+            _ => panic!("expected JSON error envelope"),
+        }
+
+        request
+            .headers
+            .push(("x-api-key".to_owned(), "wrong".to_owned()));
+        let response = dispatch(&request, &state, &peer()).await;
+        match response {
+            Response::Json { status, value } => {
+                assert_eq!(status, 403);
+                assert_eq!(value["error"]["code"], "invalid_api_key");
+            }
+            _ => panic!("expected JSON error envelope"),
+        }
+
+        request.headers[0].1 = "secret".to_owned();
+        assert_eq!(dispatch(&request, &state, &peer()).await.status_code(), 200);
+    }
+
+    #[tokio::test]
+    async fn options_preflight_short_circuits_routing() {
+        let state = test_state(ServerLimits::default(), None);
+        let mut request = get("/v1/models");
+        request.method = "OPTIONS".to_owned();
+        assert_eq!(dispatch(&request, &state, &peer()).await.status_code(), 204);
+    }
+
+    #[tokio::test]
+    async fn security_and_cors_headers_are_sent_with_audit_event() {
+        let audit = Arc::new(crate::AuditLog::new(8));
+        let cors = crate::CorsConfig {
+            allowed_origins: vec!["https://good.example".to_owned()],
+            ..crate::CorsConfig::default()
+        };
+        let handle = crate::spawn_server_hardened(
+            Arc::new(Mock),
+            "127.0.0.1:0",
+            ServerLimits::default(),
+            crate::ServerSecurity::new(None, Some(cors), Some(Arc::clone(&audit))),
+        )
+        .await
+        .unwrap();
+
+        let mut stream = TcpStream::connect(handle.addr).await.unwrap();
+        stream
+            .write_all(
+                b"GET /health HTTP/1.1\r\nHost: localhost\r\nOrigin: https://good.example\r\nConnection: close\r\n\r\n",
+            )
+            .await
+            .unwrap();
+        let mut buf = Vec::new();
+        stream.read_to_end(&mut buf).await.unwrap();
+        let text = String::from_utf8_lossy(&buf);
+
+        assert!(text.contains("200 OK"), "{text}");
+        assert!(
+            text.contains("access-control-allow-origin: https://good.example"),
+            "{text}"
+        );
+        assert!(text.contains("x-content-type-options: nosniff"), "{text}");
+        assert!(text.contains("x-frame-options: DENY"), "{text}");
+        assert!(text.contains("referrer-policy: no-referrer"), "{text}");
+        assert!(text.contains("cache-control: no-store"), "{text}");
+
+        let events = audit.recent(10);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].status, 200);
+        assert_eq!(events[0].method, "GET");
+        assert_eq!(events[0].path, "/health");
+        assert_eq!(events[0].client_ip, "127.0.0.1");
+        handle.shutdown.trigger();
+    }
+
+    #[tokio::test]
+    async fn unlisted_origin_is_not_reflected() {
+        let handle = crate::spawn_server_hardened(
+            Arc::new(Mock),
+            "127.0.0.1:0",
+            ServerLimits::default(),
+            crate::ServerSecurity::default(),
+        )
+        .await
+        .unwrap();
+        let mut stream = TcpStream::connect(handle.addr).await.unwrap();
+        stream
+            .write_all(
+                b"GET /ready HTTP/1.1\r\nHost: localhost\r\nOrigin: https://evil.example\r\nConnection: close\r\n\r\n",
+            )
+            .await
+            .unwrap();
+        let mut buf = Vec::new();
+        stream.read_to_end(&mut buf).await.unwrap();
+        let text = String::from_utf8_lossy(&buf).to_ascii_lowercase();
+        assert!(!text.contains("access-control-allow-origin"), "{text}");
+        assert!(text.contains("vary: origin"), "{text}");
+        handle.shutdown.trigger();
+    }
+
+    #[tokio::test]
+    async fn audit_records_token_usage_for_completions() {
+        let audit = Arc::new(crate::AuditLog::new(8));
+        let handle = crate::spawn_server_hardened(
+            Arc::new(Mock),
+            "127.0.0.1:0",
+            ServerLimits::default(),
+            crate::ServerSecurity::new(None, None, Some(Arc::clone(&audit))),
+        )
+        .await
+        .unwrap();
+        let body = r#"{"prompt":"hello world"}"#;
+        let request = format!(
+            "POST /v1/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        let mut stream = TcpStream::connect(handle.addr).await.unwrap();
+        stream.write_all(request.as_bytes()).await.unwrap();
+        let mut buf = Vec::new();
+        stream.read_to_end(&mut buf).await.unwrap();
+        let text = String::from_utf8_lossy(&buf);
+        assert!(text.contains("200 OK"), "{text}");
+        assert_eq!(audit.recent(10).len(), 1);
+        let event = &audit.recent(1)[0];
+        assert_eq!(event.status, 200);
+        assert_eq!(event.path, "/v1/completions");
+        assert_eq!(event.tokens_in, 2);
+        assert_eq!(event.tokens_out, 1);
+        handle.shutdown.trigger();
     }
 }

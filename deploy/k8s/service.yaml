@@ -1,0 +1,20 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: nve
+  labels:
+    app: nve
+    app.kubernetes.io/name: novium-virtualization-engine
+spec:
+  type: ClusterIP
+  selector:
+    app: nve
+  ports:
+    - name: http
+      port: 8080
+      targetPort: http
+      protocol: TCP
+    - name: nvp1
+      port: 8081
+      targetPort: nvp1
+      protocol: TCP

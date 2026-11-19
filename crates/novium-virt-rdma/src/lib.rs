@@ -939,7 +939,7 @@ pub mod collectives {
 
     /// Connect to `addr` with the collective read/write timeouts applied.
     fn connect_with_timeout(addr: &str) -> Result<TcpEndpoint> {
-        let mut ep = TcpEndpoint::connect(addr)?;
+        let ep = TcpEndpoint::connect(addr)?;
         // The `stream` field is private to the parent module, which this child
         // module may access; timeouts guarantee no call can block indefinitely.
         ep.stream

@@ -8,7 +8,10 @@
 //! which hands back a channel of [`StreamEvent`]s; the same channel drives both
 //! buffered responses and chunked SSE streaming.
 
+pub mod audit;
+pub mod auth;
 pub mod chat;
+pub mod cors;
 pub mod health;
 pub mod http;
 pub mod limits;
@@ -24,12 +27,17 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
+use novium_errors::catalog::{self, ErrorCode};
+use novium_errors::http::type_for_status;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::net::TcpListener;
 use tokio::sync::mpsc::UnboundedReceiver;
 
+pub use audit::{AuditEvent, AuditLog};
+pub use auth::{authorize, AuthConfig, AuthFailure};
 pub use chat::{build_prompt, build_prompt_with_tools};
+pub use cors::{cors_headers, CorsConfig};
 pub use health::{HealthSnapshot, HealthState};
 pub use limits::{validate_request, ServerLimits};
 pub use ratelimit::{RateLimiter, TokenBucket};
@@ -240,6 +248,62 @@ impl Metrics {
 // Shared application state
 // ---------------------------------------------------------------------------
 
+/// Optional request-hardening components used by the hardened constructors.
+///
+/// Each field is optional so callers can enable authentication, CORS and
+/// auditing independently. [`ServerSecurity::from_env`] derives the policy
+/// from `NVE_API_KEYS` and `NVE_CORS_ORIGINS`, while [`Default`] leaves every
+/// component disabled (preserving the behaviour of the original serving APIs).
+#[derive(Clone)]
+pub struct ServerSecurity {
+    pub auth: Option<AuthConfig>,
+    pub cors: Option<CorsConfig>,
+    pub audit: Option<Arc<AuditLog>>,
+}
+
+impl ServerSecurity {
+    /// Build a security policy from the environment.
+    pub fn from_env() -> Self {
+        Self {
+            auth: Some(AuthConfig::from_env()),
+            cors: Some(CorsConfig::from_env()),
+            audit: Some(Arc::new(AuditLog::new(DEFAULT_AUDIT_CAPACITY))),
+        }
+    }
+
+    /// Convenience constructor enabling all three components explicitly.
+    pub fn new(
+        auth: Option<AuthConfig>,
+        cors: Option<CorsConfig>,
+        audit: Option<Arc<AuditLog>>,
+    ) -> Self {
+        Self { auth, cors, audit }
+    }
+}
+
+impl Default for ServerSecurity {
+    fn default() -> Self {
+        Self {
+            auth: None,
+            cors: None,
+            audit: None,
+        }
+    }
+}
+
+impl std::fmt::Debug for ServerSecurity {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ServerSecurity")
+            .field("auth", &self.auth.as_ref().map(|c| c.enabled))
+            .field("cors", &self.cors)
+            .field("audit", &self.audit.as_ref().map(|_| "enabled"))
+            .finish()
+    }
+}
+
+/// Default number of audit events kept in memory by [`ServerSecurity::from_env`].
+pub const DEFAULT_AUDIT_CAPACITY: usize = 1_000;
+
 pub(crate) struct AppState {
     pub(crate) generator: Arc<dyn TextGenerator>,
     pub(crate) metrics: Arc<Metrics>,
@@ -253,6 +317,13 @@ pub(crate) struct AppState {
     pub(crate) health: Option<Arc<crate::health::HealthState>>,
     /// Whether the `GET /ws` WebSocket upgrade endpoint is enabled.
     pub(crate) ws_enabled: bool,
+    /// API-key policy. Disabled by default for backwards compatibility.
+    pub(crate) auth: AuthConfig,
+    /// CORS policy. Restrictive by default (no origins allowed).
+    pub(crate) cors: CorsConfig,
+    /// Shared audit log. Always present so every request can be recorded;
+    /// callers that do not supply one get a bounded in-memory log.
+    pub(crate) audit: Arc<AuditLog>,
 }
 
 fn build_state(
@@ -272,6 +343,26 @@ fn build_state_with_backends(
     health: Option<Arc<crate::health::HealthState>>,
     ws_enabled: bool,
 ) -> Arc<AppState> {
+    build_state_hardened(
+        generator,
+        limits,
+        shutdown,
+        rate_limiter,
+        health,
+        ws_enabled,
+        ServerSecurity::default(),
+    )
+}
+
+fn build_state_hardened(
+    generator: Arc<dyn TextGenerator>,
+    limits: ServerLimits,
+    shutdown: ShutdownSignal,
+    rate_limiter: Option<Arc<RateLimiter>>,
+    health: Option<Arc<crate::health::HealthState>>,
+    ws_enabled: bool,
+    security: ServerSecurity,
+) -> Arc<AppState> {
     Arc::new(AppState {
         generator,
         metrics: Arc::new(Metrics::default()),
@@ -281,6 +372,11 @@ fn build_state_with_backends(
         rate_limiter,
         health,
         ws_enabled,
+        auth: security.auth.unwrap_or_default(),
+        cors: security.cors.unwrap_or_default(),
+        audit: security
+            .audit
+            .unwrap_or_else(|| Arc::new(AuditLog::new(DEFAULT_AUDIT_CAPACITY))),
     })
 }
 
@@ -348,7 +444,7 @@ async fn serve_loop(
                         Some(guard) => guard,
                         None => {
                             tracing::warn!("connection limit reached, rejecting {}", peer);
-                            http::reject_busy(socket, state.limits.write_timeout_ms).await;
+                            http::reject_busy(socket, &state).await;
                             return;
                         }
                     };
@@ -444,6 +540,82 @@ pub async fn spawn_server_with_policy(
     tokio::spawn(async move {
         if let Err(err) = serve_loop(listener, state, loop_shutdown, false).await {
             tracing::error!("server accept loop failed: {:#}", err);
+        }
+    });
+
+    Ok(ServerHandle {
+        addr: bound_addr,
+        shutdown,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Hardened serving APIs
+// ---------------------------------------------------------------------------
+
+/// Bind `addr` and serve with API-key authentication, CORS and auditing.
+///
+/// Each hardening component is optional via [`ServerSecurity`]; omitted
+/// components fall back to the same defaults used by [`run_server`] (disabled
+/// auth, restrictive CORS, bounded audit log).
+pub async fn run_server_hardened(
+    generator: Arc<dyn TextGenerator>,
+    addr: &str,
+    limits: ServerLimits,
+    shutdown: ShutdownSignal,
+    security: ServerSecurity,
+) -> anyhow::Result<()> {
+    limits.validate()?;
+    let listener = TcpListener::bind(addr).await?;
+    let bound_addr = listener.local_addr()?;
+    let state = build_state_hardened(
+        generator,
+        limits,
+        shutdown.clone(),
+        None,
+        None,
+        false,
+        security,
+    );
+    spawn_limiter_cleanup(&state, &shutdown);
+
+    tracing::info!(
+        "novium-virt-serve hardened server listening on http://{}",
+        bound_addr
+    );
+    serve_loop(listener, state, shutdown, false).await
+}
+
+/// Spawn a hardened server on the current Tokio runtime.
+///
+/// Returns the bound address and a shutdown handle, mirroring [`spawn_server`].
+/// Auditing can be observed through the `audit` field of the supplied
+/// [`ServerSecurity`] after requests have been served.
+pub async fn spawn_server_hardened(
+    generator: Arc<dyn TextGenerator>,
+    addr: &str,
+    limits: ServerLimits,
+    security: ServerSecurity,
+) -> anyhow::Result<ServerHandle> {
+    limits.validate()?;
+    let listener = TcpListener::bind(addr).await?;
+    let bound_addr = listener.local_addr()?;
+    let shutdown = ShutdownSignal::new();
+    let state = build_state_hardened(
+        generator,
+        limits,
+        shutdown.clone(),
+        None,
+        None,
+        false,
+        security,
+    );
+    spawn_limiter_cleanup(&state, &shutdown);
+
+    let loop_shutdown = shutdown.clone();
+    tokio::spawn(async move {
+        if let Err(err) = serve_loop(listener, state, loop_shutdown, false).await {
+            tracing::error!("hardened server accept loop failed: {:#}", err);
         }
     });
 
@@ -975,12 +1147,24 @@ pub struct EmbeddingResponse {
 // ---------------------------------------------------------------------------
 
 /// HTTP error object used for every non-2xx response.
+///
+/// Besides the conventional `message`, `type` and `request_id`, each error
+/// carries a machine-readable [`ErrorCode`] (both symbolic and numeric), an
+/// actionable remediation hint and a retryability flag from the shared
+/// `novium-errors` catalog.
 #[derive(Debug, Clone, Serialize)]
 pub struct ApiError {
     pub message: String,
     #[serde(rename = "type")]
     pub r#type: String,
+    /// Symbolic code, e.g. `"E_SERVING_RATE_LIMIT"`.
     pub code: Option<String>,
+    /// Numeric code from the catalog, e.g. `5002`.
+    pub numeric: u16,
+    /// Actionable hint describing how the caller can recover.
+    pub remediation: &'static str,
+    /// Whether retrying the request may succeed.
+    pub retryable: bool,
     /// Correlates the error with the `X-Request-Id` response header.
     pub request_id: String,
 }
@@ -995,20 +1179,45 @@ impl ApiError {
             message: message.into(),
             r#type: error_type.into(),
             code,
+            numeric: 0,
+            remediation: "See the API documentation for details.",
+            retryable: false,
             request_id: next_request_id(),
         }
     }
 
-    /// Build an error with the conventional `type` for an HTTP status.
+    /// Build an error directly from a catalog code, deriving the `type`,
+    /// remediation hint and retryability from its metadata.
+    pub fn for_code(code: ErrorCode, message: impl Into<String>) -> Self {
+        let info = catalog::describe(code);
+        Self {
+            message: message.into(),
+            r#type: type_for_status(info.http_status).to_owned(),
+            code: Some(catalog::code_name(info.code).to_owned()),
+            numeric: info.code.0,
+            remediation: info.remediation,
+            retryable: info.retryable,
+            request_id: next_request_id(),
+        }
+    }
+
+    /// Build an error with the conventional `type` and catalog code for an
+    /// HTTP status (see [`catalog::code_for_status`] for the mapping).
     pub fn for_status(status: u16, message: impl Into<String>) -> Self {
-        let kind = match status {
-            400 | 404 | 405 | 408 | 413 | 431 => "invalid_request_error",
-            429 => "rate_limit_error",
-            503 => "server_error",
-            500 => "server_error",
-            _ => "server_error",
-        };
-        Self::new(message, kind, None)
+        Self::for_code(catalog::code_for_status(status), message)
+    }
+
+    /// Override the machine-readable code of this error, refreshing every
+    /// field derived from the catalog (`code`, `numeric`, `remediation`,
+    /// `retryable` and `type`).
+    pub fn with_code(mut self, code: ErrorCode) -> Self {
+        let info = catalog::describe(code);
+        self.code = Some(catalog::code_name(info.code).to_owned());
+        self.numeric = info.code.0;
+        self.remediation = info.remediation;
+        self.retryable = info.retryable;
+        self.r#type = type_for_status(info.http_status).to_owned();
+        self
     }
 }
 
@@ -1228,11 +1437,30 @@ mod tests {
         let value = serde_json::to_value(err).unwrap();
         assert_eq!(value["message"], "not found");
         assert_eq!(value["type"], "invalid_request_error");
-        assert!(value["code"].is_null());
+        assert_eq!(value["code"], "E_SERVING_BAD_REQUEST");
+        assert_eq!(value["numeric"], 5001);
+        assert!(!value["remediation"].as_str().unwrap().is_empty());
+        assert_eq!(value["retryable"], false);
 
         let server = ApiError::new("boom", "server_error", Some("E500".into()));
         let value = serde_json::to_value(server).unwrap();
         assert_eq!(value["type"], "server_error");
         assert_eq!(value["code"], "E500");
+
+        let overridden =
+            ApiError::for_status(500, "slow down").with_code(novium_errors::E_SERVING_RATE_LIMIT);
+        let value = serde_json::to_value(overridden).unwrap();
+        assert_eq!(value["code"], "E_SERVING_RATE_LIMIT");
+        assert_eq!(value["numeric"], 5002);
+        assert_eq!(value["retryable"], true);
+        assert_eq!(value["type"], "rate_limit_error");
+    }
+
+    #[test]
+    fn server_security_defaults_disable_hardening() {
+        let security = ServerSecurity::default();
+        assert!(security.auth.is_none());
+        assert!(security.cors.is_none());
+        assert!(security.audit.is_none());
     }
 }

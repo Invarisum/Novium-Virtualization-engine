@@ -543,11 +543,41 @@ dependencies = [
 ]
 
 [[package]]
+name = "novium-errors"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "novium-fuzz"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "novium-transport",
+ "novium-virt-llm",
+ "novium-virt-rdma",
+ "novium-virt-serve",
+]
+
+[[package]]
 name = "novium-gguf-tools"
 version = "0.1.0"
 dependencies = [
  "anyhow",
  "novium-virt-llm",
+]
+
+[[package]]
+name = "novium-governor"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "novium-errors",
+ "serde",
+ "tracing",
 ]
 
 [[package]]
@@ -574,6 +604,10 @@ dependencies = [
  "anyhow",
  "novium-nano",
 ]
+
+[[package]]
+name = "novium-observe"
+version = "0.1.0"
 
 [[package]]
 name = "novium-parallel"
@@ -792,6 +826,7 @@ name = "novium-virt-serve"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "novium-errors",
  "novium-virt-build-info",
  "serde",
  "serde_json",

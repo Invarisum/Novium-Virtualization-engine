@@ -61,3 +61,9 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - run: cargo build --workspace
+
+  # Extended gates (doc/release tests, panic + license guards, all-features
+  # build, optional cross-target and coverage) live in the reusable workflow.
+  quality-gates:
+    name: Quality gates
+    uses: ./.github/workflows/quality.yml

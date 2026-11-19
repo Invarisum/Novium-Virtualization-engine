@@ -1,0 +1,44 @@
+services:
+  nve:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: novium/nve:1.0.0
+    container_name: nve
+    ports:
+      - "8080:8080"   # HTTP API
+      - "8081:8081"   # NVP1 binary protocol
+    environment:
+      NVE_ADDR: "0.0.0.0:8080"
+      NVE_MODEL: "/opt/nve/models/model.gguf"
+      NVE_MAX_BATCH: "32"
+      NVE_BINARY_ADDR: "0.0.0.0:8081"
+      NVE_API_KEYS: "${NVE_API_KEYS:-}"
+      RUST_LOG: "info"
+    volumes:
+      - ./models:/opt/nve/models:ro
+      - nve-data:/opt/nve/data
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8080/ready"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 60s
+    restart: unless-stopped
+    deploy:
+      resources:
+        limits:
+          cpus: "4.0"
+          memory: 8G
+        reservations:
+          cpus: "1.0"
+          memory: 2G
+    security_opt:
+      - no-new-privileges:true
+    read_only: true
+    tmpfs:
+      - /tmp:size=64m
+    stop_grace_period: 30s
+
+volumes:
+  nve-data:
