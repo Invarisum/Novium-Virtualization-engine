@@ -130,18 +130,21 @@ def main():
         qn, kn = T(p + "attn_q_norm.weight"), T(p + "attn_k_norm.weight")
         q = np.stack([[rms(h, qn, eps) for h in row] for row in q])
         k = np.stack([[rms(h, kn, eps) for h in row] for row in k])
+        # Qwen uses half-split rotate_half RoPE, not adjacent-pair rotation.
+        half = head_dim // 2
         for pos in range(n_tokens):
             ang = pos * freqs
             cos, sin = np.cos(ang), np.sin(ang)
             for arr in (q, k):
-                a, b = arr[pos, :, 0::2].copy(), arr[pos, :, 1::2].copy()
-                arr[pos, :, 0::2] = a * cos - b * sin
-                arr[pos, :, 1::2] = a * sin + b * cos
+                a, b = arr[pos, :, :half].copy(), arr[pos, :, half:].copy()
+                arr[pos, :, :half] = a * cos - b * sin
+                arr[pos, :, half:] = b * cos + a * sin
         attn = np.zeros((n_tokens, heads, head_dim), dtype=np.float32)
+        mask = np.triu(np.ones((n_tokens, n_tokens), dtype=bool), 1)
         for h in range(heads):
             kh = h % kv_heads
             scores = q[:, h, :] @ k[:, kh, :].T / np.sqrt(head_dim)
-            mask = np.triu(np.ones((n_tokens, n_tokens), dtype=bool), 1)
+            scores = scores.copy()
             scores[mask] = -1e9
             probs = np.exp(scores - scores.max(axis=1, keepdims=True))
             probs /= probs.sum(axis=1, keepdims=True)
@@ -158,6 +161,8 @@ def main():
         logits = x @ T("output.weight").T
     else:
         logits = emb @ x
+    if len(sys.argv) > 3:
+        logits.astype("<f4").tofile(sys.argv[3])
     ids = np.argsort(-logits)[:5]
     for i in ids:
         print(i, float(logits[i]))

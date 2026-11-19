@@ -62,6 +62,9 @@ Thumbs.db
 *.out
 
 # Test / coverage output
+/llama-ref*/
+/ref/
+*.zip
 nve-tiny-*.gguf
 coverage/
 .coverage

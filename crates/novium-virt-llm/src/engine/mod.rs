@@ -16,9 +16,8 @@ pub mod pipeline;
 pub mod sliding;
 pub mod speculative;
 
-use crate::graph::apply_rope;
 use crate::graph::attention::{
-    attention_from_pages, linear_batch, matvec, write_kv, AttentionConfig,
+    attention_from_pages, linear_batch, matvec, rope_for, write_kv, AttentionConfig,
 };
 use crate::graph::quant_matvec::{quantized_matvec, supports_fast_path};
 use crate::graph::{rms_norm, softmax};
@@ -77,6 +76,9 @@ pub struct InferenceEngine {
     pub fusion_enabled: bool,
     /// Unified heterogeneous device pool (Device Fusion).
     pub device_fusion: Option<novium_device_fusion::FusionSession>,
+    /// Optional per-layer activation trace for debugging real-model correctness.
+    pub debug_layer: Option<usize>,
+    pub debug_trace: Vec<(String, Vec<f32>)>,
     /// Sparse MoE expert-parallel configuration (None = dense/local routing).
     pub expert_parallel: Option<expert_parallel::ExpertParallelConfig>,
 }
@@ -135,6 +137,7 @@ fn attn_config(model: &Model) -> AttentionConfig {
         head_dim: c.head_dim,
         embedding_dim: c.embedding_dim,
         q_dim: c.num_heads * c.head_dim,
+        rope_half_split: c.architecture.starts_with("qwen"),
         max_seq_len: c.max_seq_len,
         rope_theta: c.rope_theta,
         rms_norm_eps: c.rms_norm_eps,
@@ -265,6 +268,8 @@ impl InferenceEngine {
             fused_qkv: false,
             fusion_enabled: false,
             device_fusion: None,
+            debug_layer: None,
+            debug_trace: Vec::new(),
             expert_parallel: None,
         }
     }
@@ -652,9 +657,17 @@ impl InferenceEngine {
                 continue;
             }
             let attn = self.attention_step(&q, &k, &v, req_id, layer, pos)?;
+            if self.debug_layer == Some(layer) {
+                self.debug_trace
+                    .push(("attn".into(), attn[..attn.len().min(16)].to_vec()));
+            }
             let proj = self.matvec_named(&layer_name("attn_output.weight"), &attn, q_dim, dim);
             for i in 0..dim {
                 x[i] += proj[i];
+            }
+            if self.debug_layer == Some(layer) {
+                self.debug_trace
+                    .push(("after_attn".into(), x[..dim.min(x.len())].to_vec()));
             }
 
             let ffn_norm = self.norm_weight(&layer_name("ffn_norm.weight"), dim);
@@ -678,6 +691,10 @@ impl InferenceEngine {
             };
             for i in 0..dim {
                 x[i] += ffn[i];
+            }
+            if self.debug_layer == Some(layer) {
+                self.debug_trace
+                    .push(("after_ffn".into(), x[..dim.min(x.len())].to_vec()));
             }
             let _ = (head_dim, theta);
         }
@@ -793,18 +810,8 @@ impl InferenceEngine {
         let mut q = q.to_vec();
         let mut k = k.to_vec();
         self.apply_qk_norm(layer, &mut q, &mut k, self.attn_cfg.head_dim)?;
-        apply_rope(
-            &mut q,
-            self.attn_cfg.head_dim,
-            pos,
-            self.attn_cfg.rope_theta,
-        );
-        apply_rope(
-            &mut k,
-            self.attn_cfg.head_dim,
-            pos,
-            self.attn_cfg.rope_theta,
-        );
+        rope_for(&mut q, &self.attn_cfg, pos);
+        rope_for(&mut k, &self.attn_cfg, pos);
         write_kv(
             &mut self.kv_store,
             req_id,
@@ -961,7 +968,7 @@ impl InferenceEngine {
             cfg.head_dim,
             cfg.num_heads * cfg.head_dim,
         );
-        let (intermediate, eps, theta) = (cfg.intermediate_size, cfg.rms_norm_eps, cfg.rope_theta);
+        let (intermediate, eps) = (cfg.intermediate_size, cfg.rms_norm_eps);
         let n = tokens.len();
         for (i, _) in tokens.iter().enumerate() {
             self.ensure_blocks(req_id, start_pos + i)?;
@@ -1007,18 +1014,8 @@ impl InferenceEngine {
                     &mut kb[i * kv_dim..(i + 1) * kv_dim],
                     head_dim,
                 )?;
-                novium_virt_kernels::rope_inplace(
-                    &mut qb[i * q_dim..(i + 1) * q_dim],
-                    head_dim,
-                    pos,
-                    theta,
-                );
-                novium_virt_kernels::rope_inplace(
-                    &mut kb[i * kv_dim..(i + 1) * kv_dim],
-                    head_dim,
-                    pos,
-                    theta,
-                );
+                rope_for(&mut qb[i * q_dim..(i + 1) * q_dim], &self.attn_cfg, pos);
+                rope_for(&mut kb[i * kv_dim..(i + 1) * kv_dim], &self.attn_cfg, pos);
                 self.kv_store.put_kv_f32(
                     req_id,
                     layer,

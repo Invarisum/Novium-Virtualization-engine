@@ -160,6 +160,21 @@ async fn main() -> Result<()> {
                 );
             }
         }
+        "dump-logits" => {
+            let model_path = arg(&args, "--model", "");
+            let text = arg(&args, "--text", "The capital of France is");
+            let out = arg(&args, "--out", "ours.f32");
+            let mut engine = load_engine(&model_path, false, 2048, None)?;
+            let ids = engine.tokenizer.encode(&text);
+            let hidden = engine.prefill(&ids)?;
+            let logits = engine.logits(&hidden);
+            let mut bytes = Vec::with_capacity(logits.len() * 4);
+            for v in &logits {
+                bytes.extend_from_slice(&v.to_le_bytes());
+            }
+            std::fs::write(&out, bytes)?;
+            println!("wrote {} logits to {}", logits.len(), out);
+        }
         "logits" => {
             let model_path = arg(&args, "--model", "");
             let text = arg(&args, "--text", "The capital of France is");
@@ -177,8 +192,66 @@ async fn main() -> Result<()> {
                 );
             }
             let probe: usize = arg(&args, "--token", "0").parse()?;
-            if let Some((rank, (_, score))) = top.iter().enumerate().find(|(_, (id, _))| *id == probe) {
+            if let Some((rank, (_, score))) =
+                top.iter().enumerate().find(|(_, (id, _))| *id == probe)
+            {
                 println!("probe {probe}: rank {rank} score {score:.4}");
+            }
+        }
+        "layers" => {
+            let model_path = arg(&args, "--model", "");
+            let token: u32 = arg(&args, "--token", "785").parse()?;
+            let model = novium_virt_llm::Model::load(&model_path)?;
+            let layers = model.config().num_layers;
+            let spec =
+                novium_virt_llm::model::gguf::TokenizerSpec::from_metadata(model.metadata())?;
+            let tok = novium_virt_llm::tokenize::Tokenizer::from_spec(&spec)?;
+            let mut engine = novium_virt_llm::InferenceEngine::new(model, tok, 64, 0);
+            let mut h = engine.embed(token);
+            for l in 0..layers {
+                let rid = 100 + l as u64;
+                h = engine.forward_range(&h, token, 0, rid, l, l + 1)?;
+                println!("{} {:?}", l, &h[..4.min(h.len())]);
+                let _ = engine.kv_store.free_request(rid);
+            }
+        }
+        "probe" => {
+            let model_path = arg(&args, "--model", "");
+            let layer: usize = arg(&args, "--layer", "0").parse()?;
+            let token: u32 = arg(&args, "--token", "785").parse()?;
+            let model = novium_virt_llm::Model::load(&model_path)?;
+            let cfg = model.config().clone();
+            let dim = cfg.embedding_dim;
+            let e = match model.tensor_f32("token_embd.weight") {
+                Some(t) => {
+                    let start = token as usize * dim;
+                    t[start..(start + dim).min(t.len())].to_vec()
+                }
+                None => vec![0.0; dim],
+            };
+            let norm = match model.tensor_f32(&format!("blk.{}.attn_norm.weight", layer)) {
+                Some(w) => w[..dim.min(w.len())].to_vec(),
+                None => vec![1.0; dim],
+            };
+            let xn = novium_virt_llm::graph::rms_norm(&e, &norm, cfg.rms_norm_eps);
+            let w = model
+                .tensor_f32(&format!("blk.{}.attn_q.weight", layer))
+                .expect("q weight")
+                .into_owned();
+            let out_dim = cfg.num_heads * cfg.head_dim;
+            let q = novium_virt_llm::graph::attention::matvec(&xn, &w, dim, out_dim);
+            println!("x0..8 {:?}", &xn[..8]);
+            println!("q0..8 {:?}", &q[..8]);
+            let spec =
+                novium_virt_llm::model::gguf::TokenizerSpec::from_metadata(model.metadata())?;
+            let tok = novium_virt_llm::tokenize::Tokenizer::from_spec(&spec)?;
+            let mut engine = novium_virt_llm::InferenceEngine::new(model, tok, 64, 0);
+            engine.debug_layer = Some(layer);
+            let h = engine.embed(token);
+            let out = engine.forward_range(&h, token, 0, 77, layer, layer + 1)?;
+            println!("layer{} out0..8 {:?}", layer, &out[..8.min(out.len())]);
+            for (name, vals) in &engine.debug_trace {
+                println!("{name} 0..8 {:?}", &vals[..8.min(vals.len())]);
             }
         }
         "model-info" => {
@@ -302,6 +375,7 @@ async fn main() -> Result<()> {
             }
             let prompt = arg(&args, "--prompt", "Hello");
             let max_tokens: usize = arg(&args, "--max-tokens", "64").parse()?;
+            let temperature: f32 = arg(&args, "--temperature", "0.8").parse()?;
             let edge = if args.iter().any(|a| a == "--edge") {
                 Some(EdgeProfile::default())
             } else {
@@ -313,6 +387,7 @@ async fn main() -> Result<()> {
                 arg(&args, "--ram-cache-mb", "2048").parse()?,
                 edge,
             )?;
+            engine.params.temperature = temperature;
             if !args.iter().any(|a| a == "--edge") {
                 engine.tensor_parallel = arg(&args, "--tensor-parallel", "1").parse()?;
             }

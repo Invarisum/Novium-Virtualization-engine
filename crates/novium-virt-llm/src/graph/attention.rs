@@ -11,6 +11,8 @@ pub struct AttentionConfig {
     pub embedding_dim: usize,
     /// Query dimension = num_heads * head_dim (can exceed embedding_dim).
     pub q_dim: usize,
+    /// Qwen-style half-split RoPE vs Llama-style adjacent-pair RoPE.
+    pub rope_half_split: bool,
     pub max_seq_len: usize,
     pub rope_theta: f32,
     pub rms_norm_eps: f32,
@@ -60,8 +62,8 @@ impl AttentionLayer {
         let mut q = matvec(hidden, q_weight, dim, q_dim);
         let mut k = matvec(hidden, k_weight, dim, kv_dim);
         let v = matvec(hidden, v_weight, dim, kv_dim);
-        apply_rope(&mut q, cfg.head_dim, pos, cfg.rope_theta);
-        apply_rope(&mut k, cfg.head_dim, pos, cfg.rope_theta);
+        rope_for(&mut q, cfg, pos);
+        rope_for(&mut k, cfg, pos);
         write_kv(kv_store, req_id, layer, pos, cfg, &k, &v)?;
         let attn = attention_from_kv(&q, kv_store, req_id, layer, pos, cfg)?;
         Ok(matvec(&attn, o_weight, q_dim, dim))
@@ -295,6 +297,33 @@ pub fn apply_rope(x: &mut [f32], head_dim: usize, pos: usize, theta: f32) {
     }
 }
 
+/// Qwen-style half-split RoPE: pair dimension `i` with `i + head_dim/2`.
+pub fn apply_rope_half_split(x: &mut [f32], head_dim: usize, pos: usize, theta: f32) {
+    if head_dim % 2 != 0 {
+        return;
+    }
+    let half = head_dim / 2;
+    for i in 0..half {
+        let freq = theta.powf(-(2.0 * i as f32) / head_dim as f32);
+        let angle = pos as f32 * freq;
+        let cos = angle.cos();
+        let sin = angle.sin();
+        let x0 = x[i];
+        let x1 = x[i + half];
+        x[i] = x0 * cos - x1 * sin;
+        x[i + half] = x1 * cos + x0 * sin;
+    }
+}
+
+/// Apply the configured RoPE style to one head vector.
+pub fn rope_for(x: &mut [f32], cfg: &AttentionConfig, pos: usize) {
+    if cfg.rope_half_split {
+        apply_rope_half_split(x, cfg.head_dim, pos, cfg.rope_theta);
+    } else {
+        apply_rope(x, cfg.head_dim, pos, cfg.rope_theta);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -322,6 +351,7 @@ mod tests {
             head_dim: 2,
             embedding_dim: 2,
             q_dim: 2,
+            rope_half_split: false,
             max_seq_len: 16,
             rope_theta: 10000.0,
             rms_norm_eps: 1e-5,
