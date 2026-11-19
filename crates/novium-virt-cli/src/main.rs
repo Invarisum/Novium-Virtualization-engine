@@ -160,6 +160,52 @@ async fn main() -> Result<()> {
                 );
             }
         }
+        "logits" => {
+            let model_path = arg(&args, "--model", "");
+            let text = arg(&args, "--text", "The capital of France is");
+            let mut engine = load_engine(&model_path, false, 2048, None)?;
+            let ids = engine.tokenizer.encode(&text);
+            let hidden = engine.prefill(&ids)?;
+            let logits = engine.logits(&hidden);
+            let mut top: Vec<(usize, f32)> = logits.iter().copied().enumerate().collect();
+            top.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+            for &(id, score) in top.iter().take(12) {
+                println!(
+                    "{id:6} {:12.4} {:?}",
+                    score,
+                    engine.tokenizer.decode(&[id as u32])
+                );
+            }
+            let probe: usize = arg(&args, "--token", "0").parse()?;
+            if let Some((rank, (_, score))) = top.iter().enumerate().find(|(_, (id, _))| *id == probe) {
+                println!("probe {probe}: rank {rank} score {score:.4}");
+            }
+        }
+        "model-info" => {
+            let model_path = arg(&args, "--model", "");
+            let model = novium_virt_llm::Model::open_tiered(&model_path, 0, 0)?;
+            println!("{:#?}", model.config());
+        }
+        "tokens" => {
+            let model_path = arg(&args, "--model", "");
+            let text = arg(&args, "--text", "The capital of France is");
+            let model = novium_virt_llm::Model::open_tiered(&model_path, 0, 0)?;
+            let spec =
+                novium_virt_llm::model::gguf::TokenizerSpec::from_metadata(model.metadata())?;
+            let tok = novium_virt_llm::tokenize::Tokenizer::from_spec(&spec)?;
+            let ids_arg = arg(&args, "--ids", "");
+            if ids_arg.is_empty() {
+                let ids = tok.encode(&text);
+                println!("ids: {:?}", ids);
+                println!("roundtrip: {:?}", tok.decode(&ids));
+            } else {
+                let ids: Vec<u32> = ids_arg
+                    .split(',')
+                    .filter_map(|s| s.trim().parse().ok())
+                    .collect();
+                println!("decoded: {:?}", tok.decode(&ids));
+            }
+        }
         "fuse" => {
             let policy = match arg(&args, "--policy", "balanced").to_lowercase().as_str() {
                 "latency" => novium_device_fusion::FusionPolicy::Latency,

@@ -1,7 +1,6 @@
 //! Paged attention with GGUF-correct weight layout and batched linear helpers.
 
 use anyhow::Result;
-use novium_virt_kernels::matmul_f32;
 use novium_virt_kvcache::PagedKvStore;
 
 #[derive(Debug, Clone)]
@@ -10,6 +9,8 @@ pub struct AttentionConfig {
     pub num_kv_heads: usize,
     pub head_dim: usize,
     pub embedding_dim: usize,
+    /// Query dimension = num_heads * head_dim (can exceed embedding_dim).
+    pub q_dim: usize,
     pub max_seq_len: usize,
     pub rope_theta: f32,
     pub rms_norm_eps: f32,
@@ -54,15 +55,16 @@ impl AttentionLayer {
     ) -> Result<Vec<f32>> {
         let cfg = &self.cfg;
         let dim = cfg.embedding_dim;
+        let q_dim = cfg.q_dim;
         let kv_dim = cfg.kv_dim();
-        let mut q = matvec(hidden, q_weight, dim, dim);
+        let mut q = matvec(hidden, q_weight, dim, q_dim);
         let mut k = matvec(hidden, k_weight, dim, kv_dim);
         let v = matvec(hidden, v_weight, dim, kv_dim);
         apply_rope(&mut q, cfg.head_dim, pos, cfg.rope_theta);
         apply_rope(&mut k, cfg.head_dim, pos, cfg.rope_theta);
         write_kv(kv_store, req_id, layer, pos, cfg, &k, &v)?;
         let attn = attention_from_kv(&q, kv_store, req_id, layer, pos, cfg)?;
-        Ok(matvec(&attn, o_weight, dim, dim))
+        Ok(matvec(&attn, o_weight, q_dim, dim))
     }
 }
 
@@ -172,7 +174,8 @@ pub fn attention_from_kv(
     attention_from_pages(q, &kmat, &vmat, &table, cfg, pos)
 }
 
-/// Batched linear op: X[b,in_dim] @ W[out_dim,in_dim]^T -> Y[b,out_dim].
+/// Batched linear op with GGUF weight layout `[in_dim, out_dim]`:
+/// flat index for input `j`, output `i` is `j * out_dim + i`.
 pub fn linear_batch(
     x: &[f32],
     w: &[f32],
@@ -181,7 +184,20 @@ pub fn linear_batch(
     in_dim: usize,
     out_dim: usize,
 ) {
-    matmul_f32(x, w, y, batch, out_dim, in_dim);
+    if in_dim == 0 || out_dim == 0 || w.len() < in_dim * out_dim || x.len() < batch * in_dim {
+        y.fill(0.0);
+        return;
+    }
+    for b in 0..batch {
+        let xrow = &x[b * in_dim..(b + 1) * in_dim];
+        for i in 0..out_dim {
+            let mut acc = 0.0f32;
+            for (j, &xv) in xrow.iter().enumerate() {
+                acc += xv * w[j * out_dim + i];
+            }
+            y[b * out_dim + i] = acc;
+        }
+    }
 }
 
 /// Batched requests processed through attention (single-request loops, shared KV pool).
@@ -305,6 +321,7 @@ mod tests {
             num_kv_heads: 1,
             head_dim: 2,
             embedding_dim: 2,
+            q_dim: 2,
             max_seq_len: 16,
             rope_theta: 10000.0,
             rms_norm_eps: 1e-5,

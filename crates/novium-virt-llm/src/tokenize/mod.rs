@@ -21,6 +21,10 @@ pub struct Tokenizer {
     special_ids: HashSet<u32>,
     /// map from raw UTF-8 byte value -> id of its `<0xXX>` fallback token
     byte_tokens: HashMap<u8, u32>,
+    /// GPT-2 style byte ↔ unicode mapping used by qwen-style GGUF tokenizers.
+    byte_map: HashMap<u8, char>,
+    char_map: HashMap<char, u8>,
+    byte_level: bool,
     add_bos: bool,
     add_eos: bool,
 }
@@ -41,6 +45,9 @@ impl Tokenizer {
             merge_ranks: HashMap::new(),
             special_ids,
             byte_tokens,
+            byte_map: HashMap::new(),
+            char_map: HashMap::new(),
+            byte_level: false,
             add_bos: true,
             add_eos: true,
         }
@@ -65,6 +72,12 @@ impl Tokenizer {
         let mut scores = spec.scores.clone();
         scores.resize(spec.tokens.len(), 0.0);
 
+        let (byte_map, char_map) = byte_unicode_tables();
+        let byte_level = spec
+            .tokens
+            .iter()
+            .any(|t| t.chars().any(|c| ('\u{0100}'..='\u{017f}').contains(&c)));
+
         Ok(Self {
             vocab: spec.tokens.clone(),
             scores,
@@ -74,6 +87,9 @@ impl Tokenizer {
             merge_ranks,
             special_ids,
             byte_tokens,
+            byte_map,
+            char_map,
+            byte_level,
             add_bos: spec.add_bos,
             add_eos: spec.add_eos,
         })
@@ -158,8 +174,58 @@ impl Tokenizer {
     }
 
     fn encode_normal(&self, text: &str, out: &mut Vec<u32>) {
-        for piece in pre_tokenize(text) {
-            self.encode_piece(&piece, out);
+        if self.byte_level {
+            let mapped: String = text
+                .as_bytes()
+                .iter()
+                .map(|&b| self.byte_map.get(&b).copied().unwrap_or(b as char))
+                .collect();
+            self.encode_mapped(&mapped, out);
+        } else {
+            for piece in pre_tokenize(text) {
+                self.encode_piece(&piece, out);
+            }
+        }
+    }
+
+    /// BPE over a byte-mapped string (one symbol per unicode char).
+    fn encode_mapped(&self, mapped: &str, out: &mut Vec<u32>) {
+        let mut symbols: Vec<String> = mapped.chars().map(|c| c.to_string()).collect();
+        loop {
+            let mut best_rank: Option<u32> = None;
+            let mut best_idx = 0usize;
+            for i in 0..symbols.len().saturating_sub(1) {
+                if let Some(&rank) = self
+                    .merge_ranks
+                    .get(&(symbols[i].clone(), symbols[i + 1].clone()))
+                {
+                    if best_rank.map_or(true, |r| rank < r) {
+                        best_rank = Some(rank);
+                        best_idx = i;
+                    }
+                }
+            }
+            match best_rank {
+                Some(_) => {
+                    let merged = format!("{}{}", symbols[best_idx], symbols[best_idx + 1]);
+                    symbols[best_idx] = merged;
+                    symbols.remove(best_idx + 1);
+                }
+                None => break,
+            }
+        }
+        for sym in symbols {
+            if let Some(&id) = self.token_to_id.get(&sym) {
+                out.push(id);
+            } else {
+                for ch in sym.chars() {
+                    if let Some(&b) = self.char_map.get(&ch) {
+                        if let Some(&id) = self.byte_tokens.get(&b) {
+                            out.push(id);
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -266,6 +332,15 @@ impl Tokenizer {
             }
             if let Some(b) = parse_byte_token(piece) {
                 bytes.push(b);
+            } else if self.byte_level {
+                for ch in piece.chars() {
+                    if let Some(&b) = self.char_map.get(&ch) {
+                        bytes.push(b);
+                    } else {
+                        let mut buf = [0u8; 4];
+                        bytes.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
+                    }
+                }
             } else {
                 bytes.extend_from_slice(piece.as_bytes());
             }
@@ -277,6 +352,32 @@ impl Tokenizer {
 // -------------------------------------------------------------------------
 // Helpers
 // -------------------------------------------------------------------------
+
+/// GPT-2 / Qwen byte-to-unicode mapping (space → `Ġ`, newline → `Ċ`, …).
+fn byte_unicode_tables() -> (HashMap<u8, char>, HashMap<char, u8>) {
+    let mut bs: Vec<u8> = Vec::new();
+    bs.extend(33..=126u8);
+    bs.extend(161..=172u8);
+    bs.extend(174..=255u8);
+    let mut cs: Vec<u32> = bs.iter().map(|&b| b as u32).collect();
+    let mut n = 0u32;
+    for b in 0u8..=255 {
+        if !bs.contains(&b) {
+            bs.push(b);
+            cs.push(256 + n);
+            n += 1;
+        }
+    }
+    let mut byte_map = HashMap::with_capacity(256);
+    let mut char_map = HashMap::with_capacity(256);
+    for (&b, &c) in bs.iter().zip(cs.iter()) {
+        if let Some(ch) = char::from_u32(c) {
+            byte_map.insert(b, ch);
+            char_map.insert(ch, b);
+        }
+    }
+    (byte_map, char_map)
+}
 
 fn build_token_to_id(vocab: &[String]) -> HashMap<String, u32> {
     let mut map = HashMap::with_capacity(vocab.len());

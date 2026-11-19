@@ -134,6 +134,7 @@ fn attn_config(model: &Model) -> AttentionConfig {
         num_kv_heads: c.num_kv_heads,
         head_dim: c.head_dim,
         embedding_dim: c.embedding_dim,
+        q_dim: c.num_heads * c.head_dim,
         max_seq_len: c.max_seq_len,
         rope_theta: c.rope_theta,
         rms_norm_eps: c.rms_norm_eps,
@@ -581,6 +582,7 @@ impl InferenceEngine {
         let theta = cfg.rope_theta;
         let head_dim = cfg.head_dim;
         let kv_dim = cfg.num_kv_heads * cfg.head_dim;
+        let q_dim = cfg.num_heads * cfg.head_dim;
         let intermediate = cfg.intermediate_size;
 
         for layer in start_layer..end_layer.min(cfg.num_layers) {
@@ -615,7 +617,7 @@ impl InferenceEngine {
                 )
                 .to_vec();
                 (
-                    fusion::fused_norm_matvec(&x, &norm, &qw, eps, dim, dim),
+                    fusion::fused_norm_matvec(&x, &norm, &qw, eps, dim, q_dim),
                     fusion::fused_norm_matvec(&x, &norm, &kw, eps, dim, kv_dim),
                     fusion::fused_norm_matvec(&x, &norm, &vw, eps, dim, kv_dim),
                 )
@@ -638,10 +640,10 @@ impl InferenceEngine {
                     &layer_name("attn_v.weight"),
                 )
                 .to_vec();
-                decode_opt::fused_qkv(&xn, &qw, &kw, &vw, dim, dim, kv_dim)
+                decode_opt::fused_qkv(&xn, &qw, &kw, &vw, dim, q_dim, kv_dim)
             } else {
                 (
-                    self.matvec_named(&layer_name("attn_q.weight"), &xn, dim, dim),
+                    self.matvec_named(&layer_name("attn_q.weight"), &xn, dim, q_dim),
                     self.matvec_named(&layer_name("attn_k.weight"), &xn, dim, kv_dim),
                     self.matvec_named(&layer_name("attn_v.weight"), &xn, dim, kv_dim),
                 )
@@ -650,7 +652,7 @@ impl InferenceEngine {
                 continue;
             }
             let attn = self.attention_step(&q, &k, &v, req_id, layer, pos)?;
-            let proj = self.matvec_named(&layer_name("attn_output.weight"), &attn, dim, dim);
+            let proj = self.matvec_named(&layer_name("attn_output.weight"), &attn, q_dim, dim);
             for i in 0..dim {
                 x[i] += proj[i];
             }
@@ -746,6 +748,38 @@ impl InferenceEngine {
         self.gpu_attention.is_some()
     }
 
+    /// Qwen3-style per-head Q/K RMSNorm (no-op when the model has no such tensors).
+    fn apply_qk_norm(
+        &mut self,
+        layer: usize,
+        q: &mut [f32],
+        k: &mut [f32],
+        head_dim: usize,
+    ) -> Result<()> {
+        if head_dim == 0 || q.len() % head_dim != 0 || k.len() % head_dim != 0 {
+            return Ok(());
+        }
+        let qname = format!("blk.{}.attn_q_norm.weight", layer);
+        let kname = format!("blk.{}.attn_k_norm.weight", layer);
+        if self.model.reader().find_tensor(&qname).is_none()
+            && self.model.reader().find_tensor(&kname).is_none()
+        {
+            return Ok(());
+        }
+        let eps = self.model.config().rms_norm_eps;
+        let qn = self.norm_weight(&qname, head_dim);
+        let kn = self.norm_weight(&kname, head_dim);
+        for head in q.chunks_exact_mut(head_dim) {
+            let src = head.to_vec();
+            head.copy_from_slice(&rms_norm(&src, &qn, eps));
+        }
+        for head in k.chunks_exact_mut(head_dim) {
+            let src = head.to_vec();
+            head.copy_from_slice(&rms_norm(&src, &kn, eps));
+        }
+        Ok(())
+    }
+
     /// RoPE + KV write + attention (GPU kernel when enabled, CPU otherwise).
     fn attention_step(
         &mut self,
@@ -758,6 +792,7 @@ impl InferenceEngine {
     ) -> Result<Vec<f32>> {
         let mut q = q.to_vec();
         let mut k = k.to_vec();
+        self.apply_qk_norm(layer, &mut q, &mut k, self.attn_cfg.head_dim)?;
         apply_rope(
             &mut q,
             self.attn_cfg.head_dim,
@@ -920,10 +955,11 @@ impl InferenceEngine {
             return Ok(vec![0.0; self.model.config().embedding_dim]);
         }
         let cfg: crate::model::ModelConfig = self.model.config().clone();
-        let (dim, kv_dim, head_dim) = (
+        let (dim, kv_dim, head_dim, q_dim) = (
             cfg.embedding_dim,
             cfg.num_kv_heads * cfg.head_dim,
             cfg.head_dim,
+            cfg.num_heads * cfg.head_dim,
         );
         let (intermediate, eps, theta) = (cfg.intermediate_size, cfg.rms_norm_eps, cfg.rope_theta);
         let n = tokens.len();
@@ -957,16 +993,22 @@ impl InferenceEngine {
             }
             let norm = self.norm_weight(&lname("attn_norm.weight"), dim);
             let xn = rms_norm_rows(&x, &norm, dim, eps);
-            let mut qb = vec![0.0f32; n * dim];
+            let mut qb = vec![0.0f32; n * q_dim];
             let mut kb = vec![0.0f32; n * kv_dim];
             let mut vb = vec![0.0f32; n * kv_dim];
-            self.parallel_linear(&lname("attn_q.weight"), &xn, &mut qb, n, dim, dim)?;
+            self.parallel_linear(&lname("attn_q.weight"), &xn, &mut qb, n, dim, q_dim)?;
             self.parallel_linear(&lname("attn_k.weight"), &xn, &mut kb, n, dim, kv_dim)?;
             self.parallel_linear(&lname("attn_v.weight"), &xn, &mut vb, n, dim, kv_dim)?;
             for i in 0..n {
                 let pos = start_pos + i;
+                self.apply_qk_norm(
+                    layer,
+                    &mut qb[i * q_dim..(i + 1) * q_dim],
+                    &mut kb[i * kv_dim..(i + 1) * kv_dim],
+                    head_dim,
+                )?;
                 novium_virt_kernels::rope_inplace(
-                    &mut qb[i * dim..(i + 1) * dim],
+                    &mut qb[i * q_dim..(i + 1) * q_dim],
                     head_dim,
                     pos,
                     theta,
@@ -996,7 +1038,7 @@ impl InferenceEngine {
                     vmat[t * kv_dim..(t + 1) * kv_dim].copy_from_slice(&v);
                 }
             }
-            let mut attn = vec![0.0f32; n * dim];
+            let mut attn = vec![0.0f32; n * q_dim];
             for h in 0..cfg.num_heads {
                 let qoff = h * head_dim;
                 let kvoff = (h % cfg.num_kv_heads) * head_dim;
@@ -1005,7 +1047,7 @@ impl InferenceEngine {
                 let mut vh = vec![0.0f32; kv_len * head_dim];
                 for i in 0..n {
                     qh[i * head_dim..(i + 1) * head_dim]
-                        .copy_from_slice(&qb[i * dim + qoff..i * dim + qoff + head_dim]);
+                        .copy_from_slice(&qb[i * q_dim + qoff..i * q_dim + qoff + head_dim]);
                 }
                 for t in 0..kv_len {
                     kh[t * head_dim..(t + 1) * head_dim]
@@ -1024,12 +1066,19 @@ impl InferenceEngine {
                     start_pos,
                 );
                 for i in 0..n {
-                    attn[i * dim + qoff..i * dim + qoff + head_dim]
+                    attn[i * q_dim + qoff..i * q_dim + qoff + head_dim]
                         .copy_from_slice(&out[i * head_dim..(i + 1) * head_dim]);
                 }
             }
             let mut proj = vec![0.0f32; n * dim];
-            self.parallel_linear(&lname("attn_output.weight"), &attn, &mut proj, n, dim, dim)?;
+            self.parallel_linear(
+                &lname("attn_output.weight"),
+                &attn,
+                &mut proj,
+                n,
+                q_dim,
+                dim,
+            )?;
             for i in 0..x.len() {
                 x[i] += proj[i];
             }
@@ -1086,6 +1135,7 @@ impl InferenceEngine {
         let cfg: crate::model::ModelConfig = self.model.config().clone();
         let dim = cfg.embedding_dim;
         let kv_dim = cfg.num_kv_heads * cfg.head_dim;
+        let q_dim = cfg.num_heads * cfg.head_dim;
         let intermediate = cfg.intermediate_size;
         let eps = cfg.rms_norm_eps;
         let mut x = vec![0.0f32; batch * dim];
@@ -1116,19 +1166,19 @@ impl InferenceEngine {
             {
                 continue;
             }
-            let mut qb = vec![0.0f32; batch * dim];
+            let mut qb = vec![0.0f32; batch * q_dim];
             let mut kb = vec![0.0f32; batch * kv_dim];
             let mut vb = vec![0.0f32; batch * kv_dim];
-            self.parallel_linear(&lname("attn_q.weight"), &xn, &mut qb, batch, dim, dim)?;
+            self.parallel_linear(&lname("attn_q.weight"), &xn, &mut qb, batch, dim, q_dim)?;
             self.parallel_linear(&lname("attn_k.weight"), &xn, &mut kb, batch, dim, kv_dim)?;
             self.parallel_linear(&lname("attn_v.weight"), &xn, &mut vb, batch, dim, kv_dim)?;
-            let mut attn = vec![0.0f32; batch * dim];
+            let mut attn = vec![0.0f32; batch * q_dim];
             for (i, item) in items.iter().enumerate() {
-                let qs = qb[i * dim..(i + 1) * dim].to_vec();
+                let qs = qb[i * q_dim..(i + 1) * q_dim].to_vec();
                 let ks = kb[i * kv_dim..(i + 1) * kv_dim].to_vec();
                 let vs = vb[i * kv_dim..(i + 1) * kv_dim].to_vec();
                 let a = self.attention_step(&qs, &ks, &vs, item.req_id, layer, item.pos)?;
-                attn[i * dim..(i + 1) * dim].copy_from_slice(&a);
+                attn[i * q_dim..(i + 1) * q_dim].copy_from_slice(&a);
             }
             let mut proj = vec![0.0f32; batch * dim];
             self.parallel_linear(
@@ -1136,7 +1186,7 @@ impl InferenceEngine {
                 &attn,
                 &mut proj,
                 batch,
-                dim,
+                q_dim,
                 dim,
             )?;
             for i in 0..x.len() {
