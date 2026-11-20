@@ -229,6 +229,76 @@ async fn main() -> Result<()> {
                 let _ = engine.kv_store.free_request(rid);
             }
         }
+        "kv" => {
+            let model_path = arg(&args, "--model", "");
+            let text = arg(&args, "--text", "The capital");
+            let layer: usize = arg(&args, "--layer", "0").parse()?;
+            let mut engine = load_engine(&model_path, false, 2048, None)?;
+            let ids = engine.tokenizer.encode(&text);
+            let cfg = engine.model.config().clone();
+            let kv_dim = cfg.num_kv_heads * cfg.head_dim;
+            let rid = 77u64;
+            for (pos, &token) in ids.iter().enumerate() {
+                let h = engine.embed(token);
+                let _ = engine.forward_range(&h, token, pos, rid, layer, layer + 1)?;
+                if let Some((k, v)) = engine.kv_store.get_kv_f32(rid, layer, pos, kv_dim) {
+                    for (name, vals) in [("k", &k), ("v", &v)] {
+                        let mut bytes = Vec::with_capacity(vals.len() * 4);
+                        for x in vals {
+                            bytes.extend_from_slice(&x.to_le_bytes());
+                        }
+                        let _ =
+                            std::fs::write(format!("ref/kv_{}_{}_{}.f32", pos, layer, name), bytes);
+                    }
+                    println!(
+                        "kv pos{} layer{} k0..8 {:?} v0..8 {:?}",
+                        pos,
+                        layer,
+                        &k[..8],
+                        &v[..8]
+                    );
+                }
+            }
+        }
+        "seq" => {
+            let model_path = arg(&args, "--model", "");
+            let text = arg(&args, "--text", "The capital");
+            let layer: usize = arg(&args, "--layer", "0").parse()?;
+            let mut engine = load_engine(&model_path, false, 2048, None)?;
+            engine.debug_layer = Some(layer);
+            let ids = engine.tokenizer.encode(&text);
+            let layers = engine.model.config().num_layers;
+            let rid = 77u64;
+            for (pos, &token) in ids.iter().enumerate() {
+                let mut h = engine.embed(token);
+                for l in 0..layers {
+                    engine.debug_trace.clear();
+                    h = engine.forward_range(&h, token, pos, rid, l, l + 1)?;
+                    if l == layer {
+                        if let Some((_, vals)) =
+                            engine.debug_trace.iter().find(|(n, _)| n == "attn")
+                        {
+                            let mut bytes = Vec::with_capacity(vals.len() * 4);
+                            for v in vals {
+                                bytes.extend_from_slice(&v.to_le_bytes());
+                            }
+                            let _ =
+                                std::fs::write(format!("ref/seq_attn_{}_{}.f32", pos, l), bytes);
+                        }
+                        for (name, vals) in &engine.debug_trace {
+                            println!(
+                                "pos{} layer{} {} 0..8 {:?}",
+                                pos,
+                                l,
+                                name,
+                                &vals[..8.min(vals.len())]
+                            );
+                        }
+                        println!("pos{} layer{} out 0..8 {:?}", pos, l, &h[..8.min(h.len())]);
+                    }
+                }
+            }
+        }
         "probe" => {
             let model_path = arg(&args, "--model", "");
             let layer: usize = arg(&args, "--layer", "0").parse()?;

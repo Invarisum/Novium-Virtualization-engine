@@ -284,34 +284,45 @@ pub fn matvec(input: &[f32], weight: &[f32], in_dim: usize, out_dim: usize) -> V
     out
 }
 
+/// Apply adjacent-pair RoPE to every head in a concatenated `[heads, head_dim]`
+/// vector. `x` is the whole Q or K projection; rotating only `0..head_dim`
+/// would leave all but the first head untouched.
 pub fn apply_rope(x: &mut [f32], head_dim: usize, pos: usize, theta: f32) {
-    for i in (0..head_dim).step_by(2) {
-        let freq = theta.powf(-(i as f32) / head_dim as f32);
-        let angle = pos as f32 * freq;
-        let cos = angle.cos();
-        let sin = angle.sin();
-        let x0 = x[i];
-        let x1 = x[i + 1];
-        x[i] = x0 * cos - x1 * sin;
-        x[i + 1] = x0 * sin + x1 * cos;
+    if head_dim == 0 {
+        return;
+    }
+    for head in x.chunks_exact_mut(head_dim) {
+        for i in (0..head_dim).step_by(2) {
+            let freq = theta.powf(-(i as f32) / head_dim as f32);
+            let angle = pos as f32 * freq;
+            let cos = angle.cos();
+            let sin = angle.sin();
+            let x0 = head[i];
+            let x1 = head[i + 1];
+            head[i] = x0 * cos - x1 * sin;
+            head[i + 1] = x0 * sin + x1 * cos;
+        }
     }
 }
 
 /// Qwen-style half-split RoPE: pair dimension `i` with `i + head_dim/2`.
+/// Applied independently to every head in the concatenated Q/K vector.
 pub fn apply_rope_half_split(x: &mut [f32], head_dim: usize, pos: usize, theta: f32) {
-    if head_dim % 2 != 0 {
+    if head_dim == 0 || head_dim % 2 != 0 {
         return;
     }
     let half = head_dim / 2;
-    for i in 0..half {
-        let freq = theta.powf(-(2.0 * i as f32) / head_dim as f32);
-        let angle = pos as f32 * freq;
-        let cos = angle.cos();
-        let sin = angle.sin();
-        let x0 = x[i];
-        let x1 = x[i + half];
-        x[i] = x0 * cos - x1 * sin;
-        x[i + half] = x1 * cos + x0 * sin;
+    for head in x.chunks_exact_mut(head_dim) {
+        for i in 0..half {
+            let freq = theta.powf(-(2.0 * i as f32) / head_dim as f32);
+            let angle = pos as f32 * freq;
+            let cos = angle.cos();
+            let sin = angle.sin();
+            let x0 = head[i];
+            let x1 = head[i + half];
+            head[i] = x0 * cos - x1 * sin;
+            head[i + half] = x1 * cos + x0 * sin;
+        }
     }
 }
 

@@ -18,7 +18,7 @@ for l in range(meta[a + ".block_count"]):
     p = f"blk.{l}."
     xn = rms(x, tensor(d, off, infos, p + "attn_norm.weight"), eps)
     v = (xn @ tensor(d, off, infos, p + "attn_v.weight").T).reshape(kvh, hd)
-    attn = np.tile(v, (heads // kvh, 1)).reshape(-1)
+    attn = np.repeat(v, heads // kvh, axis=0).reshape(-1)
     x = x + attn @ tensor(d, off, infos, p + "attn_output.weight").T
     xn2 = rms(x, tensor(d, off, infos, p + "ffn_norm.weight"), eps)
     g = xn2 @ tensor(d, off, infos, p + "ffn_gate.weight").T

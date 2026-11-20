@@ -142,7 +142,7 @@ def main():
         attn = np.zeros((n_tokens, heads, head_dim), dtype=np.float32)
         mask = np.triu(np.ones((n_tokens, n_tokens), dtype=bool), 1)
         for h in range(heads):
-            kh = h % kv_heads
+            kh = h // (heads // kv_heads)
             scores = q[:, h, :] @ k[:, kh, :].T / np.sqrt(head_dim)
             scores = scores.copy()
             scores[mask] = -1e9

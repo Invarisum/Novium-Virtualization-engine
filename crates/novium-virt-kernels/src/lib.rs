@@ -1134,14 +1134,19 @@ pub fn rope_inplace(x: &mut [f32], head_dim: usize, pos: usize, theta: f32) {
     if head_dim == 0 {
         return;
     }
-    #[cfg(target_arch = "x86_64")]
-    {
-        if is_x86_feature_detected!("avx2") {
-            unsafe { rope_avx2(x, head_dim, pos, theta) };
-            return;
+    // `x` is a concatenated `[heads, head_dim]` Q/K projection. Rotate each
+    // head independently; rotating only `0..head_dim` leaves every other head
+    // untouched and silently corrupts attention for positions > 0.
+    for head in x.chunks_exact_mut(head_dim) {
+        #[cfg(target_arch = "x86_64")]
+        {
+            if is_x86_feature_detected!("avx2") {
+                unsafe { rope_avx2(head, head_dim, pos, theta) };
+                continue;
+            }
         }
+        rope_scalar_range(head, head_dim, pos, theta, 0);
     }
-    rope_scalar_range(x, head_dim, pos, theta, 0);
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -1469,12 +1474,29 @@ mod fused_kernel_tests {
 //   where `kv_dim = num_kv_heads * head_dim` is the per-token KV stride.
 //
 // Logical token `t` maps to physical block `block_table[t / tokens_per_block]`.
-// Grouped-query attention maps query head `h` to kv head `h % num_kv_heads`.
+// Grouped-query attention maps query head `h` to kv head `h / kv_mul`, where
+// `kv_mul = num_heads / num_kv_heads` (contiguous groups). This matches the
+// repeat_interleave behaviour of HuggingFace and llama.cpp.
 //
 // These are portable software references (the AVX2 fast path comes from
 // `dot_f32` used for every QK product) and are intended to mirror the layout a
 // future device kernel will consume.
 // ---------------------------------------------------------------------------
+
+/// Map a query head to its KV head for grouped-query attention.
+///
+/// Query heads are grouped contiguously: heads `g * kv_mul .. (g + 1) * kv_mul`
+/// all read kv head `g`, with `kv_mul = num_heads / num_kv_heads`. This is the
+/// layout used by HuggingFace (`repeat_interleave`) and llama.cpp; using
+/// `h % num_kv_heads` interleaves the groups and silently corrupts attention.
+#[inline]
+pub fn kv_head_for_query(h: usize, num_heads: usize, num_kv_heads: usize) -> usize {
+    if num_kv_heads == 0 {
+        return 0;
+    }
+    let kv_mul = (num_heads / num_kv_heads).max(1);
+    h / kv_mul
+}
 
 /// Online-softmax attention for a single query row over logical tokens
 /// `0..=max_token`. Uses O(head_dim) workspace and never materializes a score
@@ -1559,7 +1581,7 @@ fn paged_attention_head(
 ///
 /// `q` is `[num_heads, head_dim]`. K/V are stored in the flat paged layout
 /// documented above; `block_table[t / tokens_per_block]` gives the physical
-/// block for logical token `t`. Query head `h` reads kv head `h % num_kv_heads`
+/// block for logical token `t`. Query head `h` reads kv head `h / kv_mul`
 /// (GQA). Scores are formed for `t in 0..=pos` with an online-stable softmax,
 /// and the output is the weighted sum of V, returned as `[num_heads, head_dim]`.
 ///
@@ -1594,7 +1616,7 @@ pub fn paged_attention_decode(
     let mut out = vec![0.0f32; q_needed];
     for h in 0..num_heads {
         let q_row = &q[h * head_dim..(h + 1) * head_dim];
-        let kv_head = h % num_kv_heads;
+        let kv_head = kv_head_for_query(h, num_heads, num_kv_heads);
         let o = paged_attention_head(
             q_row,
             k_blocks,
@@ -1618,7 +1640,7 @@ pub fn paged_attention_decode(
 /// Query `i` sits at global position `start_pos + i` and may attend logical
 /// tokens `t <= start_pos + i` (causal masking with an offset). K/V use the
 /// same paged flat layout as [`paged_attention_decode`], and head `h` again
-/// reads kv head `h % num_kv_heads`.
+/// reads kv head `h / kv_mul` (contiguous GQA groups).
 ///
 /// Each `(query, head)` runs a flash-style online softmax with only
 /// O(head_dim) workspace; no score matrix is allocated. Invalid dimensions
@@ -1669,7 +1691,7 @@ pub fn paged_attention_prefill(
         for h in 0..num_heads {
             let q_off = (i * num_heads + h) * head_dim;
             let q_row = &q[q_off..q_off + head_dim];
-            let kv_head = h % num_kv_heads;
+            let kv_head = kv_head_for_query(h, num_heads, num_kv_heads);
             let o = paged_attention_head(
                 q_row,
                 k_blocks,
@@ -1787,7 +1809,7 @@ mod paged_attention_tests {
                 tokens_per_block,
                 kv_dim,
                 head_dim,
-                h % num_kv_heads,
+                kv_head_for_query(h, num_heads, num_kv_heads),
                 pos,
                 scale,
             );
@@ -1822,7 +1844,7 @@ mod paged_attention_tests {
                     tokens_per_block,
                     kv_dim,
                     head_dim,
-                    h % num_kv_heads,
+                    kv_head_for_query(h, num_heads, num_kv_heads),
                     start_pos + i,
                     scale,
                 );
@@ -1890,21 +1912,22 @@ mod paged_attention_tests {
     #[test]
     fn test_paged_attention_decode_gqa_head_sharing() {
         let mut f = fixture(1, 21);
-        // Heads 0 and 2 both map to kv head 0 (h % 2). Give them identical q.
+        // With 4 query heads and 2 kv heads, kv_mul = 2: heads 0 and 1 both
+        // read kv head 0. Give them identical q, so their outputs must match.
         let d = f.head_dim;
-        let src = f.q[2 * d..3 * d].to_vec();
+        let src = f.q[d..2 * d].to_vec();
         f.q[0..d].copy_from_slice(&src);
         let got = paged_attention_decode(
             &f.q, &f.k, &f.v, &f.table, f.tpb, f.kv_dim, f.head_dim, f.nh, f.nkv, 7, f.scale,
         );
-        assert_close(&got[0..d], &got[2 * d..3 * d], 0.0);
-        // A different query head on a different kv head must not collapse.
+        assert_close(&got[0..d], &got[d..2 * d], 0.0);
+        // A query head on a different kv head must not collapse into them.
         assert!(
             got[0..d]
                 .iter()
-                .zip(&got[d..2 * d])
+                .zip(&got[2 * d..3 * d])
                 .any(|(a, b)| (a - b).abs() > 1e-6),
-            "distinct heads unexpectedly produced identical output"
+            "distinct kv groups unexpectedly produced identical output"
         );
         // Also agrees with the reference with the shared query.
         let want = scalar_decode(

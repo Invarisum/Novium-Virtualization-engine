@@ -267,7 +267,8 @@ L_exit:
 ///
 /// Physical K/V layout is `((block * tpb + tok) * kv_dim + head_off + d)` f32,
 /// where `block = block_table[tok / tpb]` (a u32 index in device memory) and
-/// `head_off = (h % num_kv_heads) * head_dim` (GQA). The running, unnormalized
+/// `head_off = (h / kv_mul) * head_dim` with `kv_mul = num_heads / num_kv_heads`
+/// (contiguous GQA groups). The running, unnormalized
 /// output accumulator lives in `out[h * head_dim ..]`, which this thread owns
 /// exclusively; it is zeroed first and divided by the running sum `l` at the
 /// end. This keeps O(head_dim) workspace per thread without needing a
@@ -319,7 +320,9 @@ const PTX_PAGED_ATTENTION: &str = r#"
     setp.ge.u32 %p0, %r0, %r4;
     @%p0 bra L_exit;
 
-    div.u32 %r9, %r0, %r5;                  // kv_head = h % num_kv_heads
+    div.u32 %r23, %r4, %r5;                 // kv_mul = num_heads / num_kv_heads
+    max.u32 %r23, %r23, 1;                  // kv_mul >= 1
+    div.u32 %r9, %r0, %r23;                 // kv_head = h / kv_mul (contiguous GQA groups)
     mul.lo.u32 %r10, %r9, %r3;              // head_off = kv_head * head_dim
 
     mul.lo.u32 %r11, %r0, %r3;              // h * head_dim
@@ -981,7 +984,7 @@ impl CudaBackend {
     /// - Physical K/V layout:
     ///   `((block * tokens_per_block + t) * kv_dim + h * head_dim + d)` f32.
     /// - One thread per head; online-softmax over `t in 0..=pos`, scale
-    ///   `1/sqrt(head_dim)`, GQA `kv_head = h % num_kv_heads`.
+    ///   `1/sqrt(head_dim)`, GQA `kv_head = h / kv_mul` (contiguous groups).
     /// - Result written to `out[h * head_dim + d]`.
     pub fn paged_attention_f32(
         &self,

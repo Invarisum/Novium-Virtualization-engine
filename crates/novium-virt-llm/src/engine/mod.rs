@@ -34,6 +34,7 @@ use novium_virt_execution::tensor_parallel::{
     shard_by_columns, shard_by_rows, ShardMode, TensorParallel,
 };
 use novium_virt_execution::{ExecutionEngine, LayerSpec, ModelGraph};
+use novium_virt_kernels::kv_head_for_query;
 use novium_virt_kvcache::PagedKvStore;
 use rand::rngs::StdRng;
 use rand::SeedableRng;
@@ -658,8 +659,7 @@ impl InferenceEngine {
             }
             let attn = self.attention_step(&q, &k, &v, req_id, layer, pos)?;
             if self.debug_layer == Some(layer) {
-                self.debug_trace
-                    .push(("attn".into(), attn[..attn.len().min(16)].to_vec()));
+                self.debug_trace.push(("attn".into(), attn.clone()));
             }
             let proj = self.matvec_named(&layer_name("attn_output.weight"), &attn, q_dim, dim);
             for i in 0..dim {
@@ -1038,7 +1038,7 @@ impl InferenceEngine {
             let mut attn = vec![0.0f32; n * q_dim];
             for h in 0..cfg.num_heads {
                 let qoff = h * head_dim;
-                let kvoff = (h % cfg.num_kv_heads) * head_dim;
+                let kvoff = kv_head_for_query(h, cfg.num_heads, cfg.num_kv_heads) * head_dim;
                 let mut qh = vec![0.0f32; n * head_dim];
                 let mut kh = vec![0.0f32; kv_len * head_dim];
                 let mut vh = vec![0.0f32; kv_len * head_dim];

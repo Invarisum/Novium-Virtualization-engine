@@ -8,7 +8,8 @@
 //! ```
 //!
 //! Logical block `b` maps through `block_table[b]` to a physical block; query
-//! head `h` reads kv head `h % num_kv_heads` (GQA).
+//! head `h` reads kv head `h / kv_mul` where `kv_mul = num_heads / num_kv_heads`
+//! (contiguous GQA groups, matching HuggingFace / llama.cpp).
 //!
 //! Two sparse decode variants are provided:
 //!   * [`sparse_attention_decode`] (CSA): pick the `top_k_blocks` blocks with
@@ -21,7 +22,7 @@
 //! token set (GQA friendly). Work is `O(selected_blocks * tokens_per_block)`
 //! and the only extra storage beyond the output is the block means / scores.
 
-use crate::{dot_f32, flash_attention_masked};
+use crate::{dot_f32, flash_attention_masked, kv_head_for_query};
 
 // ---------------------------------------------------------------------------
 // Indexing & selection helpers
@@ -155,7 +156,7 @@ pub fn block_scores(
 
         let mut best = f32::NEG_INFINITY;
         for h in 0..num_heads {
-            let kh = h % num_kv_heads;
+            let kh = kv_head_for_query(h, num_heads, num_kv_heads);
             if counts[kh] == 0 {
                 continue;
             }
@@ -253,7 +254,7 @@ pub fn select_top_k_tokens(
         for t in t0..=t1 {
             let mut best = f32::NEG_INFINITY;
             for h in 0..num_heads {
-                let kh = h % num_kv_heads;
+                let kh = kv_head_for_query(h, num_heads, num_kv_heads);
                 let base = match token_base(t, block_table, tokens_per_block, kv_dim, kh, head_dim)
                 {
                     Some(v) => v,
@@ -404,7 +405,7 @@ fn sparse_attention_all_heads(
             tokens_per_block,
             kv_dim,
             head_dim,
-            h % num_kv_heads,
+            kv_head_for_query(h, num_heads, num_kv_heads),
             scale,
         );
         out[h * head_dim..(h + 1) * head_dim].copy_from_slice(&o);
@@ -765,14 +766,15 @@ mod tests {
     fn test_csa2_gqa_head_sharing() {
         let mut f = fixture(9, 31);
         let d = f.head_dim;
-        // Heads 0 and 2 both map to kv head 0; identical queries -> identical output.
-        let src = f.q[2 * d..3 * d].to_vec();
+        // kv_mul = 2: heads 0 and 1 both read kv head 0; identical queries
+        // must produce identical output.
+        let src = f.q[d..2 * d].to_vec();
         f.q[0..d].copy_from_slice(&src);
         let got = sparse_attention_decode_v2(
             &f.q, &f.k, &f.v, &f.table, f.tpb, f.kv_dim, f.head_dim, f.nh, f.nkv, f.pos, 2, 8,
             f.scale,
         );
-        assert_close(&got[0..d], &got[2 * d..3 * d], 0.0);
+        assert_close(&got[0..d], &got[d..2 * d], 0.0);
     }
 
     #[test]
