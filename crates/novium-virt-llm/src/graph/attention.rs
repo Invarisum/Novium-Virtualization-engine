@@ -176,8 +176,8 @@ pub fn attention_from_kv(
     attention_from_pages(q, &kmat, &vmat, &table, cfg, pos)
 }
 
-/// Batched linear op with GGUF weight layout `[in_dim, out_dim]`:
-/// flat index for input `j`, output `i` is `j * out_dim + i`.
+/// Batched linear op with GGUF weight layout `[out_dim, in_dim]` row-major:
+/// flat index for output `i`, input `j` is `i * in_dim + j` (same as `matvec`).
 pub fn linear_batch(
     x: &[f32],
     w: &[f32],
@@ -193,9 +193,10 @@ pub fn linear_batch(
     for b in 0..batch {
         let xrow = &x[b * in_dim..(b + 1) * in_dim];
         for i in 0..out_dim {
+            let row = &w[i * in_dim..(i + 1) * in_dim];
             let mut acc = 0.0f32;
             for (j, &xv) in xrow.iter().enumerate() {
-                acc += xv * w[j * out_dim + i];
+                acc += xv * row[j];
             }
             y[b * out_dim + i] = acc;
         }

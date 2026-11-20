@@ -229,6 +229,62 @@ async fn main() -> Result<()> {
                 let _ = engine.kv_store.free_request(rid);
             }
         }
+        "batch-check" => {
+            let model_path = arg(&args, "--model", "");
+            let text = arg(&args, "--text", "The capital of France is");
+            let mut engine = load_engine(&model_path, false, 2048, None)?;
+            engine.params.temperature = 0.0;
+            let ids = engine.tokenizer.encode(&text);
+            let hid = engine.prefill(&ids)?;
+            let l0 = engine.logits(&hid);
+            let t0 = l0
+                .iter()
+                .enumerate()
+                .max_by(|a, b| a.1.total_cmp(b.1))
+                .unwrap()
+                .0 as u32;
+            let h1 = engine.forward_transformer(t0, ids.len(), engine.req_id)?;
+            let l1 = engine.logits(&h1);
+            let t1 = l1
+                .iter()
+                .enumerate()
+                .max_by(|a, b| a.1.total_cmp(b.1))
+                .unwrap()
+                .0 as u32;
+            println!("sequential t0={} t1={}", t0, t1);
+
+            let mut eng2 = load_engine(&model_path, false, 2048, None)?;
+            eng2.params.temperature = 0.0;
+            let _ = eng2.prefill(&ids)?;
+            let mut items = vec![novium_virt_llm::engine::DecodeItem {
+                req_id: eng2.req_id,
+                token: t0,
+                pos: ids.len(),
+                history: ids.clone(),
+                params: eng2.params.clone(),
+            }];
+            let out = eng2.decode_batch(&mut items)?;
+            println!("batch     t0={} t1={}", t0, out[0]);
+
+            let w = engine
+                .model
+                .tensor_f32("blk.0.attn_q.weight")
+                .unwrap()
+                .into_owned();
+            let xv = vec![0.5f32; 1024];
+            let a = novium_virt_llm::graph::attention::matvec(&xv, &w, 1024, 2048);
+            let mut b = vec![0.0f32; 2048];
+            novium_virt_llm::graph::attention::linear_batch(&xv, &w, &mut b, 1, 1024, 2048);
+            let md = a
+                .iter()
+                .zip(&b)
+                .map(|(p, q)| (p - q).abs())
+                .fold(0.0f32, f32::max);
+            println!(
+                "linear_batch vs matvec maxdiff={} a0={} b0={}",
+                md, a[0], b[0]
+            );
+        }
         "kv" => {
             let model_path = arg(&args, "--model", "");
             let text = arg(&args, "--text", "The capital");

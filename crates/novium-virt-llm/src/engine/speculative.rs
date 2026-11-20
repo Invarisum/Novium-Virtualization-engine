@@ -334,6 +334,12 @@ pub fn speculative_decode_with_stats(
         // The draft writes all γ proposals (including soon-to-be-rejected ones)
         // into its KV table at base_pos..base_pos+γ.
         let drafted = propose(draft, &draft_hidden, draft_pos, gamma, &prefix)?;
+        if std::env::var_os("NVE_SPEC_DEBUG").is_some() {
+            eprintln!(
+                "SPEC round={} base={} gamma={} drafted={:?}",
+                rounds, base_pos, gamma, drafted
+            );
+        }
 
         // Target verification: batched when enabled and γ > 1, with a safe
         // fallback to the original sequential sweep.
@@ -371,6 +377,13 @@ pub fn speculative_decode_with_stats(
                 &prefix,
             )?
         };
+
+        if std::env::var_os("NVE_SPEC_DEBUG").is_some() {
+            eprintln!(
+                "SPEC round={} emitted={:?} accepted={} hidden0={:.3}",
+                rounds, emitted, accepted, hidden[0]
+            );
+        }
 
         // Update acceptance EMA and adapt γ for the next round.
         rounds += 1;

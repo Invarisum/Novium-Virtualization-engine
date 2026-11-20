@@ -13,7 +13,16 @@ pub fn build_prompt(messages: &[ChatMessage], model: &str) -> String {
     let lower = model.to_ascii_lowercase();
     let chatml = lower.contains("chatml") || lower.contains("im_start") || lower.contains("qwen");
     if chatml {
-        render_chatml(messages)
+        let mut out = render_chatml(messages);
+        if lower.contains("qwen3") {
+            // Qwen3 starts in "thinking" mode: after `<|im_start|>assistant` it
+            // expects a `<think>` block. Supplying an empty one (the HuggingFace
+            // `enable_thinking=False` template) makes the model answer directly
+            // instead of emitting `<think>` as its first generated token, which
+            // the sampler treats as a special token and silently stops on.
+            out.push_str("<think>\n\n</think>\n\n");
+        }
+        out
     } else {
         render_plain(messages)
     }
@@ -141,6 +150,20 @@ mod tests {
     #[test]
     fn chatml_template_used_for_matching_model_names() {
         let messages = vec![msg("user", "Hello")];
+        assert_eq!(
+            build_prompt(&messages, "Qwen2.5-ChatML"),
+            "<|im_start|>user\nHello<|im_end|>\n<|im_start|>assistant\n"
+        );
+    }
+
+    #[test]
+    fn qwen3_chatml_suppresses_thinking_by_default() {
+        let messages = vec![msg("user", "Hello")];
+        assert_eq!(
+            build_prompt(&messages, "Qwen3-0.6B"),
+            "<|im_start|>user\nHello<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
+        );
+        // Qwen2 / generic ChatML models are unchanged.
         assert_eq!(
             build_prompt(&messages, "Qwen2.5-ChatML"),
             "<|im_start|>user\nHello<|im_end|>\n<|im_start|>assistant\n"
