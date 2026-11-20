@@ -656,6 +656,7 @@ name = "novium-virt-cli"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "novium-context-fabric",
  "novium-device-fusion",
  "novium-slice-compiler",
  "novium-transport",
@@ -663,6 +664,7 @@ dependencies = [
  "novium-virt-core",
  "novium-virt-gpu",
  "novium-virt-kernel",
+ "novium-virt-kvcache",
  "novium-virt-llm",
  "novium-virt-runtime",
  "novium-virt-serve",

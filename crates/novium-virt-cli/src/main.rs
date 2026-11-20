@@ -1,4 +1,6 @@
 //! `nve` CLI: mesh demo, generation, and HTTP serving.
+mod feature_check;
+
 use anyhow::{anyhow, Result};
 use novium_virt_core::edge::EdgeProfile;
 use novium_virt_core::{Affinity, Arch, DeviceMesh, DeviceSpec, PhaseSpec, Workload};
@@ -228,6 +230,15 @@ async fn main() -> Result<()> {
                 println!("{} {:?}", l, &h[..4.min(h.len())]);
                 let _ = engine.kv_store.free_request(rid);
             }
+        }
+        "feature-check" => {
+            let model_path = arg(&args, "--model", "");
+            if model_path.is_empty() {
+                return Err(anyhow!("--model <file.gguf> required"));
+            }
+            let prompt = arg(&args, "--prompt", "The capital of France is");
+            let filter = arg(&args, "--filter", "");
+            feature_check::run(&model_path, &prompt, &filter)?;
         }
         "batch-check" => {
             let model_path = arg(&args, "--model", "");
