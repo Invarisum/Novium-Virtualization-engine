@@ -154,16 +154,20 @@ pub fn run(model: &str, prompt: &str, filter: &str) -> Result<()> {
         let prompt = prompt.clone();
         move || {
             let mut e = load_engine(&model, false, 2048, None)?;
+            e.params.temperature = 0.0;
             let schema = r#"{"type":"object","properties":{"name":{"type":"string"},"age":{"type":"integer"}},"required":["name","age"]}"#;
             e.set_guided(Some(&GuidedMode::Json(schema.to_string())))?;
             assert!(e.guided.is_some(), "guided state not installed");
-            let out = e.generate(&prompt, 8)?;
-            assert!(!out.is_empty(), "guided json produced empty output");
+            let out = e.generate(&prompt, 16)?;
+            assert!(
+                out.trim_start().starts_with('{'),
+                "guided JSON must start with '{{', got {out:?}"
+            );
             e.set_guided(None)?;
             assert!(e.guided.is_none(), "guided state not cleared");
             Ok(format!(
-                "guided json mask active, out={:?}",
-                &out[..out.len().min(40)]
+                "guided JSON starts with '{{', out={:?}",
+                &out[..out.len().min(48)]
             ))
         }
     });
@@ -173,11 +177,18 @@ pub fn run(model: &str, prompt: &str, filter: &str) -> Result<()> {
         let prompt = prompt.clone();
         move || {
             let mut e = load_engine(&model, false, 2048, None)?;
-            e.set_guided(Some(&GuidedMode::Regex(r"\d{3}-\d{2}".to_string())))?;
-            let out = e.generate(&prompt, 8)?;
-            assert!(!out.is_empty(), "guided regex produced empty output");
+            e.params.temperature = 0.0;
+            e.set_guided(Some(&GuidedMode::Regex(r"[0-9]{3}-[0-9]{2}".to_string())))?;
+            let out = e.generate(&prompt, 12)?;
+            assert!(
+                out.chars().all(|c| c.is_ascii_digit() || c == '-') && out.contains('-'),
+                "guided regex output must match [0-9]+-[0-9]+, got {out:?}"
+            );
             e.set_guided(None)?;
-            Ok(format!("guided regex: {:?}", &out[..out.len().min(60)]))
+            Ok(format!(
+                "guided regex conforms, out={:?}",
+                &out[..out.len().min(60)]
+            ))
         }
     });
 

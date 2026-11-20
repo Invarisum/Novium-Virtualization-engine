@@ -118,6 +118,14 @@ impl GuidedState {
 /// If `mask` is shorter than `logits`, the missing entries are treated as
 /// disallowed (fail-safe). Extra mask entries are ignored.
 pub fn apply_mask(logits: &mut [f32], mask: &[bool]) {
+    // A grammar should always leave at least one legal token. If the mask is
+    // empty or fully false (e.g. a schema the tokenizer cannot express, or a
+    // state-machine bug), masking everything produces -inf everywhere, NaN
+    // after softmax, and a silent fallback to token 0. Fail open instead.
+    if !mask.iter().any(|&allowed| allowed) {
+        tracing::warn!("guided mask has no allowed token; ignoring it this step");
+        return;
+    }
     for (i, logit) in logits.iter_mut().enumerate() {
         if mask.get(i) != Some(&true) {
             *logit = f32::NEG_INFINITY;
@@ -693,6 +701,12 @@ impl JsonMachine {
     }
 
     fn can_accept(&self, token: &str) -> bool {
+        // JSON never requires whitespace: `{"a":1}` is valid without it.
+        // Pure-whitespace tokens are legal in the grammar but let a small model
+        // burn its whole token budget emitting spaces before the first value.
+        if token.chars().all(|c| c.is_whitespace()) {
+            return false;
+        }
         let mut probe = self.clone();
         for ch in token.chars() {
             if !probe.step(ch) {

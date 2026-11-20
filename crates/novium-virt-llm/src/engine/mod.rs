@@ -67,6 +67,10 @@ pub struct InferenceEngine {
     pub lora: lora::LoraRegistry,
     /// Guided-decoding state (JSON schema / regex constraints).
     pub guided: Option<GuidedState>,
+    /// Decoded token strings used by the guided mask. The grammar matcher must
+    /// see the same text that `guided_advance` feeds it; raw GGUF symbols
+    /// (e.g. byte-fallback `<0x7B>`) do not match decoded text (e.g. `{`).
+    guided_vocab: Vec<String>,
     /// Multi-node tensor-parallel session (NVE_PEERS / NVE_RANK).
     pub cluster: Option<ClusterSession>,
     /// Optional CUDA paged-attention accelerator.
@@ -264,6 +268,7 @@ impl InferenceEngine {
             kv_quantized: false,
             lora: lora::LoraRegistry::new(),
             guided: None,
+            guided_vocab: Vec::new(),
             cluster: None,
             gpu_attention: None,
             fused_qkv: false,
@@ -424,13 +429,23 @@ impl InferenceEngine {
             Some(m) => Some(GuidedState::new(m)?),
             None => None,
         };
+        // The grammar matcher must validate the same decoded text that
+        // `guided_advance` later feeds it. Precompute it once here rather than
+        // decoding 150k+ ids on every sampling step.
+        self.guided_vocab = if self.guided.is_some() {
+            (0..self.tokenizer.vocab_size())
+                .map(|id| self.tokenizer.decode(&[id as u32]))
+                .collect()
+        } else {
+            Vec::new()
+        };
         Ok(())
     }
 
     /// Apply the active guided mask to raw logits (before softmax).
     pub fn mask_logits(&self, logits: &mut [f32]) {
         if let Some(state) = &self.guided {
-            apply_guided_mask(logits, &state.mask(&self.tokenizer.vocab));
+            apply_guided_mask(logits, &state.mask(&self.guided_vocab));
         }
     }
 

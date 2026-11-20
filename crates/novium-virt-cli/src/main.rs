@@ -1,4 +1,5 @@
 //! `nve` CLI: mesh demo, generation, and HTTP serving.
+mod bench;
 mod feature_check;
 
 use anyhow::{anyhow, Result};
@@ -230,6 +231,18 @@ async fn main() -> Result<()> {
                 println!("{} {:?}", l, &h[..4.min(h.len())]);
                 let _ = engine.kv_store.free_request(rid);
             }
+        }
+        "bench" => {
+            let model_path = arg(&args, "--model", "");
+            if model_path.is_empty() {
+                return Err(anyhow!("--model <file.gguf> required"));
+            }
+            let prompt = arg(&args, "--prompt", "The capital of France is");
+            let prefill: usize = arg(&args, "--prefill-tokens", "64").parse()?;
+            let decode: usize = arg(&args, "--decode-tokens", "32").parse()?;
+            let runs: usize = arg(&args, "--runs", "3").parse()?;
+            let compare = args.iter().any(|a| a == "--compare");
+            bench::run(&model_path, &prompt, prefill, decode, runs, compare)?;
         }
         "feature-check" => {
             let model_path = arg(&args, "--model", "");
@@ -539,6 +552,23 @@ async fn main() -> Result<()> {
                 edge,
             )?;
             engine.params.temperature = temperature;
+            let guided_json = arg(&args, "--guided-json", "");
+            let guided_regex = arg(&args, "--guided-regex", "");
+            let guided_file = arg(&args, "--guided-json-file", "");
+            let guided_json = if guided_json.is_empty() && !guided_file.is_empty() {
+                std::fs::read_to_string(&guided_file)?
+            } else {
+                guided_json
+            };
+            if !guided_json.is_empty() {
+                engine.set_guided(Some(&novium_virt_llm::sampling::guided::GuidedMode::Json(
+                    guided_json,
+                )))?;
+            } else if !guided_regex.is_empty() {
+                engine.set_guided(Some(&novium_virt_llm::sampling::guided::GuidedMode::Regex(
+                    guided_regex,
+                )))?;
+            }
             if !args.iter().any(|a| a == "--edge") {
                 engine.tensor_parallel = arg(&args, "--tensor-parallel", "1").parse()?;
             }
