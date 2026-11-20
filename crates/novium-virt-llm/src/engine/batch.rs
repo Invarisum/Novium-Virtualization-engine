@@ -771,7 +771,7 @@ impl BatchEngine {
                     break;
                 }
                 let end = (next + chunk).min(req.input.len());
-                let hidden = engine.prefill_chunk(&req.input[next..end], next, req.id)?;
+                let hidden = engine.prefill_tokens(&req.input[next..end], next, req.id)?;
                 req.hidden = hidden;
                 req.pos = end;
                 req.phase = Phase::Prefill { next: end };

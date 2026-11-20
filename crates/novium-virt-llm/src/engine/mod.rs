@@ -1248,12 +1248,29 @@ impl InferenceEngine {
         Ok(out)
     }
 
+    /// Prefill a token range using the verified single-token layer path.
+    /// The batched `prefill_chunk` path is kept for experimentation but is not
+    /// used for generation until its activations match this path exactly.
+    pub fn prefill_tokens(
+        &mut self,
+        tokens: &[u32],
+        start_pos: usize,
+        req_id: u64,
+    ) -> Result<Vec<f32>> {
+        let mut hidden = vec![0.0f32; self.model.config().embedding_dim];
+        for (i, &token) in tokens.iter().enumerate() {
+            hidden = self.forward_transformer(token, start_pos + i, req_id)?;
+        }
+        Ok(hidden)
+    }
+
     /// Run the real transformer over the prompt, filling the paged KV cache.
     pub fn prefill(&mut self, tokens: &[u32]) -> Result<Vec<f32>> {
         if tokens.is_empty() {
             return Ok(vec![0.0; self.model.config().embedding_dim]);
         }
-        self.prefill_chunk(tokens, 0, self.req_id)
+        let req_id = self.req_id;
+        self.prefill_tokens(tokens, 0, req_id)
     }
 
     pub fn logprobs_for(&mut self, hidden: &[f32], top: usize) -> Vec<(u32, f32, f32)> {

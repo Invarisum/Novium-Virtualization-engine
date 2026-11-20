@@ -198,6 +198,20 @@ async fn main() -> Result<()> {
                 println!("probe {probe}: rank {rank} score {score:.4}");
             }
         }
+        "hidden" => {
+            let model_path = arg(&args, "--model", "");
+            let text = arg(&args, "--text", "The");
+            let mut engine = load_engine(&model_path, false, 2048, None)?;
+            let ids = engine.tokenizer.encode(&text);
+            let h = engine.prefill(&ids)?;
+            println!("hidden0..8 {:?}", &h[..8.min(h.len())]);
+            let out = arg(&args, "--out", "ref/ours_hidden.f32");
+            let mut bytes = Vec::with_capacity(h.len() * 4);
+            for v in &h {
+                bytes.extend_from_slice(&v.to_le_bytes());
+            }
+            std::fs::write(out, bytes)?;
+        }
         "layers" => {
             let model_path = arg(&args, "--model", "");
             let token: u32 = arg(&args, "--token", "785").parse()?;
