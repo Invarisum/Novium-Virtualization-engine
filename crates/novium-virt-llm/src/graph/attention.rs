@@ -276,13 +276,160 @@ pub fn matvec(input: &[f32], weight: &[f32], in_dim: usize, out_dim: usize) -> V
     let mut out = vec![0.0f32; out_dim];
     for i in 0..out_dim {
         let row = &weight[i * in_dim..(i + 1) * in_dim];
-        let mut acc = 0.0f32;
-        for j in 0..in_dim {
-            acc += input[j] * row[j];
-        }
-        out[i] = acc;
+        // dot_f32 dispatches to AVX2+FMA on x86_64; the previous scalar loop
+        // could not be auto-vectorized because of strict FP reduction rules.
+        out[i] = novium_virt_kernels::dot_f32(input, row);
     }
     out
+}
+
+/// Row-sharded matvec over an f32 weight. Output rows are independent, so each
+/// worker dots a disjoint row range and writes into its own slice — no reduce.
+pub fn matvec_parallel(
+    input: &[f32],
+    weight: &[f32],
+    in_dim: usize,
+    out_dim: usize,
+    threads: usize,
+) -> Vec<f32> {
+    if threads <= 1 || in_dim == 0 || out_dim == 0 || weight.len() < in_dim * out_dim {
+        return matvec(input, weight, in_dim, out_dim);
+    }
+    let mut out = vec![0.0f32; out_dim];
+    let chunk = (out_dim + threads - 1) / threads;
+    let out_ptr = out.as_mut_ptr();
+    let w_ptr = weight.as_ptr();
+    let x_ptr = input.as_ptr();
+    let mut jobs = Vec::with_capacity(threads);
+    for t in 0..threads {
+        let start = t * chunk;
+        let end = (start + chunk).min(out_dim);
+        if start >= end {
+            break;
+        }
+        let rows = end - start;
+        let out_p = novium_virt_kernels::parallel::SendPtr::new(unsafe { out_ptr.add(start) });
+        let w_p =
+            novium_virt_kernels::parallel::SendConstPtr::new(unsafe { w_ptr.add(start * in_dim) });
+        let x_p = novium_virt_kernels::parallel::SendConstPtr::new(x_ptr);
+        jobs.push(move || {
+            // SAFETY: rows are disjoint and the pool is joined before return.
+            let dst = unsafe { std::slice::from_raw_parts_mut(out_p.get(), rows) };
+            let src = unsafe { std::slice::from_raw_parts(w_p.get(), rows * in_dim) };
+            let x = unsafe { std::slice::from_raw_parts(x_p.get(), in_dim) };
+            for (i, row) in src.chunks_exact(in_dim).enumerate() {
+                dst[i] = novium_virt_kernels::dot_f32(x, row);
+            }
+        });
+    }
+    novium_virt_kernels::parallel::parallel_run(threads, jobs);
+    out
+}
+
+/// Row-sharded matvec over f16 weights (2 bytes/element): halves per-token
+/// weight traffic versus the f32 cache. Uses AVX2 + F16C when available.
+pub fn matvec_parallel_f16(
+    input: &[f32],
+    weight: &[u16],
+    in_dim: usize,
+    out_dim: usize,
+    threads: usize,
+) -> Vec<f32> {
+    if in_dim == 0 || out_dim == 0 || weight.len() < in_dim * out_dim {
+        return vec![0.0; out_dim];
+    }
+    let mut out = vec![0.0f32; out_dim];
+    let chunk = (out_dim + threads.max(1) - 1) / threads.max(1);
+    let out_ptr = out.as_mut_ptr();
+    let w_ptr = weight.as_ptr();
+    let x_ptr = input.as_ptr();
+    let simd = is_x86_f16c();
+    let mut jobs = Vec::with_capacity(threads.max(1));
+    for t in 0..threads.max(1) {
+        let start = t * chunk;
+        let end = (start + chunk).min(out_dim);
+        if start >= end {
+            break;
+        }
+        let rows = end - start;
+        let out_p = novium_virt_kernels::parallel::SendPtr::new(unsafe { out_ptr.add(start) });
+        let w_p =
+            novium_virt_kernels::parallel::SendConstPtr::new(unsafe { w_ptr.add(start * in_dim) });
+        let x_p = novium_virt_kernels::parallel::SendConstPtr::new(x_ptr);
+        jobs.push(move || {
+            let dst = unsafe { std::slice::from_raw_parts_mut(out_p.get(), rows) };
+            let src = unsafe { std::slice::from_raw_parts(w_p.get(), rows * in_dim) };
+            let x = unsafe { std::slice::from_raw_parts(x_p.get(), in_dim) };
+            for (i, row) in src.chunks_exact(in_dim).enumerate() {
+                dst[i] = if simd {
+                    unsafe { dot_f16_avx(x, row) }
+                } else {
+                    let mut acc = 0.0f32;
+                    for (j, &w) in row.iter().enumerate() {
+                        acc += x[j] * crate::model::quant::f16_to_f32(w);
+                    }
+                    acc
+                };
+            }
+        });
+    }
+    novium_virt_kernels::parallel::parallel_run(threads, jobs);
+    out
+}
+
+fn is_x86_f16c() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        is_x86_feature_detected!("f16c") && is_x86_feature_detected!("avx2")
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        false
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma,f16c")]
+unsafe fn dot_f16_avx(x: &[f32], w: &[u16]) -> f32 {
+    use std::arch::x86_64::*;
+    let n = x.len().min(w.len());
+    let mut acc0 = _mm256_setzero_ps();
+    let mut acc1 = _mm256_setzero_ps();
+    let mut acc2 = _mm256_setzero_ps();
+    let mut acc3 = _mm256_setzero_ps();
+    let mut i = 0usize;
+    while i + 32 <= n {
+        acc0 = _mm256_fmadd_ps(
+            _mm256_loadu_ps(x.as_ptr().add(i)),
+            _mm256_cvtph_ps(_mm_loadu_si128(w.as_ptr().add(i) as *const __m128i)),
+            acc0,
+        );
+        acc1 = _mm256_fmadd_ps(
+            _mm256_loadu_ps(x.as_ptr().add(i + 8)),
+            _mm256_cvtph_ps(_mm_loadu_si128(w.as_ptr().add(i + 8) as *const __m128i)),
+            acc1,
+        );
+        acc2 = _mm256_fmadd_ps(
+            _mm256_loadu_ps(x.as_ptr().add(i + 16)),
+            _mm256_cvtph_ps(_mm_loadu_si128(w.as_ptr().add(i + 16) as *const __m128i)),
+            acc2,
+        );
+        acc3 = _mm256_fmadd_ps(
+            _mm256_loadu_ps(x.as_ptr().add(i + 24)),
+            _mm256_cvtph_ps(_mm_loadu_si128(w.as_ptr().add(i + 24) as *const __m128i)),
+            acc3,
+        );
+        i += 32;
+    }
+    acc0 = _mm256_add_ps(_mm256_add_ps(acc0, acc1), _mm256_add_ps(acc2, acc3));
+    let mut buf = [0.0f32; 8];
+    _mm256_storeu_ps(buf.as_mut_ptr(), acc0);
+    let mut total: f32 = buf.iter().sum();
+    while i < n {
+        total += x[i] * crate::model::quant::f16_to_f32(w[i]);
+        i += 1;
+    }
+    total
 }
 
 /// Apply adjacent-pair RoPE to every head in a concatenated `[heads, head_dim]`

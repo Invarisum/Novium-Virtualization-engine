@@ -1,49 +1,54 @@
 # CPU throughput / latency benchmark (Qwen3-0.6B)
 
-Measured on the host CPU with the release build, using `nve bench`. These are
-wall-clock measurements of the **current scalar CPU reference path**, not the
-AVX2/GPU fast paths. Timings vary with machine load; treat them as relative,
-not absolute hardware claims.
-
-Reproduce:
+Release build on Intel i5-8500 (6 cores, AVX2/FMA/F16C). Reproduce with:
 
 ```powershell
-nve bench --model Qwen3-0.6B-IQ4_NL.gguf --prefill-tokens 16 --decode-tokens 8 --runs 2 --compare
+nve bench --model Qwen3-0.6B-IQ4_NL.gguf --prefill-tokens 64 --decode-tokens 32 --runs 3 --compare
 ```
 
-`prefill ms` is the time to process the prompt, `ttft ms` includes the first
-sampled token, `decode ms` is the time for the generated tail, and `tok/s` is
-generated tokens per second during decode.
+`prefill ms` processes the prompt, `ttft ms` includes the first sampled token,
+`decode ms` is the generated tail, and `tok/s` is decode throughput. First run
+in a process includes one-time f16 weight-cache construction.
 
-## Quant format comparison
+## After CPU optimization
 
-8-token prompt, 4 generated tokens, 1 run:
+64-token prompt, 32 generated tokens, 3 runs on IQ4_NL:
 
-| Model | load (ms) | prefill (ms) | TTFT (ms) | decode (ms) | decode tok/s |
-|---|---:|---:|---:|---:|---:|
-| BF16 | 6533 | 40187 | 41791 | 26946 | 0.15 |
-| Q5_K_S | 3744 | 16079 | 17077 | 13086 | 0.31 |
-| IQ4_NL | 3660 | 5655 | 6509 | 6449 | 0.62 |
-| UD-Q4_K_XL | 4271 | 16726 | 17643 | 11829 | 0.34 |
+| metric | value |
+|---|---:|
+| prefill | 5351 ms (**~12 tok/s**) |
+| TTFT | 5366 ms |
+| decode | 3454 ms / 32 tokens (**9.27 tok/s**) |
 
-IQ4_NL is ~4x faster than BF16 here; the dominant cost is the 151936-vocab
-output projection, whose per-token work scales with the dequantized weight
-bandwidth.
+8-token prompt, 16 generated tokens, 2 runs (median), all quant formats:
 
-## Execution-mode comparison (IQ4_NL)
-
-16-token prompt, 8 generated tokens, 2 runs, median reported:
-
-| Config | prefill (ms) | TTFT (ms) | decode (ms) | decode tok/s |
+| Model | prefill (ms) | TTFT (ms) | decode (ms) | decode tok/s |
 |---|---:|---:|---:|---:|
-| baseline | 11880 | 12697 | 14584 | 0.64 |
-| fusion | 15915 | 16902 | 15035 | 0.54 |
-| fused-qkv | 17968 | 18905 | 17820 | 0.50 |
-| kv-quant | 13721 | 14930 | 15546 | 0.61 |
-| tp2 | 18137 | 19239 | 20298 | 0.55 |
+| BF16 | 508 | 524 | 1371 | **12.49** |
+| Q5_K_S | 458 | 473 | 1437 | **13.13** |
+| IQ4_NL | 464 | 482 | 1545 | **12.66** |
+| UD-Q4_K_XL | 621 | 640 | 1556 | **10.81** |
 
-On this small model the fusion/fused-QKV/tensor-parallel flags do not improve
-throughput — they materialize dequantized weights or spawn sharded threads,
-and the extra overhead outweighs the saved matvec work. KV quantization is
-roughly neutral for short prompts (its benefit grows with context length).
-These flags are functional-correctness features, not CPU speedups at 0.6B.
+## What changed
+
+The original path was ~0.15–0.62 tok/s. Four fixes produced the ~20–40x gain:
+
+1. **`embed()` no longer clones the whole dequantized embedding table every
+   token.** `Model::tensor_f32` returns an owned copy; calling it per token
+   copied ~622 MB. The embedding rows are now materialized once in
+   `InferenceEngine::embed_table`.
+2. **AVX2+FMA for all quant formats.** The old whitelist limited vectorized
+   dequant matvec to F32/Q8_0/Q4_0; BF16, K-quants and IQ4_NL walked weights
+   scalar-wise with an integer division per element.
+3. **f16 weight cache + AVX2/F16C dot.** Layer and output-head weights are
+   converted once to f16 (half the memory traffic) and dotted with a 4-way
+   unrolled `_mm256_cvtph_ps`/`_mm256_fmadd_ps` kernel.
+4. **Persistent worker pool.** Row-sharded matvecs reuse 6 long-lived workers
+   instead of spawning threads per call.
+
+Output remains correct: all four GGUFs still match llama.cpp b12359 logits
+(cosine 0.9986–0.99999, argmax `12095` `" Paris"`).
+
+Note: the fusion/fused-QKV flags are still not CPU speedups at 0.6B — they
+materialize dequantized weights and cost more than they save. Use the default
+path for throughput.

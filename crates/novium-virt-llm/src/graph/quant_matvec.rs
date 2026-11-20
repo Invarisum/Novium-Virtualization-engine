@@ -30,6 +30,7 @@ pub fn supports_fast_path(t: GgufTensorType) -> bool {
             | GgufTensorType::Q2_0
             | GgufTensorType::TQ1_0
             | GgufTensorType::TQ2_0
+            | GgufTensorType::IQ4Nl
     )
 }
 
@@ -59,14 +60,13 @@ pub fn quantized_matvec(
         _ => return zeros(),
     }
 
+    // Every type in `supports_fast_path` has a `dequant_block` arm, so the
+    // format-generic AVX2/FMA path works for all of them. The old whitelist
+    // (F32/Q8_0/Q4_0) left BF16, K-quants and IQ4_NL on a scalar path that
+    // performed an integer division per element — the dominant decode cost.
     #[cfg(target_arch = "x86_64")]
-    let use_avx = in_dim % bs == 0
-        && matches!(
-            typ,
-            GgufTensorType::F32 | GgufTensorType::Q8_0 | GgufTensorType::Q4_0
-        )
-        && is_x86_feature_detected!("avx2")
-        && is_x86_feature_detected!("fma");
+    let use_avx =
+        in_dim % bs == 0 && is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma");
     #[cfg(not(target_arch = "x86_64"))]
     let use_avx = false;
 
@@ -74,6 +74,61 @@ pub fn quantized_matvec(
         return unsafe { avx_matvec(input, packed, typ, in_dim, out_dim) };
     }
     scalar_matvec(input, packed, typ, in_dim, out_dim, total)
+}
+
+/// Row-sharded matvec for large projections (e.g. the 151936-way output head).
+/// Output rows are independent, so each worker dequantizes/dots a disjoint row
+/// range with the AVX2 kernel and writes straight into its own slice — no
+/// reduction is needed. Falls back to the single-threaded path for small
+/// matrices or layouts whose rows are not a whole number of quant blocks.
+pub fn quantized_matvec_parallel(
+    input: &[f32],
+    packed: &[u8],
+    typ: GgufTensorType,
+    in_dim: usize,
+    out_dim: usize,
+    threads: usize,
+) -> Vec<f32> {
+    let bs = typ.block_size();
+    if threads <= 1 || in_dim == 0 || out_dim == 0 || in_dim % bs != 0 {
+        return quantized_matvec(input, packed, typ, in_dim, out_dim);
+    }
+    let bb = typ.bytes_per_block();
+    let blocks_per_row = in_dim / bs;
+    let row_bytes = blocks_per_row * bb;
+    if packed.len() < out_dim * row_bytes {
+        return quantized_matvec(input, packed, typ, in_dim, out_dim);
+    }
+    let mut out = vec![0.0f32; out_dim];
+    let chunk = (out_dim + threads - 1) / threads;
+    let out_ptr = out.as_mut_ptr();
+    let packed_ptr = packed.as_ptr();
+    let x_ptr = input.as_ptr();
+    let mut jobs = Vec::with_capacity(threads);
+    for t in 0..threads {
+        let start = t * chunk;
+        let end = (start + chunk).min(out_dim);
+        if start >= end {
+            break;
+        }
+        let rows = end - start;
+        let out_p = novium_virt_kernels::parallel::SendPtr::new(unsafe { out_ptr.add(start) });
+        let pack_p = novium_virt_kernels::parallel::SendConstPtr::new(unsafe {
+            packed_ptr.add(start * row_bytes)
+        });
+        let x_p = novium_virt_kernels::parallel::SendConstPtr::new(x_ptr);
+        let pack_len = rows * row_bytes;
+        jobs.push(move || {
+            // SAFETY: each worker owns a disjoint output range and packed rows.
+            let dst = unsafe { std::slice::from_raw_parts_mut(out_p.get(), rows) };
+            let src = unsafe { std::slice::from_raw_parts(pack_p.get(), pack_len) };
+            let x = unsafe { std::slice::from_raw_parts(x_p.get(), in_dim) };
+            let values = quantized_matvec(x, src, typ, in_dim, rows);
+            dst.copy_from_slice(&values);
+        });
+    }
+    novium_virt_kernels::parallel::parallel_run(threads, jobs);
+    out
 }
 
 fn scalar_matvec(
@@ -153,16 +208,45 @@ unsafe fn avx_matvec(
 #[target_feature(enable = "avx2,fma")]
 unsafe fn dot_avx(a: &[f32], b: &[f32]) -> f32 {
     let n = a.len().min(b.len());
-    let mut acc = _mm256_setzero_ps();
+    let mut acc0 = _mm256_setzero_ps();
+    let mut acc1 = _mm256_setzero_ps();
+    let mut acc2 = _mm256_setzero_ps();
+    let mut acc3 = _mm256_setzero_ps();
     let mut i = 0usize;
+    while i + 32 <= n {
+        acc0 = _mm256_fmadd_ps(
+            _mm256_loadu_ps(a.as_ptr().add(i)),
+            _mm256_loadu_ps(b.as_ptr().add(i)),
+            acc0,
+        );
+        acc1 = _mm256_fmadd_ps(
+            _mm256_loadu_ps(a.as_ptr().add(i + 8)),
+            _mm256_loadu_ps(b.as_ptr().add(i + 8)),
+            acc1,
+        );
+        acc2 = _mm256_fmadd_ps(
+            _mm256_loadu_ps(a.as_ptr().add(i + 16)),
+            _mm256_loadu_ps(b.as_ptr().add(i + 16)),
+            acc2,
+        );
+        acc3 = _mm256_fmadd_ps(
+            _mm256_loadu_ps(a.as_ptr().add(i + 24)),
+            _mm256_loadu_ps(b.as_ptr().add(i + 24)),
+            acc3,
+        );
+        i += 32;
+    }
     while i + 8 <= n {
-        let va = _mm256_loadu_ps(a.as_ptr().add(i));
-        let vb = _mm256_loadu_ps(b.as_ptr().add(i));
-        acc = _mm256_fmadd_ps(va, vb, acc);
+        acc0 = _mm256_fmadd_ps(
+            _mm256_loadu_ps(a.as_ptr().add(i)),
+            _mm256_loadu_ps(b.as_ptr().add(i)),
+            acc0,
+        );
         i += 8;
     }
+    acc0 = _mm256_add_ps(_mm256_add_ps(acc0, acc1), _mm256_add_ps(acc2, acc3));
     let mut t = [0.0f32; 8];
-    _mm256_storeu_ps(t.as_mut_ptr(), acc);
+    _mm256_storeu_ps(t.as_mut_ptr(), acc0);
     let mut s = ((t[0] + t[1]) + (t[2] + t[3])) + ((t[4] + t[5]) + (t[6] + t[7]));
     while i < n {
         s += a[i] * b[i];
@@ -420,6 +504,17 @@ fn dequant_block(typ: GgufTensorType, b: &[u8], d: &mut [f32]) {
                         d[j * 128 + l * 32 + m] = (q - 1) as f32 * scale;
                     }
                 }
+            }
+        }
+        GgufTensorType::IQ4Nl => {
+            const KVALUES: [i8; 16] = [
+                -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113,
+            ];
+            let scale = f16_to_f32(u16_at(b, 0));
+            for j in 0..16 {
+                let q = b[2 + j];
+                d[j] = scale * KVALUES[(q & 0x0f) as usize] as f32;
+                d[j + 16] = scale * KVALUES[(q >> 4) as usize] as f32;
             }
         }
         _ => {}

@@ -10,6 +10,7 @@
 use serde::{Deserialize, Serialize};
 
 pub mod gemm_deep;
+pub mod parallel;
 pub mod sparse;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -421,16 +422,47 @@ pub fn ternary_dot(weights_ternary: &[i8], scales: &[f32], input: &[f32]) -> f32
 #[target_feature(enable = "avx2,fma")]
 unsafe fn dot_f32_avx2(x: &[f32], y: &[f32]) -> f32 {
     use std::arch::x86_64::*;
-    let mut acc = _mm256_setzero_ps();
+    // Four independent accumulators break the 4-cycle FMA dependency chain;
+    // a single accumulator leaves most FMA throughput unused.
+    let mut acc0 = _mm256_setzero_ps();
+    let mut acc1 = _mm256_setzero_ps();
+    let mut acc2 = _mm256_setzero_ps();
+    let mut acc3 = _mm256_setzero_ps();
     let mut i = 0;
+    while i + 32 <= x.len() {
+        acc0 = _mm256_fmadd_ps(
+            _mm256_loadu_ps(x.as_ptr().add(i)),
+            _mm256_loadu_ps(y.as_ptr().add(i)),
+            acc0,
+        );
+        acc1 = _mm256_fmadd_ps(
+            _mm256_loadu_ps(x.as_ptr().add(i + 8)),
+            _mm256_loadu_ps(y.as_ptr().add(i + 8)),
+            acc1,
+        );
+        acc2 = _mm256_fmadd_ps(
+            _mm256_loadu_ps(x.as_ptr().add(i + 16)),
+            _mm256_loadu_ps(y.as_ptr().add(i + 16)),
+            acc2,
+        );
+        acc3 = _mm256_fmadd_ps(
+            _mm256_loadu_ps(x.as_ptr().add(i + 24)),
+            _mm256_loadu_ps(y.as_ptr().add(i + 24)),
+            acc3,
+        );
+        i += 32;
+    }
     while i + 8 <= x.len() {
-        let a = _mm256_loadu_ps(x.as_ptr().add(i));
-        let b = _mm256_loadu_ps(y.as_ptr().add(i));
-        acc = _mm256_fmadd_ps(a, b, acc);
+        acc0 = _mm256_fmadd_ps(
+            _mm256_loadu_ps(x.as_ptr().add(i)),
+            _mm256_loadu_ps(y.as_ptr().add(i)),
+            acc0,
+        );
         i += 8;
     }
+    acc0 = _mm256_add_ps(_mm256_add_ps(acc0, acc1), _mm256_add_ps(acc2, acc3));
     let mut buf = [0.0f32; 8];
-    _mm256_storeu_ps(buf.as_mut_ptr(), acc);
+    _mm256_storeu_ps(buf.as_mut_ptr(), acc0);
     let mut total: f32 = buf.iter().sum();
     while i < x.len() {
         total += x[i] * y[i];

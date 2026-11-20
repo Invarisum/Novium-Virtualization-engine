@@ -12,6 +12,25 @@ use std::collections::HashMap;
 
 /// IEEE-754 binary16 -> f32 (handles normals, subnormals, inf and nan).
 #[inline]
+/// Convert f32 to IEEE binary16 (round-to-nearest) for the f16 weight cache.
+pub fn f32_to_f16(x: f32) -> u16 {
+    let bits = x.to_bits();
+    let sign = ((bits >> 16) & 0x8000) as u16;
+    let exp = ((bits >> 23) & 0xff) as i32 - 127 + 15;
+    let mant = bits & 0x7fffff;
+    if exp <= 0 {
+        if exp < -10 {
+            return sign;
+        }
+        let m = (mant | 0x800000) >> (1 - exp);
+        sign | ((m + 0x1000) >> 13) as u16
+    } else if exp >= 31 {
+        sign | 0x7c00
+    } else {
+        sign | ((exp as u16) << 10) | ((mant + 0x1000) >> 13) as u16
+    }
+}
+
 pub fn f16_to_f32(h: u16) -> f32 {
     let e = (h >> 10) & 0x1f;
     let m = h & 0x3ff;

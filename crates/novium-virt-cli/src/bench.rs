@@ -46,9 +46,20 @@ fn measure(engine: &mut InferenceEngine, ids: &[u32], decode_tokens: usize) -> R
 
     let t1 = Instant::now();
     let mut count = 0usize;
+    let mut layers_ms = 0.0f64;
+    let mut head_ms = 0.0f64;
+    let profile = std::env::var_os("NVE_BENCH_PROFILE").is_some();
     for pos in ids.len()..ids.len() + decode_tokens {
+        let tl = Instant::now();
         let h = engine.forward_transformer(last, pos, engine.req_id)?;
+        if profile {
+            layers_ms += tl.elapsed().as_secs_f64() * 1000.0;
+        }
+        let th = Instant::now();
         let mut l = engine.logits(&h);
+        if profile {
+            head_ms += th.elapsed().as_secs_f64() * 1000.0;
+        }
         novium_virt_llm::graph::softmax(&mut l);
         last = l
             .iter()
@@ -60,6 +71,14 @@ fn measure(engine: &mut InferenceEngine, ids: &[u32], decode_tokens: usize) -> R
         if engine.tokenizer.is_special(last) {
             break;
         }
+    }
+    if profile {
+        eprintln!(
+            "BENCH PROFILE: layers={:.1}ms head={:.1}ms other={:.1}ms",
+            layers_ms,
+            head_ms,
+            t1.elapsed().as_secs_f64() * 1000.0 - layers_ms - head_ms
+        );
     }
     let decode = t1.elapsed();
     let total = t0.elapsed();
@@ -74,6 +93,39 @@ fn measure(engine: &mut InferenceEngine, ids: &[u32], decode_tokens: usize) -> R
         },
         total_ms: total.as_secs_f64() * 1000.0,
     })
+}
+
+fn is_x86_avx2() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        is_x86_feature_detected!("avx2")
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        false
+    }
+}
+
+fn is_x86_fma() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        is_x86_feature_detected!("fma")
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        false
+    }
+}
+
+fn is_x86_f16c() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        is_x86_feature_detected!("f16c")
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        false
+    }
 }
 
 fn median(mut v: Vec<f64>) -> f64 {
@@ -150,6 +202,28 @@ pub fn run(
     runs: usize,
     compare: bool,
 ) -> Result<()> {
+    if std::env::var_os("NVE_BENCH_MICRO").is_some() {
+        use novium_virt_llm::graph::attention::matvec_parallel_f16;
+        let dim = 1024usize;
+        let rows = 3072usize;
+        let x: Vec<f32> = (0..dim).map(|i| (i % 17) as f32 * 0.01).collect();
+        let w: Vec<u16> = (0..dim * rows)
+            .map(|i| novium_virt_llm::model::quant::f32_to_f16(((i % 13) as f32 - 6.0) * 0.01))
+            .collect();
+        let t = Instant::now();
+        for _ in 0..200 {
+            let y = matvec_parallel_f16(&x, &w, dim, rows, 6);
+            std::hint::black_box(y);
+        }
+        let ms = t.elapsed().as_secs_f64() * 1000.0;
+        let macs = dim as f64 * rows as f64 * 200.0;
+        println!(
+            "micro: 200 f16 matvecs in {ms:.1}ms = {:.2} GMAC/s",
+            macs / ms / 1e6
+        );
+        return Ok(());
+    }
+
     if runs == 0 {
         return Err(anyhow!("--runs must be >= 1"));
     }
@@ -159,6 +233,15 @@ pub fn run(
     let load_ms = t_load.elapsed().as_secs_f64() * 1000.0;
     let prompt = prompt_of_length(&probe, base_prompt, prefill_tokens);
     let ids = probe.tokenizer.encode(&prompt);
+    println!(
+        "cpu: avx2={} fma={} f16c={} threads={}",
+        is_x86_avx2(),
+        is_x86_fma(),
+        is_x86_f16c(),
+        std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+    );
     println!(
         "model={model}  load={load_ms:.1}ms  prompt_tokens={}  decode_tokens={}  runs={}",
         ids.len(),

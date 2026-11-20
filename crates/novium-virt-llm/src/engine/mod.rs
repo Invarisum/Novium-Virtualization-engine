@@ -19,7 +19,6 @@ pub mod speculative;
 use crate::graph::attention::{
     attention_from_pages, linear_batch, matvec, rope_for, write_kv, AttentionConfig,
 };
-use crate::graph::quant_matvec::{quantized_matvec, supports_fast_path};
 use crate::graph::{rms_norm, softmax};
 use crate::model::gguf::GgufTensorType;
 use crate::model::Model;
@@ -55,6 +54,11 @@ pub struct InferenceEngine {
     pub prefill_device: Option<usize>,
     pub decode_device: Option<usize>,
     weight_cache: HashMap<String, Vec<f32>>,
+    /// Token embedding rows, materialized once. `Model::tensor_f32` clones the
+    /// whole dequantized table on every call, which dominated decode time.
+    embed_table: Vec<f32>,
+    /// f16 copy of cached f32 weights for memory-bound matvecs (half the traffic).
+    f16_cache: HashMap<String, Vec<u16>>,
     packed_cache: HashMap<String, (GgufTensorType, Vec<u8>)>,
     attn_cfg: AttentionConfig,
     /// GPU-first / RAM-overflow placement for MoE experts.
@@ -114,6 +118,20 @@ impl pipeline::PipelineCompute for InferenceEngine {
     fn dim(&self) -> usize {
         self.model.config().embedding_dim
     }
+}
+
+/// CPU worker count for parallel matvecs. `NVE_THREADS` overrides auto-detection.
+fn matvec_threads() -> usize {
+    std::env::var("NVE_THREADS")
+        .ok()
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .filter(|&n| n >= 1)
+        .unwrap_or_else(|| {
+            std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(1)
+                .min(8)
+        })
 }
 
 fn cached_weight<'a>(
@@ -248,6 +266,15 @@ impl InferenceEngine {
         let cfg = attn_config(&model);
         let block_bytes = kv_block_size.max(kv_block_bytes(&cfg));
         let placement = build_expert_placement(&model, &DeviceMesh::default());
+        let embed_table = if model.tiered.is_none() {
+            let embed_name = model.tensor_name(0, "embed");
+            model
+                .tensor_f32(&embed_name)
+                .map(|c| c.into_owned())
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
         Self {
             model,
             tokenizer,
@@ -261,6 +288,8 @@ impl InferenceEngine {
             prefill_device: None,
             decode_device: None,
             weight_cache: HashMap::new(),
+            embed_table,
+            f16_cache: HashMap::new(),
             packed_cache: HashMap::new(),
             attn_cfg: cfg,
             expert_placement: placement,
@@ -351,23 +380,21 @@ impl InferenceEngine {
 
     pub fn embed(&self, token_id: u32) -> Vec<f32> {
         let dim = self.model.config().embedding_dim;
+        let start = token_id as usize * dim;
+        let end = start + dim;
+        if self.model.tiered.is_none() {
+            // Hot path: copy only this token's row from the cached table.
+            return self
+                .embed_table
+                .get(start..end)
+                .map(|s| s.to_vec())
+                .unwrap_or_else(|| vec![0.0; dim]);
+        }
+        // Tiered mode deliberately streams weights; keep the old path.
         let embed_name = self.model.tensor_name(0, "embed");
-        let table = if self.model.tiered.is_some() {
-            self.model.tensor_f32_owned(&embed_name)
-        } else {
-            self.model.tensor_f32(&embed_name).map(|c| c.into_owned())
-        };
-        match table {
-            Some(table) => {
-                let start = token_id as usize * dim;
-                let end = (start + dim).min(table.len());
-                if start < end {
-                    table[start..end].to_vec()
-                } else {
-                    vec![0.0; dim]
-                }
-            }
-            None => vec![0.0; dim],
+        match self.model.tensor_f32_owned(&embed_name) {
+            Some(table) if start < table.len() => table[start..end.min(table.len())].to_vec(),
+            _ => vec![0.0; dim],
         }
     }
 
@@ -410,10 +437,26 @@ impl InferenceEngine {
             }
             return matvec(input, &effective, in_dim, out_dim);
         }
-        if let Some((typ, bytes)) = self.packed_weight(name) {
-            if supports_fast_path(typ) {
-                return quantized_matvec(input, bytes, typ, in_dim, out_dim);
+        let threads = matvec_threads();
+        if out_dim >= 1024 {
+            // f16 halves weight traffic on this memory-bound path; convert
+            // once per tensor and reuse the cached copy across decode steps.
+            if !self.f16_cache.contains_key(name) {
+                let w = cached_weight(&mut self.weight_cache, &self.model, name).to_vec();
+                if w.is_empty() {
+                    return vec![0.0; out_dim];
+                }
+                self.f16_cache.insert(
+                    name.to_string(),
+                    w.iter()
+                        .map(|&x| crate::model::quant::f32_to_f16(x))
+                        .collect(),
+                );
             }
+            let fw = &self.f16_cache[name];
+            return crate::graph::attention::matvec_parallel_f16(
+                input, fw, in_dim, out_dim, threads,
+            );
         }
         let w = cached_weight(&mut self.weight_cache, &self.model, name);
         if w.is_empty() {
@@ -464,6 +507,7 @@ impl InferenceEngine {
     fn layer_boundary(&mut self, layer: usize) {
         if self.model.tiered.is_some() {
             self.weight_cache.clear();
+            self.f16_cache.clear();
             self.packed_cache.clear();
             self.model.clear_runtime_cache();
             if let Some(store) = &self.model.tiered {
