@@ -161,7 +161,10 @@ pub fn run(model: &str, prompt: &str, filter: &str) -> Result<()> {
             assert!(!out.is_empty(), "guided json produced empty output");
             e.set_guided(None)?;
             assert!(e.guided.is_none(), "guided state not cleared");
-            Ok(format!("guided json mask active, out={:?}", &out[..out.len().min(40)]))
+            Ok(format!(
+                "guided json mask active, out={:?}",
+                &out[..out.len().min(40)]
+            ))
         }
     });
 
@@ -451,10 +454,17 @@ pub fn run(model: &str, prompt: &str, filter: &str) -> Result<()> {
             let greedy = plain.generate(&prompt, 16)?;
             let spec_text = target.tokenizer.decode(&spec);
             let n = 60.min(spec_text.len()).min(greedy.len());
-            assert_eq!(&spec_text[..n], &greedy[..n], "speculative prefix differs from greedy");
+            assert_eq!(
+                &spec_text[..n],
+                &greedy[..n],
+                "speculative prefix differs from greedy"
+            );
             Ok(format!(
                 "rounds={}, accepted={}/{}, tokens={}",
-                stats.rounds, stats.accepted, stats.proposed, spec.len()
+                stats.rounds,
+                stats.accepted,
+                stats.proposed,
+                spec.len()
             ))
         }
     });
@@ -677,6 +687,232 @@ pub fn run(model: &str, prompt: &str, filter: &str) -> Result<()> {
                 "tier={:?}, kv_blocks={}, kv_bytes={kv}",
                 p.tier, p.kv_blocks
             ))
+        }
+    });
+
+    // ---- local-network (loopback) paths -----------------------------------
+    add!("context_fabric_pubsub", {
+        move || {
+            use novium_context_fabric::{
+                decode_kv_frame, encode_block_tag, encode_kv_frame, ContextFabric,
+            };
+            use std::io::{Read, Write};
+            use std::net::TcpListener;
+            use std::thread;
+
+            let mut fabric = ContextFabric::new(32, 8).with_blocks_per_layer(2);
+            fabric.create("src", 1, 0xabcd)?;
+            let req = fabric.get("src").unwrap().owner_req_id;
+            fabric
+                .store_mut()
+                .get_block_mut(req, 0, 0)
+                .ok_or_else(|| anyhow!("missing fabric block 0"))?
+                .data
+                .fill(3);
+            fabric
+                .store_mut()
+                .get_block_mut(req, 0, 1)
+                .ok_or_else(|| anyhow!("missing fabric block 1"))?
+                .data
+                .fill(7);
+
+            let listener = TcpListener::bind("127.0.0.1:0")?;
+            let addr = format!("127.0.0.1:{}", listener.local_addr()?.port());
+            let publisher = thread::spawn(move || -> Result<()> {
+                for _ in 0..2 {
+                    let (mut stream, _) = listener.accept()?;
+                    let mut len = [0u8; 8];
+                    stream.read_exact(&mut len)?;
+                    let mut frame = vec![0u8; u64::from_le_bytes(len) as usize];
+                    stream.read_exact(&mut frame)?;
+                    let (peer_req, _, data) = decode_kv_frame(&frame)?;
+                    assert_eq!(peer_req, req);
+                    assert_eq!(data.len(), 32);
+                }
+                Ok(())
+            });
+            let bytes = fabric.publish("src", &addr)?;
+            assert_eq!(bytes, 64, "unexpected published byte count");
+            publisher
+                .join()
+                .map_err(|_| anyhow!("publisher thread panicked"))??;
+
+            let listener2 = TcpListener::bind("127.0.0.1:0")?;
+            let addr2 = format!("127.0.0.1:{}", listener2.local_addr()?.port());
+            let subscriber = thread::spawn(move || -> Result<()> {
+                for pos in 0..2usize {
+                    let (mut stream, _) = listener2.accept()?;
+                    let frame = encode_kv_frame(999, encode_block_tag(0, pos), &vec![11u8; 32]);
+                    stream.write_all(&(frame.len() as u64).to_le_bytes())?;
+                    stream.write_all(&frame)?;
+                    stream.flush()?;
+                }
+                Ok(())
+            });
+            let id = fabric.subscribe_with("dst", &addr2, 1, 2)?;
+            subscriber
+                .join()
+                .map_err(|_| anyhow!("subscriber thread panicked"))??;
+            assert!(fabric.get("dst").is_some());
+            Ok(format!("published {bytes}B, subscribed id={:?}", id))
+        }
+    });
+
+    add!("pd_disaggregation_network", {
+        let model = model.clone();
+        move || {
+            use novium_virt_llm::engine::disaggregated::{
+                DisaggregatedEngine, DisaggregationConfig,
+            };
+            let prefill = load_engine(&model, false, 2048, None)?;
+            let decode = load_engine(&model, false, 2048, None)?;
+            let mut pd = DisaggregatedEngine::new(prefill, decode, DisaggregationConfig::default());
+            let (port, _receiver) = pd.start_kv_receiver()?;
+            pd.config.decode_endpoint = format!("127.0.0.1:{port}");
+            let ids = pd.prefill.tokenizer.encode("The capital of France is");
+            let req = pd.prefill.req_id;
+            let hidden = pd.prefill_and_export(&ids, req)?;
+            assert_eq!(hidden.len(), 1024);
+            std::thread::sleep(std::time::Duration::from_millis(400));
+            let blocks = pd
+                .decode_mut()
+                .kv_store
+                .tables
+                .get(&(req, 0))
+                .map(|t| t.blocks.len())
+                .unwrap_or(0);
+            assert!(blocks > 0, "no KV blocks imported on the decode side");
+            Ok(format!(
+                "hidden={}, decode layer-0 blocks={blocks}",
+                hidden.len()
+            ))
+        }
+    });
+
+    add!("cluster_collectives_loopback", {
+        move || {
+            use novium_virt_execution::cluster::{ClusterConfig, ClusterSession};
+            use novium_virt_rdma::collectives::{
+                all_gather, all_reduce, barrier, broadcast, reduce_scatter, CollState,
+            };
+            use std::sync::Arc;
+            use std::thread;
+
+            fn cluster() -> Result<(Vec<ClusterSession>, Vec<String>)> {
+                let state = Arc::new(CollState::new(2));
+                let (port, _server) =
+                    novium_virt_rdma::serve_tcp("127.0.0.1:0", CollState::handler(state))?;
+                thread::sleep(std::time::Duration::from_millis(40));
+                let endpoint = format!("127.0.0.1:{port}");
+                let peers = vec![endpoint.clone(), endpoint.clone()];
+                let sessions = (0..2)
+                    .map(|rank| {
+                        ClusterSession::without_server(ClusterConfig {
+                            peers: peers.clone(),
+                            rank,
+                            endpoint: endpoint.clone(),
+                        })
+                    })
+                    .collect();
+                Ok((sessions, peers))
+            }
+
+            // all_reduce: [1,2] + [10,20] = [11,22]
+            let (s, peers) = cluster()?;
+            let p = peers.clone();
+            let h = thread::spawn(move || all_reduce(&p, 0, &[1.0, 2.0]));
+            let r1 = all_reduce(&peers, 1, &[10.0, 20.0])?;
+            let r0 = h.join().map_err(|_| anyhow!("rank0 thread panicked"))??;
+            assert_eq!(r0, vec![11.0, 22.0]);
+            assert_eq!(r1, vec![11.0, 22.0]);
+
+            // all_gather
+            let (s, peers) = cluster()?;
+            let _ = s;
+            let p = peers.clone();
+            let h = thread::spawn(move || all_gather(&p, 0, &[1.0, 2.0]));
+            let g1 = all_gather(&peers, 1, &[10.0, 20.0])?;
+            let g0 = h.join().map_err(|_| anyhow!("rank0 thread panicked"))??;
+            assert_eq!(g0, vec![1.0, 2.0, 10.0, 20.0]);
+            assert_eq!(g0, g1);
+
+            // reduce_scatter
+            let (s, peers) = cluster()?;
+            let _ = s;
+            let p = peers.clone();
+            let h = thread::spawn(move || reduce_scatter(&p, 0, &[1.0, 2.0]));
+            let rs1 = reduce_scatter(&peers, 1, &[10.0, 20.0])?;
+            let rs0 = h.join().map_err(|_| anyhow!("rank0 thread panicked"))??;
+            assert_eq!(rs0, vec![11.0]);
+            assert_eq!(rs1, vec![22.0]);
+
+            // broadcast from root=1
+            let (s, peers) = cluster()?;
+            let _ = s;
+            let p = peers.clone();
+            let h = thread::spawn(move || broadcast(&p, 0, 1, &[]));
+            let b1 = broadcast(&peers, 1, 1, &[7.0, 8.0])?;
+            let b0 = h.join().map_err(|_| anyhow!("rank0 thread panicked"))??;
+            assert_eq!(b0, vec![7.0, 8.0]);
+            assert_eq!(b1, vec![7.0, 8.0]);
+
+            // barrier
+            let (s, peers) = cluster()?;
+            let _ = s;
+            let p = peers.clone();
+            let h = thread::spawn(move || barrier(&p, 0));
+            barrier(&peers, 1)?;
+            h.join().map_err(|_| anyhow!("rank0 thread panicked"))??;
+            Ok("all_reduce, all_gather, reduce_scatter, broadcast, barrier OK".into())
+        }
+    });
+
+    add!("expert_parallel_exchange_loopback", {
+        move || {
+            use novium_virt_execution::cluster::{ClusterConfig, ClusterSession};
+            use novium_virt_llm::engine::expert_parallel::{distributed_moe, ExpertParallelConfig};
+            use novium_virt_rdma::collectives::CollState;
+            use std::sync::Arc;
+            use std::thread;
+
+            let state = Arc::new(CollState::new(2));
+            let (port, _server) =
+                novium_virt_rdma::serve_tcp("127.0.0.1:0", CollState::handler(state))?;
+            thread::sleep(std::time::Duration::from_millis(40));
+            let endpoint = format!("127.0.0.1:{port}");
+            let peers = vec![endpoint.clone(), endpoint.clone()];
+            let sessions: Vec<ClusterSession> = (0..2)
+                .map(|rank| {
+                    ClusterSession::without_server(ClusterConfig {
+                        peers: peers.clone(),
+                        rank,
+                        endpoint: endpoint.clone(),
+                    })
+                })
+                .collect();
+
+            let tokens = vec![vec![1.0f32, 2.0, 3.0, 4.0], vec![5.0, 6.0, 7.0, 8.0]];
+            let logits = vec![0.1f32, 0.9, 0.2, 0.8, 0.7, 0.3, 0.6, 0.4];
+            let cfg0 = ExpertParallelConfig::new(2, 0, 4, 2);
+            let cfg1 = ExpertParallelConfig::new(2, 1, 4, 2);
+            let mut session_iter = sessions.into_iter();
+            let s0 = session_iter
+                .next()
+                .ok_or_else(|| anyhow!("no rank0 session"))?;
+            let s1 = session_iter
+                .next()
+                .ok_or_else(|| anyhow!("no rank1 session"))?;
+            let tk = tokens.clone();
+            let lg = logits.clone();
+            let compute = |expert: usize, _token: usize, x: &[f32]| -> Result<Vec<f32>> {
+                Ok(x.iter().map(|v| v * (expert as f32 + 1.0)).collect())
+            };
+            let h = thread::spawn(move || distributed_moe(&tk, &lg, &cfg0, &s0, compute));
+            let r1 = distributed_moe(&tokens, &logits, &cfg1, &s1, compute)?;
+            let r0 = h.join().map_err(|_| anyhow!("rank0 thread panicked"))??;
+            assert_eq!(r0, r1, "cross-rank MoE results differ");
+            assert_eq!(r0.len(), 8);
+            Ok(format!("distributed_moe output dim={}", r0.len()))
         }
     });
 
