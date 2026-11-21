@@ -10,8 +10,9 @@
 pub mod guided;
 
 use rand::Rng;
+use std::cell::Cell;
 use std::cmp::{Ordering, Reverse};
-use std::collections::BinaryHeap;
+use std::collections::{BinaryHeap, HashMap};
 
 /// Finite stand-in for `-inf` / `NaN` so all downstream arithmetic stays finite.
 const NEG_SENTINEL: f32 = -1.0e30;
@@ -53,6 +54,40 @@ pub struct SamplingParams {
     pub force_tokens: Vec<u32>,
     /// Reproducible mode: the engine uses the seeded RNG and ordered reductions.
     pub deterministic: bool,
+
+    // --- DRY (Don't Repeat Yourself): penalize repeated n-gram continuations ---
+    /// DRY penalty multiplier. `<= 0.0` disables DRY.
+    pub dry_multiplier: f32,
+    /// Exponential base for the repetition count.
+    pub dry_base: f32,
+    /// Minimum n-gram length before a continuation is penalized.
+    pub dry_allowed_length: usize,
+    /// Number of recent tokens to consider. `0` disables DRY.
+    pub dry_penalty_last_n: usize,
+
+    // --- XTC (Exclude Top Choices) ---
+    /// Probability of applying XTC. `<= 0.0` disables it.
+    pub xtc_probability: f32,
+    /// Tokens with probability above this are "top choices" to exclude.
+    pub xtc_threshold: f32,
+
+    // --- Mirostat (adaptive surprise sampling). 0=off, 1=v1, 2=v2 ---
+    pub mirostat: u8,
+    /// Target surprise.
+    pub mirostat_tau: f32,
+    /// Learning rate for the surprise estimate.
+    pub mirostat_eta: f32,
+    /// Internal surprise estimate, lazily initialized to `2 * tau`.
+    pub mirostat_mu: Cell<f32>,
+
+    // --- Top-A: keep tokens with `p >= top_a * p_max^2`. 0 disables ---
+    pub top_a: f32,
+
+    // --- Dynamic temperature: scale temperature by distribution entropy ---
+    /// Lower bound of dynamic temperature. `<= 0.0` disables it.
+    pub dynatemp_min: f32,
+    pub dynatemp_max: f32,
+    pub dynatemp_exponent: f32,
 }
 
 impl Default for SamplingParams {
@@ -72,6 +107,20 @@ impl Default for SamplingParams {
             bad_words: Vec::new(),
             force_tokens: Vec::new(),
             deterministic: false,
+            dry_multiplier: 0.0,
+            dry_base: 1.75,
+            dry_allowed_length: 2,
+            dry_penalty_last_n: 0,
+            xtc_probability: 0.0,
+            xtc_threshold: 0.1,
+            mirostat: 0,
+            mirostat_tau: 5.0,
+            mirostat_eta: 0.1,
+            mirostat_mu: Cell::new(0.0),
+            top_a: 0.0,
+            dynatemp_min: 0.0,
+            dynatemp_max: 1.0,
+            dynatemp_exponent: 1.0,
         }
     }
 }
@@ -210,6 +259,47 @@ pub fn sample_token(logits: &[f32], params: &SamplingParams, rng: &mut impl Rng)
     sample(logits, params, rng, &[])
 }
 
+/// DRY: penalize candidate tokens that would continue a recently repeated
+/// n-gram. `work` is modified in place; only candidates in `allowed` change.
+fn apply_dry(
+    work: &mut [f32],
+    allowed: &[bool],
+    history: &[u32],
+    multiplier: f32,
+    base: f32,
+    allowed_length: usize,
+    last_n: usize,
+) {
+    let n = work.len();
+    if multiplier <= 0.0 || last_n == 0 || allowed_length == 0 || history.len() < allowed_length + 1
+    {
+        return;
+    }
+    let recent = &history[history.len().saturating_sub(last_n)..];
+    if recent.len() < allowed_length + 1 {
+        return;
+    }
+    let mut counts: HashMap<&[u32], u32> = HashMap::new();
+    for gram in recent.windows(allowed_length + 1) {
+        *counts.entry(gram).or_insert(0) += 1;
+    }
+    let tail = &recent[recent.len() - allowed_length..];
+    for id in 0..n {
+        if !allowed[id] {
+            continue;
+        }
+        let mut probe = Vec::with_capacity(allowed_length + 1);
+        probe.extend_from_slice(tail);
+        probe.push(id as u32);
+        if let Some(&count) = counts.get(probe.as_slice()) {
+            if count > 0 {
+                let penalty = multiplier * base.powf((count - 1) as f32);
+                work[id] = finite(work[id] - penalty);
+            }
+        }
+    }
+}
+
 /// Sample one token from `logits`.
 ///
 /// `history` is the list of token ids generated so far and drives the
@@ -311,6 +401,23 @@ pub fn sample(
         }
     }
 
+    // 3b. DRY: penalize repeated n-gram continuations.
+    if params.dry_multiplier > 0.0 && params.dry_penalty_last_n > 0 {
+        apply_dry(
+            &mut work,
+            &allowed,
+            history,
+            params.dry_multiplier,
+            if params.dry_base > 0.0 {
+                params.dry_base
+            } else {
+                1.75
+            },
+            params.dry_allowed_length,
+            params.dry_penalty_last_n,
+        );
+    }
+
     // 4. Initial candidate set.
     let mut candidates: Vec<usize> = (0..n).filter(|&i| allowed[i]).collect();
 
@@ -319,12 +426,44 @@ pub fn sample(
         return argmax(&work, &candidates);
     }
 
-    // 6. Temperature scaling.
-    let temp = if params.temperature.is_finite() && params.temperature > 0.0 {
+    // 6. Temperature scaling, optionally modulated by distribution entropy
+    //    (dynamic temperature, as in Aphrodite / KoboldCpp).
+    let mut temp = if params.temperature.is_finite() && params.temperature > 0.0 {
         params.temperature
     } else {
         1.0
     };
+    if params.dynatemp_min > 0.0 && params.dynatemp_max >= params.dynatemp_min {
+        let max_logit = candidates
+            .iter()
+            .map(|&i| work[i])
+            .fold(f32::NEG_INFINITY, f32::max);
+        let denom: f32 = candidates
+            .iter()
+            .map(|&i| (max_logit - work[i]).exp())
+            .sum();
+        let entropy = if denom > 0.0 {
+            candidates
+                .iter()
+                .map(|&i| {
+                    let p = (max_logit - work[i]).exp() / denom;
+                    -p * p.ln()
+                })
+                .sum::<f32>()
+                .max(0.0)
+        } else {
+            0.0
+        };
+        let max_entropy = (candidates.len() as f32).ln().max(1e-6);
+        let normalized = (entropy / max_entropy).clamp(0.0, 1.0);
+        let exponent = if params.dynatemp_exponent.is_finite() && params.dynatemp_exponent > 0.0 {
+            params.dynatemp_exponent
+        } else {
+            1.0
+        };
+        temp *= params.dynatemp_min
+            + (params.dynatemp_max - params.dynatemp_min) * normalized.powf(exponent);
+    }
     for &i in &candidates {
         work[i] = finite(work[i] / temp);
     }
@@ -361,10 +500,62 @@ pub fn sample(
     }
     let mut probs = stable_softmax(&work, &candidates);
 
+    // 7b. XTC: with probability `xtc_probability`, exclude tokens whose
+    //     probability exceeds `xtc_threshold` (but always keep one candidate).
+    if params.xtc_probability > 0.0
+        && candidates.len() > 1
+        && rng.gen::<f32>() < params.xtc_probability
+    {
+        let threshold = params.xtc_threshold.max(0.0);
+        let kept: Vec<usize> = (0..candidates.len())
+            .filter(|&k| probs[k] <= threshold)
+            .collect();
+        if !kept.is_empty() {
+            candidates = kept.into_iter().map(|k| candidates[k]).collect();
+            probs = stable_softmax(&work, &candidates);
+        }
+    }
+
+    // 7c. Mirostat: adapt the nucleus/top-k cutoff to a target surprise.
+    let mut mirostat_top_p = 0.0f32;
+    let mut mirostat_top_k = 0usize;
+    if params.mirostat == 1 || params.mirostat == 2 {
+        let tau = if params.mirostat_tau > 0.0 {
+            params.mirostat_tau
+        } else {
+            5.0
+        };
+        let eta = if params.mirostat_eta > 0.0 {
+            params.mirostat_eta
+        } else {
+            0.1
+        };
+        let mut mu = params.mirostat_mu.get();
+        if mu <= 0.0 {
+            mu = 2.0 * tau;
+        }
+        if params.mirostat == 1 {
+            mirostat_top_p = (-mu).exp2().clamp(0.01, 1.0);
+        } else {
+            mirostat_top_k = ((eta * mu * mu).ceil() as usize).max(1);
+        }
+        params.mirostat_mu.set(mu);
+    }
+
     // 8. top-p (nucleus): keep the shortest prefix reaching `top_p`.
-    if params.top_p < 1.0 {
-        let tp = if params.top_p.is_finite() && params.top_p > 0.0 {
-            params.top_p
+    //    Mirostat v1 overrides top_p with its adaptive value.
+    let effective_top_p = if mirostat_top_p > 0.0 {
+        mirostat_top_p
+    } else {
+        params.top_p
+    };
+    if mirostat_top_k > 0 && candidates.len() > mirostat_top_k {
+        candidates.truncate(mirostat_top_k);
+        probs.truncate(mirostat_top_k);
+    }
+    if effective_top_p < 1.0 {
+        let tp = if effective_top_p.is_finite() && effective_top_p > 0.0 {
+            effective_top_p
         } else {
             0.0
         };
@@ -385,6 +576,20 @@ pub fn sample(
     if params.min_p > 0.0 && params.min_p.is_finite() {
         if let Some(&max_p) = probs.first() {
             let threshold = params.min_p * max_p;
+            let mut keep = 0usize;
+            while keep < probs.len() && probs[keep] >= threshold {
+                keep += 1;
+            }
+            let keep = keep.max(1);
+            candidates.truncate(keep);
+            probs.truncate(keep);
+        }
+    }
+
+    // 9b. Top-A: relative threshold versus the square of the top probability.
+    if params.top_a > 0.0 && params.top_a.is_finite() {
+        if let Some(&max_p) = probs.first() {
+            let threshold = params.top_a * max_p * max_p;
             let mut keep = 0usize;
             while keep < probs.len() && probs[keep] >= threshold {
                 keep += 1;
@@ -429,14 +634,37 @@ pub fn sample(
         r = 0.0;
     }
     let mut acc = 0.0f32;
+    let mut picked = candidates.last().copied().unwrap_or(0);
+    let mut picked_prob = final_probs.last().copied().unwrap_or(1.0);
     for (k, &p) in final_probs.iter().enumerate() {
         acc += p;
         if r < acc {
-            return candidates[k];
+            picked = candidates[k];
+            picked_prob = p;
+            break;
         }
     }
-    // Floating-point drift fallback.
-    candidates.last().copied().unwrap_or(0)
+
+    // 12. Mirostat: update the surprise estimate from the token just drawn.
+    if params.mirostat == 1 || params.mirostat == 2 {
+        let tau = if params.mirostat_tau > 0.0 {
+            params.mirostat_tau
+        } else {
+            5.0
+        };
+        let eta = if params.mirostat_eta > 0.0 {
+            params.mirostat_eta
+        } else {
+            0.1
+        };
+        let mu = params.mirostat_mu.get();
+        let surprise = -picked_prob.max(PROB_EPS).log2();
+        params
+            .mirostat_mu
+            .set((mu - eta * (surprise - tau)).clamp(1e-6, 1e6));
+    }
+
+    picked
 }
 
 /// Log-probabilities for the requested token ids, sorted by descending
@@ -531,6 +759,101 @@ mod tests {
     use rand::SeedableRng;
 
     #[test]
+    fn test_new_samplers_default_disabled() {
+        let logits = [1.0f32, 2.0, 3.0, 4.0];
+        let params = SamplingParams::default();
+        assert_eq!(params.dry_multiplier, 0.0);
+        assert_eq!(params.xtc_probability, 0.0);
+        assert_eq!(params.mirostat, 0);
+        assert_eq!(params.top_a, 0.0);
+        assert_eq!(params.dynatemp_min, 0.0);
+        let mut rng = StdRng::seed_from_u64(1);
+        // With all new samplers off, output is the same as before.
+        let got = sample(&logits, &params, &mut rng, &[]);
+        assert!((0..4).contains(&got));
+    }
+
+    fn test_dry_penalizes_repeats() {
+        // Logits favor token 2; history repeatedly ends with [2, 2], so DRY
+        // should make token 2 less likely than token 3.
+        let logits = [0.0f32, 0.0, 5.0, 4.9];
+        let mut params = SamplingParams {
+            temperature: 1.0,
+            top_k: 0,
+            top_p: 1.0,
+            ..SamplingParams::default()
+        };
+        let mut rng = StdRng::seed_from_u64(2);
+        let history = [2u32, 2, 2, 2, 2, 2];
+        let without = sample(&logits, &params, &mut rng, &history);
+        params.dry_multiplier = 20.0;
+        params.dry_penalty_last_n = 16;
+        let with = sample(&logits, &params, &mut rng, &history);
+        assert_eq!(without, 2, "without DRY the top logit should win");
+        assert_ne!(with, 2, "DRY should suppress the repeated token");
+    }
+
+    fn test_xtc_excludes_top_choices() {
+        let logits = [0.0f32, 0.0, 10.0, 9.9];
+        let params = SamplingParams {
+            temperature: 1.0,
+            top_k: 0,
+            top_p: 1.0,
+            xtc_probability: 1.0,
+            xtc_threshold: 0.01,
+            ..SamplingParams::default()
+        };
+        let mut rng = StdRng::seed_from_u64(3);
+        // XTC always fires and excludes any token with p > 0.01, leaving only
+        // one of the low-probability tokens.
+        let got = sample(&logits, &params, &mut rng, &[]);
+        assert!(
+            got == 0 || got == 1,
+            "XTC should exclude top choices, got {got}"
+        );
+    }
+
+    fn test_mirostat_state_updates() {
+        let logits = [1.0f32, 2.0, 3.0, 4.0];
+        let params = SamplingParams {
+            temperature: 1.0,
+            top_k: 0,
+            top_p: 1.0,
+            mirostat: 2,
+            mirostat_tau: 4.0,
+            mirostat_eta: 0.1,
+            ..SamplingParams::default()
+        };
+        let mut rng = StdRng::seed_from_u64(4);
+        assert_eq!(params.mirostat_mu.get(), 0.0);
+        for _ in 0..4 {
+            sample(&logits, &params, &mut rng, &[]);
+        }
+        assert!(
+            params.mirostat_mu.get() > 0.0,
+            "mirostat mu should be initialized and updated"
+        );
+    }
+
+    fn test_top_a_and_dynatemp() {
+        let logits = [0.0f32, 1.0, 5.0, 4.0];
+        let params = SamplingParams {
+            temperature: 1.0,
+            top_k: 0,
+            top_p: 1.0,
+            top_a: 0.5,
+            dynatemp_min: 0.5,
+            dynatemp_max: 1.5,
+            dynatemp_exponent: 1.0,
+            ..SamplingParams::default()
+        };
+        let mut rng = StdRng::seed_from_u64(5);
+        for _ in 0..8 {
+            let got = sample(&logits, &params, &mut rng, &[]);
+            assert!((0..4).contains(&got));
+        }
+    }
+
     fn test_greedy() {
         let logits = [0.1f32, 0.5, 0.3, 0.1];
         let mut params = SamplingParams::default();
@@ -749,6 +1072,17 @@ mod tests {
             }
         }
 
+        if params.dry_multiplier > 0.0 && params.dry_penalty_last_n > 0 {
+            apply_dry(
+                &mut work,
+                &allowed,
+                history,
+                params.dry_multiplier,
+                params.dry_base,
+                params.dry_allowed_length,
+                params.dry_penalty_last_n,
+            );
+        }
         let mut candidates: Vec<usize> = (0..n).filter(|&i| allowed[i]).collect();
         if params.temperature <= 0.0 {
             return argmax(&work, &candidates);

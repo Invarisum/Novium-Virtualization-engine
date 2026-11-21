@@ -563,6 +563,25 @@ async fn main() -> Result<()> {
                 edge,
             )?;
             engine.params.temperature = temperature;
+            // Extended samplers (KoboldCpp / Aphrodite-style).
+            let dry = arg(&args, "--dry-multiplier", "0")
+                .parse::<f32>()
+                .unwrap_or(0.0);
+            engine.params.dry_multiplier = dry;
+            engine.params.dry_penalty_last_n = if dry > 0.0 { 256 } else { 0 };
+            engine.params.xtc_probability =
+                arg(&args, "--xtc-probability", "0").parse().unwrap_or(0.0);
+            engine.params.xtc_threshold =
+                arg(&args, "--xtc-threshold", "0.1").parse().unwrap_or(0.1);
+            engine.params.mirostat = arg(&args, "--mirostat", "0").parse().unwrap_or(0);
+            engine.params.mirostat_tau = arg(&args, "--mirostat-tau", "5").parse().unwrap_or(5.0);
+            engine.params.mirostat_eta = arg(&args, "--mirostat-eta", "0.1").parse().unwrap_or(0.1);
+            engine.params.top_a = arg(&args, "--top-a", "0").parse().unwrap_or(0.0);
+            engine.params.dynatemp_min = arg(&args, "--dynatemp-min", "0").parse().unwrap_or(0.0);
+            engine.params.dynatemp_max = arg(&args, "--dynatemp-max", "1").parse().unwrap_or(1.0);
+            engine.params.dynatemp_exponent = arg(&args, "--dynatemp-exponent", "1")
+                .parse()
+                .unwrap_or(1.0);
             let guided_json = arg(&args, "--guided-json", "");
             let guided_regex = arg(&args, "--guided-regex", "");
             let guided_file = arg(&args, "--guided-json-file", "");
@@ -579,6 +598,13 @@ async fn main() -> Result<()> {
                 engine.set_guided(Some(&novium_virt_llm::sampling::guided::GuidedMode::Regex(
                     guided_regex,
                 )))?;
+            } else {
+                let guided_ebnf = arg(&args, "--guided-ebnf", "");
+                if !guided_ebnf.is_empty() {
+                    engine.set_guided(Some(
+                        &novium_virt_llm::sampling::guided::GuidedMode::Ebnf(guided_ebnf),
+                    ))?;
+                }
             }
             if !args.iter().any(|a| a == "--edge") {
                 engine.tensor_parallel = arg(&args, "--tensor-parallel", "1").parse()?;

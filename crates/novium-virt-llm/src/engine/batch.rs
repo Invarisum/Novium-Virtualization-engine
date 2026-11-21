@@ -473,6 +473,17 @@ impl BatchEngine {
                     }
                 }
             }
+            Some(novium_virt_serve::GuidedSpec::Ebnf(grammar)) => {
+                match crate::sampling::guided::GuidedState::new(
+                    &crate::sampling::guided::GuidedMode::Ebnf(grammar.clone()),
+                ) {
+                    Ok(s) => Some(s),
+                    Err(e) => {
+                        tracing::warn!(error = %e, "invalid EBNF grammar; ignoring");
+                        None
+                    }
+                }
+            }
             None => None,
         };
         let req = Request {
@@ -884,6 +895,24 @@ impl TextGenerator for BatchEngine {
             min_p: params.min_p.unwrap_or(0.0),
             seed: params.seed.unwrap_or(42),
             repetition_penalty: params.repetition_penalty.unwrap_or(1.0),
+            dry_multiplier: params.dry_multiplier.unwrap_or(0.0),
+            dry_base: 1.75,
+            dry_allowed_length: 2,
+            dry_penalty_last_n: if params.dry_multiplier.unwrap_or(0.0) > 0.0 {
+                256
+            } else {
+                0
+            },
+            xtc_probability: params.xtc_probability.unwrap_or(0.0),
+            xtc_threshold: params.xtc_threshold.unwrap_or(0.1),
+            mirostat: params.mirostat.unwrap_or(0),
+            mirostat_tau: params.mirostat_tau.unwrap_or(5.0),
+            mirostat_eta: params.mirostat_eta.unwrap_or(0.1),
+            mirostat_mu: std::cell::Cell::new(0.0),
+            top_a: params.top_a.unwrap_or(0.0),
+            dynatemp_min: params.dynatemp_min.unwrap_or(0.0),
+            dynatemp_max: params.dynatemp_max.unwrap_or(1.0),
+            dynatemp_exponent: params.dynatemp_exponent.unwrap_or(1.0),
             ..SamplingParams::default()
         };
         Ok(self

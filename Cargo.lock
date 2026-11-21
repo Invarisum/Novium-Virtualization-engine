@@ -671,6 +671,7 @@ dependencies = [
  "novium-virt-rdma",
  "novium-virt-runtime",
  "novium-virt-serve",
+ "rand 0.8.8",
  "serde",
  "serde_json",
  "tokio",

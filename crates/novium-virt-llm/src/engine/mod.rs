@@ -129,6 +129,14 @@ impl pipeline::PipelineCompute for InferenceEngine {
 /// for a 128-token prompt vs ~1.51 s at 2 threads and ~1.33 s at 6), and more
 /// workers add dispatch contention without improving the memory-bound decode.
 fn matvec_threads() -> usize {
+    // Batch-invariant mode forces a single worker so every reduction has a
+    // fixed order regardless of concurrent batch composition.
+    if std::env::var("NVE_BATCH_INVARIANT")
+        .map(|v| matches!(v.trim(), "1" | "true" | "on" | "yes"))
+        .unwrap_or(false)
+    {
+        return 1;
+    }
     std::env::var("NVE_THREADS")
         .ok()
         .and_then(|s| s.trim().parse::<usize>().ok())

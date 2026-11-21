@@ -31,6 +31,7 @@
 //! goal is correct, dependency-free guidance for common schemas and patterns.
 
 use anyhow::{anyhow, bail, Result};
+use std::collections::HashMap;
 
 // ---------------------------------------------------------------------------
 // Public API
@@ -43,6 +44,10 @@ pub enum GuidedMode {
     Json(String),
     /// A regular-expression pattern.
     Regex(String),
+    /// An EBNF grammar. Supported syntax: `rule = expr;`, quoted terminals
+    /// (`"abc"` / `'x'`), `|` alternatives, `()` groups, `?` `*`, `+`, and
+    /// `[abc]` character classes. The first rule is the start symbol.
+    Ebnf(String),
 }
 
 /// Incremental state for guided decoding.
@@ -58,6 +63,7 @@ pub struct GuidedState {
 enum Inner {
     Json { state: JsonMachine },
     Regex { machine: RegexMachine },
+    Ebnf { machine: RegexMachine },
 }
 
 impl GuidedState {
@@ -84,6 +90,15 @@ impl GuidedState {
                     },
                 })
             }
+            GuidedMode::Ebnf(grammar) => {
+                let ast = ebnf_to_ast(grammar)?;
+                let nfa = build_nfa(&ast)?;
+                Ok(Self {
+                    inner: Inner::Ebnf {
+                        machine: RegexMachine::new(nfa),
+                    },
+                })
+            }
         }
     }
 
@@ -92,7 +107,9 @@ impl GuidedState {
     pub fn mask(&self, vocab: &[String]) -> Vec<bool> {
         match &self.inner {
             Inner::Json { state } => vocab.iter().map(|t| state.can_accept(t)).collect(),
-            Inner::Regex { machine } => vocab.iter().map(|t| machine.can_accept(t)).collect(),
+            Inner::Regex { machine } | Inner::Ebnf { machine } => {
+                vocab.iter().map(|t| machine.can_accept(t)).collect()
+            }
         }
     }
 
@@ -100,15 +117,39 @@ impl GuidedState {
     pub fn advance(&mut self, token: &str) {
         match &mut self.inner {
             Inner::Json { state } => state.advance(token),
-            Inner::Regex { machine } => machine.advance(token),
+            Inner::Regex { machine } | Inner::Ebnf { machine } => machine.advance(token),
         }
+    }
+
+    /// Return the longest forced token prefix from the vocabulary at the
+    /// current grammar state. When exactly one token is allowed and consuming
+    /// it leaves the grammar in a state with another single allowed token, the
+    /// whole deterministic span can be emitted without further model passes
+    /// (SGLang-style jump-forward). Stops at `max` tokens.
+    pub fn forced_tokens(&self, vocab: &[String], max: usize) -> Vec<u32> {
+        let mut probe = self.clone();
+        let mut out = Vec::new();
+        for _ in 0..max {
+            let mask = probe.mask(vocab);
+            let allowed: Vec<usize> = (0..mask.len()).filter(|&i| mask[i]).collect();
+            if allowed.len() != 1 {
+                break;
+            }
+            let id = allowed[0] as u32;
+            out.push(id);
+            probe.advance(&vocab[allowed[0]]);
+            if probe.is_complete() {
+                break;
+            }
+        }
+        out
     }
 
     /// Whether a complete JSON value / a full regex match has been produced.
     pub fn is_complete(&self) -> bool {
         match &self.inner {
             Inner::Json { state } => state.complete,
-            Inner::Regex { machine } => machine.accepted,
+            Inner::Regex { machine } | Inner::Ebnf { machine } => machine.accepted,
         }
     }
 }
@@ -1182,6 +1223,261 @@ impl CharMatcher {
     }
 }
 
+/// Translate a small EBNF grammar into the regex AST so it can reuse the NFA
+/// engine. Supports: `rule = expr;`, quoted terminals, `|`, `()`, `? * +`,
+/// and `[abc]` character classes. `{}` is treated as `*`.
+fn ebnf_to_ast(grammar: &str) -> Result<Ast> {
+    // Parse rules into a name -> raw expression string map.
+    let mut rules: HashMap<String, String> = HashMap::new();
+    let mut order: Vec<String> = Vec::new();
+    let chars: Vec<char> = grammar.chars().collect();
+    let mut i = 0usize;
+    while i < chars.len() {
+        // Skip whitespace.
+        while i < chars.len() && chars[i].is_whitespace() {
+            i += 1;
+        }
+        if i >= chars.len() {
+            break;
+        }
+        // Rule name: [A-Za-z_][A-Za-z0-9_]*
+        let start = i;
+        if i >= chars.len() || !(chars[i].is_ascii_alphabetic() || chars[i] == '_') {
+            bail!("EBNF: expected rule name at offset {start}");
+        }
+        i += 1;
+        while i < chars.len() && (chars[i].is_ascii_alphanumeric() || chars[i] == '_') {
+            i += 1;
+        }
+        let name: String = chars[start..i].iter().collect();
+        while i < chars.len() && chars[i].is_whitespace() {
+            i += 1;
+        }
+        if i >= chars.len() || chars[i] != '=' {
+            bail!("EBNF: expected '=' after rule '{name}'");
+        }
+        i += 1;
+        // Expression runs until an unquoted ';'.
+        let expr_start = i;
+        let mut quote: Option<char> = None;
+        while i < chars.len() {
+            let c = chars[i];
+            if let Some(q) = quote {
+                if c == q {
+                    quote = None;
+                }
+            } else if c == '"' || c == '\'' {
+                quote = Some(c);
+            } else if c == ';' {
+                break;
+            }
+            i += 1;
+        }
+        if i >= chars.len() {
+            bail!("EBNF: missing ';' after rule '{name}'");
+        }
+        let expr: String = chars[expr_start..i].iter().collect();
+        if !rules.contains_key(&name) {
+            order.push(name.clone());
+        }
+        rules.insert(name, expr);
+        i += 1;
+    }
+    let start_rule = order
+        .first()
+        .ok_or_else(|| anyhow!("EBNF: no rules"))?
+        .clone();
+    let mut builder = EbnfBuilder {
+        rules: &rules,
+        expanding: Vec::new(),
+    };
+    builder.expand(&start_rule)
+}
+
+struct EbnfBuilder<'a> {
+    rules: &'a HashMap<String, String>,
+    expanding: Vec<String>,
+}
+
+impl<'a> EbnfBuilder<'a> {
+    fn expand(&mut self, name: &str) -> Result<Ast> {
+        if self.expanding.iter().any(|n| n == name) {
+            bail!("EBNF: left recursion in rule '{name}'");
+        }
+        let expr = self
+            .rules
+            .get(name)
+            .ok_or_else(|| anyhow!("EBNF: undefined rule '{name}'"))?
+            .clone();
+        self.expanding.push(name.to_string());
+        let ast = self.parse_expr(&expr)?;
+        self.expanding.pop();
+        Ok(ast)
+    }
+
+    fn parse_expr(&mut self, expr: &str) -> Result<Ast> {
+        let chars: Vec<char> = expr.chars().collect();
+        let mut parser = EbnfExpr {
+            chars,
+            pos: 0,
+            rules: self,
+        };
+        parser.parse_alt()
+    }
+}
+
+struct EbnfExpr<'a, 'b> {
+    chars: Vec<char>,
+    pos: usize,
+    rules: &'a mut EbnfBuilder<'b>,
+}
+
+impl EbnfExpr<'_, '_> {
+    fn skip_ws(&mut self) {
+        while self.pos < self.chars.len() && self.chars[self.pos].is_whitespace() {
+            self.pos += 1;
+        }
+    }
+
+    fn parse_alt(&mut self) -> Result<Ast> {
+        let mut branches = vec![self.parse_seq()?];
+        loop {
+            self.skip_ws();
+            if self.pos >= self.chars.len() || self.chars[self.pos] != '|' {
+                break;
+            }
+            self.pos += 1;
+            branches.push(self.parse_seq()?);
+        }
+        Ok(if branches.len() == 1 {
+            branches.pop().unwrap()
+        } else {
+            Ast::Alt(branches)
+        })
+    }
+
+    fn parse_seq(&mut self) -> Result<Ast> {
+        let mut items = Vec::new();
+        loop {
+            self.skip_ws();
+            if self.pos >= self.chars.len()
+                || self.chars[self.pos] == '|'
+                || self.chars[self.pos] == ')'
+            {
+                break;
+            }
+            items.push(self.parse_repeat()?);
+        }
+        Ok(if items.is_empty() {
+            Ast::Empty
+        } else if items.len() == 1 {
+            items.pop().unwrap()
+        } else {
+            Ast::Concat(items)
+        })
+    }
+
+    fn parse_repeat(&mut self) -> Result<Ast> {
+        let atom = self.parse_atom()?;
+        self.skip_ws();
+        let (min, max) = if self.pos < self.chars.len() {
+            match self.chars[self.pos] {
+                '?' => (0, Some(1)),
+                '*' => (0, None),
+                '+' => (1, None),
+                '{' => {
+                    // Treat `{...}` as unbounded repetition; contents ignored.
+                    let mut depth = 1;
+                    self.pos += 1;
+                    while self.pos < self.chars.len() && depth > 0 {
+                        if self.chars[self.pos] == '{' {
+                            depth += 1;
+                        }
+                        if self.chars[self.pos] == '}' {
+                            depth -= 1;
+                        }
+                        self.pos += 1;
+                    }
+                    (0, None)
+                }
+                _ => (1, Some(1)),
+            }
+        } else {
+            (1, Some(1))
+        };
+        if min != 1 || max != Some(1) {
+            self.pos += 1;
+        }
+        Ok(Ast::Repeat(Box::new(atom), min, max))
+    }
+
+    fn parse_atom(&mut self) -> Result<Ast> {
+        self.skip_ws();
+        if self.pos >= self.chars.len() {
+            bail!("EBNF: unexpected end of expression");
+        }
+        let c = self.chars[self.pos];
+        if c == '(' {
+            self.pos += 1;
+            let inner = self.parse_alt()?;
+            self.skip_ws();
+            if self.pos >= self.chars.len() || self.chars[self.pos] != ')' {
+                bail!("EBNF: expected ')'");
+            }
+            self.pos += 1;
+            return Ok(inner);
+        }
+        if c == '"' || c == '\'' {
+            let quote = c;
+            self.pos += 1;
+            let mut s = String::new();
+            while self.pos < self.chars.len() && self.chars[self.pos] != quote {
+                s.push(self.chars[self.pos]);
+                self.pos += 1;
+            }
+            if self.pos >= self.chars.len() {
+                bail!("EBNF: unterminated terminal");
+            }
+            self.pos += 1;
+            let parts: Vec<Ast> = s.chars().map(Ast::Literal).collect();
+            return Ok(if parts.is_empty() {
+                Ast::Empty
+            } else if parts.len() == 1 {
+                parts[0].clone()
+            } else {
+                Ast::Concat(parts)
+            });
+        }
+        if c == '[' {
+            self.pos += 1;
+            let mut items = Vec::new();
+            while self.pos < self.chars.len() && self.chars[self.pos] != ']' {
+                items.push(ClassItem::Char(self.chars[self.pos]));
+                self.pos += 1;
+            }
+            if self.pos >= self.chars.len() {
+                bail!("EBNF: unterminated character class");
+            }
+            self.pos += 1;
+            return Ok(Ast::Class(CharClass {
+                negated: false,
+                items,
+            }));
+        }
+        if c.is_ascii_alphabetic() || c == '_' {
+            let start = self.pos;
+            while self.pos < self.chars.len()
+                && (self.chars[self.pos].is_ascii_alphanumeric() || self.chars[self.pos] == '_')
+            {
+                self.pos += 1;
+            }
+            let name: String = self.chars[start..self.pos].iter().collect();
+            return self.rules.expand(&name);
+        }
+        bail!("EBNF: unexpected character '{c}'");
+    }
+}
+
 struct RegexParser {
     chars: Vec<char>,
     pos: usize,
@@ -1885,6 +2181,36 @@ mod tests {
     }
 
     #[test]
+    fn ebnf_grammar_mask() {
+        let grammar = r#"num = "1" "2" | "3";"#;
+        let mut state = GuidedState::new(&GuidedMode::Ebnf(grammar.to_string())).unwrap();
+        let v = vocab(&["1", "3", "2", "x", "12", "31"]);
+        let m = state.mask(&v);
+        assert!(allowed(&m, &v, "1"), "EBNF start should allow '1'");
+        assert!(allowed(&m, &v, "3"), "EBNF start should allow '3'");
+        assert!(!allowed(&m, &v, "x"), "EBNF should reject unrelated token");
+        state.advance("1");
+        let m = state.mask(&v);
+        assert!(allowed(&m, &v, "2"), "after '1' EBNF should allow '2'");
+        state.advance("2");
+        assert!(
+            state.is_complete(),
+            "EBNF grammar should be complete after '12'"
+        );
+    }
+
+    fn ebnf_rules_and_repeat() {
+        let grammar = r#"digit = [0123456789]; code = "A" digit+;"#;
+        let mut state = GuidedState::new(&GuidedMode::Ebnf(grammar.to_string())).unwrap();
+        let v = vocab(&["A", "1", "2", "9", "x"]);
+        let m = state.mask(&v);
+        assert!(allowed(&m, &v, "A"), "start rule should allow 'A'");
+        state.advance("A");
+        let m = state.mask(&v);
+        assert!(allowed(&m, &v, "1"), "digit class should allow digits");
+        assert!(!allowed(&m, &v, "x"), "digit class should reject letters");
+    }
+
     fn is_json_valid_test() {
         assert!(is_json_valid(r#"{"a":1,"b":[true,null,"x"]}"#));
         assert!(is_json_valid("123"));

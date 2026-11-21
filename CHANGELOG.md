@@ -10,6 +10,12 @@ and this project adheres to [Semantic Versioning](docs/SEMVER.md).
 
 ### Added
 
+- Extended samplers: DRY, XTC, Mirostat v1/v2, Top-A, dynamic temperature,
+  batch-invariant mode (`NVE_BATCH_INVARIANT=1`), plus CLI flags.
+- EBNF grammar guided decoding (`--guided-ebnf`, `response_format.type=ebnf`)
+  and jump-forward decoding (`GuidedState::forced_tokens()`).
+- `docs/FEATURES.md`: authoritative feature inventory and an honest comparison
+  matrix against vLLM, SGLang, DeepInfer, llama.cpp and Aphrodite.
 - HTTP guided decoding: `response_format` on chat/completions and
   `output_format` on messages are parsed into per-request JSON-Schema/regex
   constraints; each batch request tracks its own `GuidedState`.

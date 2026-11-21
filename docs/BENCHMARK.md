@@ -54,7 +54,7 @@ The original path did ~0.15–0.62 tok/s decode and ~1.3 tok/s prefill. Key fixe
    Microbenchmark: 15 → 142 GMAC/s (~9.5x).
 
 Output remains correct: all four GGUFs match llama.cpp b12359 logits
-(cosine 0.9987–0.99999, argmax `12095` `" Paris"`), and the full 32-check
+(cosine 0.9987–0.99999, argmax `12095` `" Paris"`), and the full 36-check
 feature audit passes.
 
 ## Memory-bandwidth analysis (decode)

@@ -772,6 +772,95 @@ pub fn run(model: &str, prompt: &str, filter: &str) -> Result<()> {
         }
     });
 
+    add!("extended_samplers", {
+        move || {
+            use novium_virt_llm::sampling::sample;
+            use std::cell::Cell;
+            let logits = [0.0f32, 1.0, 5.0, 4.9];
+            let mut rng = rand::rngs::StdRng::seed_from_u64(7);
+            use rand::SeedableRng;
+
+            let base = SamplingParams {
+                temperature: 1.0,
+                top_k: 0,
+                top_p: 1.0,
+                ..SamplingParams::default()
+            };
+            let plain = sample(&logits, &base, &mut rng, &[]);
+
+            // DRY suppresses a repeated token.
+            let mut dry = base.clone();
+            dry.dry_multiplier = 20.0;
+            dry.dry_penalty_last_n = 256;
+            let dry_out = sample(&logits, &dry, &mut rng, &[2, 2, 2, 2, 2, 2]);
+            assert_ne!(dry_out, 2, "DRY should suppress the repeated token");
+
+            // XTC excludes high-probability choices.
+            let xtc = SamplingParams {
+                xtc_probability: 1.0,
+                xtc_threshold: 0.01,
+                ..base.clone()
+            };
+            let xtc_out = sample(&logits, &xtc, &mut rng, &[]);
+            assert!(xtc_out < 2, "XTC should exclude top choices, got {xtc_out}");
+
+            // Mirostat keeps state across draws.
+            let ms = SamplingParams {
+                mirostat: 2,
+                mirostat_tau: 4.0,
+                mirostat_eta: 0.1,
+                mirostat_mu: Cell::new(0.0),
+                ..base.clone()
+            };
+            for _ in 0..3 {
+                sample(&logits, &ms, &mut rng, &[]);
+            }
+            assert!(ms.mirostat_mu.get() > 0.0, "mirostat mu should update");
+
+            // Top-A and dynamic temperature run without panics and stay in range.
+            let ext = SamplingParams {
+                top_a: 0.5,
+                dynatemp_min: 0.5,
+                dynatemp_max: 1.5,
+                ..base
+            };
+            for _ in 0..4 {
+                let t = sample(&logits, &ext, &mut rng, &[]);
+                assert!(t < 4);
+            }
+            Ok(format!(
+                "DRY={dry_out}, XTC={xtc_out}, plain={plain}, mu={:.2}",
+                ms.mirostat_mu.get()
+            ))
+        }
+    });
+
+    add!("jump_forward_and_ebnf", {
+        move || {
+            use novium_virt_llm::sampling::guided::{GuidedMode, GuidedState};
+
+            // EBNF grammar compiles and constrains tokens.
+            let mut state = GuidedState::new(&GuidedMode::Ebnf(r#"word = "h" "i";"#.to_string()))?;
+            let vocab: Vec<String> = "h i x".split(' ').map(|s| s.to_string()).collect();
+            let forced = state.forced_tokens(&vocab, 4);
+            assert_eq!(
+                forced,
+                vec![0, 1],
+                "jump-forward should emit forced 'h','i'"
+            );
+            // Advancing the real state through the same span reaches completion.
+            state.advance("h");
+            state.advance("i");
+            assert!(state.is_complete(), "grammar should complete after 'h','i'");
+
+            // When multiple tokens are allowed, jump-forward emits nothing.
+            let state2 = GuidedState::new(&GuidedMode::Ebnf(r#"choice = "a" | "b";"#.to_string()))?;
+            let vocab2: Vec<String> = "a b x".split(' ').map(|s| s.to_string()).collect();
+            assert!(state2.forced_tokens(&vocab2, 4).is_empty());
+            Ok(format!("jump-forward emitted {:?}", forced))
+        }
+    });
+
     add!("async_priority_lanes", {
         let model = model.clone();
         move || {

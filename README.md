@@ -41,6 +41,9 @@ Novium Virtualization engine/
   examples/                   # prefill_on_gpu_decode_on_npu, llm_slice_toml
 ```
 
+See [docs/FEATURES.md](docs/FEATURES.md) for the authoritative feature inventory
+and a comparison matrix against vLLM, SGLang, DeepInfer, llama.cpp and Aphrodite.
+
 ## Quick start
 
 ```powershell
@@ -90,7 +93,7 @@ nve generate --model model.gguf --guided-json-file schema.json --prompt "Return 
 
 # CPU throughput / latency benchmark and real-model feature audit
 nve bench --model model.gguf --prefill-tokens 128 --decode-tokens 32 --runs 3 --compare
-nve feature-check --model model.gguf          # 34 end-to-end checks
+nve feature-check --model model.gguf          # 36 end-to-end checks
 nve overlap --model model.gguf --prefill-tokens 256 --decode-tokens 8
 ```
 
@@ -104,8 +107,9 @@ for measurements, the memory-bandwidth analysis, and the structural experiments.
 guided decoding, LoRA, fusion, KV quantization, tensor parallelism, tiered
 loading, speculative decoding, continuous batching, prefix cache, context fabric
 fork/pub-sub, PD disaggregation, cluster collectives, cross-rank MoE, pipeline,
-guided HTTP `response_format`, replay, and the async priority lanes. All 34
-checks pass on IQ4_NL.
+guided HTTP `response_format`, extended samplers (DRY/XTC/Mirostat/Top-A/
+dynamic-temp), EBNF grammars, jump-forward, replay, and the async priority
+lanes. All 36 checks pass on IQ4_NL.
 
 Reference logits from llama.cpp b12359 are taken as ground truth; all four
 Qwen3-0.6B quant formats match after the GQA/RoPE fixes (cosine 0.9986–0.99999).
@@ -350,7 +354,7 @@ ROCm/Metal/oneAPI devices is still recommended; the test suite covers the
 fallbacks and kernel-source/marshalling invariants on machines without GPUs.
 
 CPU kernel tuning is now covered by `nve bench` and `docs/BENCHMARK.md`;
-real-model validation is covered by `nve feature-check` (34 checks) and the
+real-model validation is covered by `nve feature-check` (36 checks) and the
 llama.cpp reference dumps under `llama-ref/` (gitignored). Still out of scope:
 GPU/NPU kernel tuning and hardware validation on ROCm/Metal/oneAPI devices.
 

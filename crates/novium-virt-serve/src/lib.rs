@@ -75,6 +75,17 @@ pub struct GenParams {
     /// Constrained-decoding request, translated from OpenAI `response_format`
     /// (or the `{"type":"regex","pattern":...}` extension).
     pub guided: Option<GuidedSpec>,
+    // --- Extended samplers (KoboldCpp / Aphrodite-style) ---
+    pub dry_multiplier: Option<f32>,
+    pub xtc_probability: Option<f32>,
+    pub xtc_threshold: Option<f32>,
+    pub mirostat: Option<u8>,
+    pub mirostat_tau: Option<f32>,
+    pub mirostat_eta: Option<f32>,
+    pub top_a: Option<f32>,
+    pub dynatemp_min: Option<f32>,
+    pub dynatemp_max: Option<f32>,
+    pub dynatemp_exponent: Option<f32>,
 }
 
 /// Transport-level description of a constrained-decoding requirement. Kept in
@@ -85,6 +96,8 @@ pub enum GuidedSpec {
     Json(String),
     /// Regular expression pattern.
     Regex(String),
+    /// EBNF grammar.
+    Ebnf(String),
 }
 
 /// Parse an OpenAI-style `response_format` value into a GuidedSpec.
@@ -100,6 +113,10 @@ pub fn guided_from_response_format(value: &Value) -> Option<GuidedSpec> {
             .get("pattern")
             .and_then(|p| p.as_str())
             .map(|p| GuidedSpec::Regex(p.to_string())),
+        "ebnf" => value
+            .get("grammar")
+            .and_then(|p| p.as_str())
+            .map(|p| GuidedSpec::Ebnf(p.to_string())),
         _ => None,
     }
 }
@@ -980,6 +997,18 @@ fn params_from(
         stream,
         logprobs,
         guided: response_format.and_then(guided_from_response_format),
+        // Extended samplers are wired via GenParams directly (HTTP request
+        // structs currently expose the standard OpenAI knobs).
+        dry_multiplier: None,
+        xtc_probability: None,
+        xtc_threshold: None,
+        mirostat: None,
+        mirostat_tau: None,
+        mirostat_eta: None,
+        top_a: None,
+        dynatemp_min: None,
+        dynatemp_max: None,
+        dynatemp_exponent: None,
     }
 }
 
