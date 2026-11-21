@@ -90,6 +90,8 @@ pub struct InferenceEngine {
     pub debug_trace: Vec<(String, Vec<f32>)>,
     /// Sparse MoE expert-parallel configuration (None = dense/local routing).
     pub expert_parallel: Option<expert_parallel::ExpertParallelConfig>,
+    /// Kernel priority: 1 for decode (urgent lane), 0 for prefill (normal lane).
+    pub cpu_priority: i32,
 }
 
 /// One decode slot in a continuous batch.
@@ -304,6 +306,7 @@ impl InferenceEngine {
             debug_layer: None,
             debug_trace: Vec::new(),
             expert_parallel: None,
+            cpu_priority: 1,
         }
     }
 
@@ -452,8 +455,9 @@ impl InferenceEngine {
                 );
             }
             let fw = &self.f16_cache[name];
+            let priority = self.cpu_priority;
             return crate::graph::attention::matvec_parallel_f16(
-                input, fw, in_dim, out_dim, threads,
+                input, fw, in_dim, out_dim, threads, priority,
             );
         }
         let w = cached_weight(&mut self.weight_cache, &self.model, name);
@@ -643,6 +647,19 @@ impl InferenceEngine {
 
     /// Full transformer forward for one token position (used by prefill and decode).
     pub fn forward_transformer(&mut self, token: u32, pos: usize, req_id: u64) -> Result<Vec<f32>> {
+        self.forward_transformer_priority(token, pos, req_id, 1)
+    }
+
+    /// Same as `forward_transformer` but with an explicit kernel priority
+    /// (1 = urgent decode lane, 0 = normal prefill lane).
+    pub fn forward_transformer_priority(
+        &mut self,
+        token: u32,
+        pos: usize,
+        req_id: u64,
+        priority: i32,
+    ) -> Result<Vec<f32>> {
+        self.cpu_priority = priority;
         self.ensure_blocks(req_id, pos)?;
         let dim = self.model.config().embedding_dim;
         let mut x = self.embed(token);
@@ -667,6 +684,7 @@ impl InferenceEngine {
         let mut x = hidden.to_vec();
         x.resize(dim, 0.0);
         let _ = token; // hidden already carries the token embedding
+        self.cpu_priority = 1; // pipeline stage decode work is urgent
         self.run_layers(x, pos, req_id, start_layer, end_layer)
     }
 
@@ -1042,7 +1060,7 @@ impl InferenceEngine {
             let y = tp.matmul(x, &shards, batch, out_dim)?;
             out.copy_from_slice(&y);
         } else {
-            linear_batch(x, w, out, batch, in_dim, out_dim);
+            linear_batch(x, w, out, batch, in_dim, out_dim, self.cpu_priority);
         }
         Ok(())
     }
@@ -1058,6 +1076,7 @@ impl InferenceEngine {
         if tokens.is_empty() {
             return Ok(vec![0.0; self.model.config().embedding_dim]);
         }
+        self.cpu_priority = 0; // multi-token prefill uses the normal lane
         let cfg: crate::model::ModelConfig = self.model.config().clone();
         let (dim, kv_dim, head_dim, q_dim) = (
             cfg.embedding_dim,
@@ -1225,6 +1244,7 @@ impl InferenceEngine {
         if items.is_empty() {
             return Ok(Vec::new());
         }
+        self.cpu_priority = 1; // batched decode uses the urgent lane
         let batch = items.len();
         let cfg: crate::model::ModelConfig = self.model.config().clone();
         let dim = cfg.embedding_dim;
@@ -1356,7 +1376,7 @@ impl InferenceEngine {
     ) -> Result<Vec<f32>> {
         let mut hidden = vec![0.0f32; self.model.config().embedding_dim];
         for (i, &token) in tokens.iter().enumerate() {
-            hidden = self.forward_transformer(token, start_pos + i, req_id)?;
+            hidden = self.forward_transformer_priority(token, start_pos + i, req_id, 0)?;
         }
         Ok(hidden)
     }

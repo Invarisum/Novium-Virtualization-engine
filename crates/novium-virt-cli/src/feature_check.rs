@@ -702,6 +702,83 @@ pub fn run(model: &str, prompt: &str, filter: &str) -> Result<()> {
     });
 
     // ---- local-network (loopback) paths -----------------------------------
+    add!("async_priority_lanes", {
+        let model = model.clone();
+        move || {
+            use novium_virt_kernels::parallel::{parallel_run, submit};
+            use std::sync::atomic::{AtomicUsize, Ordering};
+            use std::sync::Arc;
+
+            // Engine label check: decode entry is urgent, prefill is normal.
+            let mut e = load_engine(&model, false, 2048, None)?;
+            let ids = e.tokenizer.encode("The capital of France is");
+            let _ = e.decode_step(ids[0], 0)?;
+            assert_eq!(e.cpu_priority, 1, "decode_step must use the urgent lane");
+            let _ = e.prefill_chunk(&ids, 0, e.req_id)?;
+            assert_eq!(e.cpu_priority, 0, "prefill_chunk must use the normal lane");
+
+            // Async submission + priority: hold all workers with blockers,
+            // queue both batches, then release — urgent must run first.
+            let order = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+            let release = Arc::new(std::sync::Mutex::new(release_rx));
+            let started = Arc::new(AtomicUsize::new(0));
+            let mut blockers = Vec::new();
+            for _ in 0..3 {
+                let st = started.clone();
+                let rel = release.clone();
+                blockers.push(move || {
+                    st.fetch_add(1, Ordering::SeqCst);
+                    let _ = rel.lock().unwrap().recv();
+                });
+            }
+            let bb = submit(1, blockers);
+            while started.load(Ordering::SeqCst) < 3 {
+                std::thread::yield_now();
+            }
+            let mut normal = Vec::new();
+            for i in 0..6 {
+                let o = order.clone();
+                normal.push(move || o.lock().unwrap().push(format!("n{i}")));
+            }
+            let nb = submit(0, normal);
+            let mut urgent = Vec::new();
+            for i in 0..6 {
+                let o = order.clone();
+                urgent.push(move || o.lock().unwrap().push(format!("u{i}")));
+            }
+            let ub = submit(1, urgent);
+            for _ in 0..3 {
+                release_tx.send(()).unwrap();
+            }
+            bb.wait();
+            ub.wait();
+            nb.wait();
+            let seq = order.lock().unwrap().clone();
+            assert_eq!(seq.len(), 12);
+            let first_urgent = seq.iter().position(|x| x.starts_with('u')).unwrap();
+            let last_normal = seq.iter().rposition(|x| x.starts_with('n')).unwrap();
+            assert!(
+                first_urgent < last_normal,
+                "urgent jobs should pre-empt normal: {seq:?}"
+            );
+
+            let counter = Arc::new(AtomicUsize::new(0));
+            let mut jobs = Vec::new();
+            for _ in 0..12 {
+                let c = counter.clone();
+                jobs.push(move || {
+                    c.fetch_add(1, Ordering::SeqCst);
+                });
+            }
+            parallel_run(3, 0, jobs);
+            assert_eq!(counter.load(Ordering::SeqCst), 12);
+            Ok(format!(
+                "decode=urgent, prefill=normal, urgent-first={first_urgent}<{last_normal}"
+            ))
+        }
+    });
+
     add!("context_fabric_pubsub", {
         move || {
             use novium_context_fabric::{

@@ -185,6 +185,7 @@ pub fn linear_batch(
     batch: usize,
     in_dim: usize,
     out_dim: usize,
+    priority: i32,
 ) {
     if in_dim == 0 || out_dim == 0 || w.len() < in_dim * out_dim || x.len() < batch * in_dim {
         y.fill(0.0);
@@ -196,7 +197,7 @@ pub fn linear_batch(
         .map(|n| n.get())
         .unwrap_or(1)
         .min(8);
-    novium_virt_kernels::matmul_f32_parallel(x, w, y, batch, out_dim, in_dim, threads);
+    novium_virt_kernels::matmul_f32_parallel(x, w, y, batch, out_dim, in_dim, threads, priority);
 }
 
 /// Batched requests processed through attention (single-request loops, shared KV pool).
@@ -330,6 +331,7 @@ pub fn matvec_parallel_f16(
     in_dim: usize,
     out_dim: usize,
     threads: usize,
+    priority: i32,
 ) -> Vec<f32> {
     if in_dim == 0 || out_dim == 0 || weight.len() < in_dim * out_dim {
         return vec![0.0; out_dim];
@@ -369,7 +371,7 @@ pub fn matvec_parallel_f16(
             }
         });
     }
-    novium_virt_kernels::parallel::parallel_run(threads, 0, jobs);
+    novium_virt_kernels::parallel::parallel_run(threads, priority, jobs);
     out
 }
 

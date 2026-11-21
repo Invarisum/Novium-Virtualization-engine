@@ -308,7 +308,7 @@ async fn main() -> Result<()> {
             let xv = vec![0.5f32; 1024];
             let a = novium_virt_llm::graph::attention::matvec(&xv, &w, 1024, 2048);
             let mut b = vec![0.0f32; 2048];
-            novium_virt_llm::graph::attention::linear_batch(&xv, &w, &mut b, 1, 1024, 2048);
+            novium_virt_llm::graph::attention::linear_batch(&xv, &w, &mut b, 1, 1024, 2048, 0);
             let md = a
                 .iter()
                 .zip(&b)

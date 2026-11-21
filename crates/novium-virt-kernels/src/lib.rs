@@ -899,6 +899,7 @@ pub fn matmul_f32_parallel(
     n: usize,
     k: usize,
     threads: usize,
+    priority: i32,
 ) {
     if threads <= 1
         || m == 0
@@ -996,7 +997,7 @@ pub fn matmul_f32_parallel(
             }
         });
     }
-    parallel::parallel_run(threads, 0, jobs);
+    parallel::parallel_run(threads, priority, jobs);
 }
 
 /// C[m,n] += bias[n] (broadcast add).

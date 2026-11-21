@@ -78,12 +78,20 @@ short-run numbers vary substantially (4–8 tok/s observed).
   tick instead of serialized. `warm_weight_cache()` pre-materializes all f16
   weights (~2.5 s one-time) so the first request avoids the conversion cost.
   This improves *end-to-end latency* under mixed load, not single-stream tok/s.
-- **Async priority CPU scheduler** (`novium-virt-kernels::parallel`): each of the
-  3 workers owns two lock-free channels — urgent (decode) and normal (prefill).
-  Workers drain urgent work first so a decode request never queues behind a
-  long prefill batch. `submit(priority, jobs)` returns a batch handle that the
-  caller can wait on later (true async submission); `parallel_run` blocks for
-  the common case. Batch completion uses an atomic counter so the per-job cost
-  is one atomic decrement, not a mutex. On an idle host performance matches the
-  old fixed-pool scheduler (TTFT ~694 ms for a 64-token prompt, ~7.7 tok/s
-  decode); under mixed load the priority lanes prevent decode starvation.
+- **Async priority CPU scheduler** (`novium-virt-kernels::parallel`): 3 workers
+  each own a single channel. Workers block on `recv()` (so a late-submitted job
+  always wakes them), then drain all pending work and run the highest-priority
+  jobs first. A two-channel design was tried first and deadlocked — workers
+  slept on the wrong lane when urgent work arrived later; fixed by the single
+  channel. `submit(priority, jobs)` returns a batch handle that callers can wait
+  on later (true async submission); `parallel_run` blocks for the common case.
+  Batch completion uses an atomic counter so the per-job cost is one atomic
+  decrement, not a mutex.
+
+  The engine now tags every kernel submission: decode paths (`decode_step`,
+  `generate`, `decode_batch`, pipeline stages) use priority 1 (urgent), prefill
+  paths (`prefill_chunk`, `prefill_tokens`) use priority 0 (normal). Verified by
+  the `async_priority_lanes` audit check, which holds all workers with blockers,
+  queues both kinds of work, then asserts urgent jobs run first. On an idle
+  host performance matches the old fixed-pool scheduler; under mixed load the
+  priority lanes prevent decode starvation.

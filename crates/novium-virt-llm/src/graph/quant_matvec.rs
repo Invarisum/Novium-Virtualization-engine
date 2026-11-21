@@ -88,6 +88,7 @@ pub fn quantized_matvec_parallel(
     in_dim: usize,
     out_dim: usize,
     threads: usize,
+    priority: i32,
 ) -> Vec<f32> {
     let bs = typ.block_size();
     if threads <= 1 || in_dim == 0 || out_dim == 0 || in_dim % bs != 0 {
@@ -127,7 +128,7 @@ pub fn quantized_matvec_parallel(
             dst.copy_from_slice(&values);
         });
     }
-    novium_virt_kernels::parallel::parallel_run(threads, 0, jobs);
+    novium_virt_kernels::parallel::parallel_run(threads, priority, jobs);
     out
 }
 

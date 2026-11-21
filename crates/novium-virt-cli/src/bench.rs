@@ -212,7 +212,7 @@ pub fn run(
             .collect();
         let t = Instant::now();
         for _ in 0..200 {
-            let y = matvec_parallel_f16(&x, &w, dim, rows, 6);
+            let y = matvec_parallel_f16(&x, &w, dim, rows, 6, 0);
             std::hint::black_box(y);
         }
         let ms = t.elapsed().as_secs_f64() * 1000.0;
@@ -228,7 +228,7 @@ pub fn run(
         let mut c = vec![0.0f32; m * n];
         let t = Instant::now();
         for _ in 0..20 {
-            novium_virt_kernels::matmul_f32_parallel(&a, &b, &mut c, m, n, k, 6);
+            novium_virt_kernels::matmul_f32_parallel(&a, &b, &mut c, m, n, k, 6, 0);
             std::hint::black_box(&c);
         }
         let ms = t.elapsed().as_secs_f64() * 1000.0;

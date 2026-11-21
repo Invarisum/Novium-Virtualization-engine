@@ -1,17 +1,22 @@
 //! Async priority-scheduled CPU worker pool for inference kernels.
 //!
-//! Each worker owns two lock-free mpsc channels: an urgent lane for decode work
-//! and a normal lane for prefill work. A worker drains urgent jobs first, then
-//! normal, so a decode request queued behind a long prefill is served without
-//! waiting for the whole prefill batch. Callers can submit a batch and either
-//! block on it (`parallel_run`) or keep the returned handle (`submit`) and wait
-//! later — that is the async interface used by the overlap scheduler.
+//! A single channel per worker avoids the classic two-channel wakeup bug:
+//! workers block on one `recv()`, so a job submitted later always wakes them.
+//! When a worker wakes it drains all currently pending jobs and runs the
+//! highest-priority ones first, so a decode request queued behind prefill work
+//! is served as soon as a worker is free. `submit` returns a batch handle
+//! immediately; `parallel_run` blocks until its batch is complete.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 type JobFn = Box<dyn FnOnce() + Send + 'static>;
+
+struct Work {
+    priority: i32,
+    func: JobFn,
+}
 
 /// Per-batch completion state — each submitter waits on its own batch.
 pub struct Batch {
@@ -49,58 +54,30 @@ impl Batch {
     }
 }
 
-struct Lane {
-    urgent: Sender<JobFn>,
-    normal: Sender<JobFn>,
-}
-
 struct Scheduler {
-    lanes: Vec<Lane>,
+    senders: Vec<Sender<Work>>,
     size: usize,
 }
 
 impl Scheduler {
     fn new(n: usize) -> Self {
         let n = n.max(1);
-        let mut lanes = Vec::with_capacity(n);
+        let mut senders = Vec::with_capacity(n);
         for w in 0..n {
-            let (urgent_tx, urgent_rx) = mpsc::channel::<JobFn>();
-            let (normal_tx, normal_rx) = mpsc::channel::<JobFn>();
+            let (tx, rx): (Sender<Work>, Receiver<Work>) = mpsc::channel();
             std::thread::Builder::new()
                 .name(format!("nve-cpu{w}"))
-                .spawn(move || loop {
-                    // Never block on the urgent lane: normal work must still
-                    // run when no decode job is pending. Poll urgent without
-                    // blocking, then fall back to a blocking wait on normal.
-                    let job = match urgent_rx.try_recv() {
-                        Ok(j) => j,
-                        Err(_) => match normal_rx.recv() {
-                            Ok(j) => j,
-                            Err(_) => {
-                                // Normal sender dropped; check urgent once more
-                                // before exiting.
-                                match urgent_rx.recv() {
-                                    Ok(j) => j,
-                                    Err(_) => break,
-                                }
-                            }
-                        },
-                    };
-                    job();
-                })
+                .spawn(move || worker_loop(rx))
                 .expect("spawn nve CPU worker");
-            lanes.push(Lane {
-                urgent: urgent_tx,
-                normal: normal_tx,
-            });
+            senders.push(tx);
         }
-        Self { lanes, size: n }
+        Self { senders, size: n }
     }
 
     fn dispatch<F: FnOnce() + Send + 'static>(
         &self,
         slot: usize,
-        urgent: bool,
+        priority: i32,
         job: F,
         batch: Arc<Batch>,
     ) {
@@ -108,9 +85,33 @@ impl Scheduler {
             job();
             batch.one_finished();
         });
-        let lane = &self.lanes[slot % self.size];
-        let tx = if urgent { &lane.urgent } else { &lane.normal };
-        tx.send(wrapped).expect("nve CPU worker disappeared");
+        self.senders[slot % self.size]
+            .send(Work {
+                priority,
+                func: wrapped,
+            })
+            .expect("nve CPU worker disappeared");
+    }
+}
+
+fn worker_loop(rx: Receiver<Work>) {
+    loop {
+        // Blocking recv on one channel means a late-submitted job always wakes
+        // a worker (the two-channel version could sleep forever on the wrong
+        // lane).
+        let first = match rx.recv() {
+            Ok(w) => w,
+            Err(_) => break,
+        };
+        let mut pending = vec![first];
+        while let Ok(w) = rx.try_recv() {
+            pending.push(w);
+        }
+        // Highest priority (decode = 1) runs ahead of normal (prefill = 0).
+        pending.sort_by(|a, b| b.priority.cmp(&a.priority));
+        for work in pending {
+            (work.func)();
+        }
     }
 }
 
@@ -120,7 +121,7 @@ fn scheduler(threads: usize) -> &'static Scheduler {
     SCHED.get_or_init(|| Scheduler::new(threads))
 }
 
-/// Submit a batch asynchronously. `priority > 0` uses the urgent lane.
+/// Submit a batch asynchronously. `priority > 0` is the urgent decode lane.
 /// Returns a handle whose `wait()` blocks until all jobs complete.
 pub fn submit<F>(priority: i32, jobs: impl IntoIterator<Item = F>) -> Arc<Batch>
 where
@@ -129,9 +130,8 @@ where
     let sched = scheduler(3);
     let jobs: Vec<F> = jobs.into_iter().collect();
     let batch = Batch::new(jobs.len());
-    let urgent = priority > 0;
     for (slot, job) in jobs.into_iter().enumerate() {
-        sched.dispatch(slot, urgent, job, batch.clone());
+        sched.dispatch(slot, priority, job, batch.clone());
     }
     batch
 }
@@ -143,7 +143,9 @@ where
     F: FnOnce() + Send + 'static,
 {
     scheduler(threads);
-    submit(priority, jobs).wait();
+    let jobs: Vec<F> = jobs.into_iter().collect();
+    let batch = submit(priority, jobs);
+    batch.wait();
 }
 
 /// Raw-pointer wrapper for safely moving a slice view into a pooled job.
@@ -171,5 +173,40 @@ impl<T> SendConstPtr<T> {
     }
     pub fn get(self) -> *const T {
         self.0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn batch_completes_after_all_jobs() {
+        let counter = Arc::new(AtomicUsize::new(0));
+        let mut jobs = Vec::new();
+        for _ in 0..24 {
+            let c = counter.clone();
+            jobs.push(move || {
+                c.fetch_add(1, Ordering::SeqCst);
+            });
+        }
+        let batch = submit(0, jobs);
+        batch.wait();
+        assert_eq!(counter.load(Ordering::SeqCst), 24);
+        assert!(batch.is_done());
+    }
+
+    #[test]
+    fn parallel_run_processes_all_jobs() {
+        let counter = Arc::new(AtomicUsize::new(0));
+        let mut jobs = Vec::new();
+        for _ in 0..60 {
+            let c = counter.clone();
+            jobs.push(move || {
+                c.fetch_add(1, Ordering::SeqCst);
+            });
+        }
+        parallel_run(3, 0, jobs);
+        assert_eq!(counter.load(Ordering::SeqCst), 60);
     }
 }
