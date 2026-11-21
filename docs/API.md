@@ -86,6 +86,25 @@ Status codes used by the server: `200 OK`, `400 Bad Request`, `404 Not Found`,
 | `GET` | `/ws` | WebSocket streaming (when enabled) |
 | TCP | binary `NVP1` | Compact framed binary protocol (separate listener) |
 
+### Guided decoding (CLI)
+
+The HTTP API accepts a `response_format` field but does not yet wire it to
+constrained sampling. For constrained generation use the CLI:
+
+```powershell
+nve generate --model model.gguf --guided-json-file schema.json \
+  --prompt "Return a record" --temperature 0
+nve generate --model model.gguf --guided-regex '[0-9]{3}-[0-9]{2}' \
+  --prompt "A code: " --temperature 0
+```
+
+`--guided-json` takes the schema inline; the matcher forces a JSON value
+(`{` for object schemas) and rejects whitespace-only tokens so small models do
+not burn their budget emitting spaces. An all-masked step fails open with a
+warning rather than silently emitting token 0. The engine's guided state uses
+decoded token strings (not raw GGUF symbols), so byte-fallback tokens such as
+`<0x7B>` work correctly.
+
 ### `GET /v1/models`
 
 Returns the loaded model plus build metadata.

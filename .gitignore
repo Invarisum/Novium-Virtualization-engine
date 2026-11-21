@@ -45,6 +45,7 @@ Thumbs.db
 
 # Logs and local environment
 *.log
+*.log.*
 .env
 .env.*
 !.env.example
@@ -61,11 +62,15 @@ Thumbs.db
 *.exe
 *.out
 
-# Test / coverage output
+# Test / coverage / reference-oracle output
 /llama-ref*/
 /ref/
 *.zip
 nve-tiny-*.gguf
+*.f32
+*.npy
+*.pt
+feature_check.log
 coverage/
 .coverage
 *.profraw

@@ -36,7 +36,7 @@ Novium Virtualization engine/
   crates/novium-virt-llm/     # GGUF loader, BPE tokenizer, transformer, batching, tiering
   crates/novium-virt-serve/   # HTTP chat/completions API + SSE streaming
   crates/novium-virt-runtime/ # auto-slicer: prefill vs decode routing, no-rewrite API
-  crates/novium-virt-cli/     # `nve` CLI: mesh, generate, serve
+  crates/novium-virt-cli/     # `nve` CLI: mesh, generate, serve, bench, feature-check, overlap
   python/novium_virt/         # Python bindings (ctypes over C ABI)
   examples/                   # prefill_on_gpu_decode_on_npu, llm_slice_toml
 ```
@@ -70,6 +70,10 @@ exposes it over HTTP. Features:
   presence penalties, bad words, seed, logprobs, stop strings.
 - Continuous batching scheduler with chunked prefill, streaming SSE and
   prefix-cache-aware LRU KV eviction.
+- Guided decoding: JSON-Schema- and regex-constrained sampling via
+  `--guided-json`, `--guided-json-file`, `--guided-regex` on `nve generate`.
+- Async CPU scheduler with urgent (decode) and normal (prefill) lanes: a decode
+  request is never starved by a long prefill. See [docs/BENCHMARK.md](docs/BENCHMARK.md).
 
 ```powershell
 # one-shot generation
@@ -80,7 +84,30 @@ cargo run -p novium-virt-cli -- serve --model model.gguf --addr 127.0.0.1:8080 -
 
 curl http://127.0.0.1:8080/v1/chat/completions -H "Content-Type: application/json" `
   -d '{"model":"model.gguf","messages":[{"role":"user","content":"Hello"}],"max_tokens":32}'
+
+# guided decoding (JSON schema / regex)
+nve generate --model model.gguf --guided-json-file schema.json --prompt "Return a record"
+
+# CPU throughput / latency benchmark and real-model feature audit
+nve bench --model model.gguf --prefill-tokens 128 --decode-tokens 32 --runs 3 --compare
+nve feature-check --model model.gguf          # 33 end-to-end checks
+nve overlap --model model.gguf --prefill-tokens 256 --decode-tokens 8
 ```
+
+### CPU performance and validation
+
+On Qwen3-0.6B GGUFs the CPU path reaches ~110 tok/s prefill and ~8–13 tok/s
+decode (dual-channel DDR4-2666, 6 cores). See [docs/BENCHMARK.md](docs/BENCHMARK.md)
+for measurements, the memory-bandwidth analysis, and the structural experiments.
+
+`nve feature-check` exercises every feature against a real model: sampling,
+guided decoding, LoRA, fusion, KV quantization, tensor parallelism, tiered
+loading, speculative decoding, continuous batching, prefix cache, context fabric
+fork/pub-sub, PD disaggregation, cluster collectives, cross-rank MoE, pipeline,
+replay, and the async priority lanes. All 33 checks pass on IQ4_NL.
+
+Reference logits from llama.cpp b12359 are taken as ground truth; all four
+Qwen3-0.6B quant formats match after the GQA/RoPE fixes (cosine 0.9986–0.99999).
 
 ## Virtual accelerator (Novium Emulator) — runtime toggle
 
@@ -321,10 +348,10 @@ a portable paged-attention kernel are also included. Hardware validation on
 ROCm/Metal/oneAPI devices is still recommended; the test suite covers the
 fallbacks and kernel-source/marshalling invariants on machines without GPUs.
 
-Deliberately out of scope for this pass: kernel micro-tuning and real-model
-performance benchmarks. The model registry, quantizer, and registry-aware engine
-are ready so those can be run as soon as model files and target hardware are
-available.
+CPU kernel tuning is now covered by `nve bench` and `docs/BENCHMARK.md`;
+real-model validation is covered by `nve feature-check` (33 checks) and the
+llama.cpp reference dumps under `llama-ref/` (gitignored). Still out of scope:
+GPU/NPU kernel tuning and hardware validation on ROCm/Metal/oneAPI devices.
 
 ## The "no rewrite" contract
 

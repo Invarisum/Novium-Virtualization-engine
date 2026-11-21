@@ -21,11 +21,11 @@ and the Apache-2.0 license. Crates fall into layers:
 | `novium-virt-kvcache` | Paged attention block pool, copy-on-write sharing, per-layer block tables, zero-copy migration |
 | `novium-virt-gpu` | CUDA / ROCm / Metal / oneAPI / ASIC backend registry with host fallbacks |
 | `novium-virt-execution` | Layer partitioning and CPU tensor-parallel shards |
-| `novium-virt-kernels` | AVX2/AVX-512 quant GEMM, FlashAttention, fused norm/RoPE/SiLU |
+| `novium-virt-kernels` | AVX2/AVX-512 quant GEMM, FlashAttention, fused norm/RoPE/SiLU, async priority CPU scheduler |
 | `novium-virt-compress` | Compressed weight store |
 | `novium-virt-runtime` | Auto-slicer (prefill vs decode routing), emulator toggle, replay and live thermal migration |
 | `novium-virt-build-info` | Build-time git provenance (SHA/branch/dirty/timestamp) |
-| `novium-virt-cli` | The `nve` CLI: `mesh`, `run`, `generate`, `serve`, `fuse`, `compile`, `info` |
+| `novium-virt-cli` | The `nve` CLI: `mesh`, `run`, `generate`, `serve`, `fuse`, `compile`, `info`, `bench`, `feature-check`, `overlap` |
 
 ### Inference and serving
 
@@ -161,6 +161,30 @@ on the wire.
 - **Thermal awareness:** `ThermalPolicy` prefers cool, unthrottled devices
   using sysfs telemetry, and `runtime::migration` moves a running request off
   a hot device with hysteresis and rate limiting.
+- **Async priority CPU scheduler:** `novium-virt-kernels::parallel` runs a fixed
+  set of workers (3 by default) over a shared queue. `submit(priority, jobs)`
+  returns a batch handle for non-blocking use; `parallel_run` waits. The engine
+  tags decode kernels urgent (priority 1) and prefill kernels normal (0), so a
+  decode request is served before queued prefill work when a worker frees up.
+  Batch completion is an atomic counter. See `docs/BENCHMARK.md`.
+
+## CPU Inference Hot Path
+
+For dense GGUF models on CPU (validated on Qwen3-0.6B):
+
+1. **Prefill** (`prefill_chunk`) projects all prompt tokens per layer with one
+   GEMM (`matmul_f32_parallel`, L2-friendly loop order + fused 8-output AVX2
+   kernel) and runs tiled causal attention; normal-priority lane.
+2. **Decode** (`forward_transformer` per token) projects through an f16 weight
+   cache with AVX2/F16C matvec; urgent-priority lane. The 151936-way output head
+   is sharded across workers with a packed dequant-dot kernel.
+3. **KV cache** is paged (8 tokens/block) with copy-on-write prefix sharing.
+
+Embedding rows are materialized once at engine construction; `tensor_f32()`
+would otherwise clone the whole dequantized table on every token. Output
+logits match llama.cpp b12359 across all four quant formats. Full measurements,
+the memory-bandwidth analysis (head ~25 GB/s, layers ~7 GB/s), and the
+structural experiments are in `docs/BENCHMARK.md`.
 
 ## Security Boundary
 

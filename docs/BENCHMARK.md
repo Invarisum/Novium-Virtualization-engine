@@ -18,13 +18,25 @@ nve bench --model Qwen3-0.6B-IQ4_NL.gguf --prefill-tokens 128 --decode-tokens 16
 | UD-Q4_K_XL | 1082 ms (**118.3 tok/s**) | 8.2 tok/s |
 
 With a short (8-token) prompt decode reaches ~10–13 tok/s; the 128-token
-context adds attention work and drops it to ~8.4 tok/s.
+context adds attention work and drops it to ~8.4 tok/s. The scheduler default
+is 3 matvec workers (`NVE_THREADS` overrides); see the TTFT table below.
+Measurements are noisy on a shared host — browsers and other processes can
+move these numbers by 30%+, so treat them as relative, not absolute.
 
 Reference targets (llama.cpp-class, high-end hardware) quote realistic prefill
 130–330 tok/s for quantized 0.6B models. On this 6-core i5 we reach
 **110–118 tok/s** — close to the lower end, roughly 85% of it. Hitting the
 middle of that band would need a wider machine or a more advanced GEMM
 (AVX-512 / better tiling); this is the practical ceiling here.
+
+TTFT by prompt length (IQ4_NL, 3 threads, idle host):
+
+| Prompt | TTFT | Decode |
+|---:|---:|---:|
+| 16 tokens | ~321 ms | ~8.8 tok/s |
+| 32 tokens | ~293 ms | ~10.2 tok/s |
+| 64 tokens | ~561 ms | ~9.8 tok/s |
+| 128 tokens | ~1.3–2.2 s (noise-sensitive) | ~4–6.5 tok/s |
 
 ## What changed
 

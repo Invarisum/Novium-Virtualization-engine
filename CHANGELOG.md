@@ -13,6 +13,39 @@ and this project adheres to [Semantic Versioning](docs/SEMVER.md).
 - Repository foundation: security policy, contribution guide, API /
   architecture / semver documentation, container and Kubernetes deployment
   manifests, systemd unit, installer scripts, and release automation.
+- Real-model validation harness `nve feature-check` (33 end-to-end checks) and
+  CPU benchmark `nve bench`, plus `nve overlap` for async prefill/decode.
+- Guided decoding CLI flags (`--guided-json`, `--guided-json-file`,
+  `--guided-regex`) and engine API wiring.
+- Async priority CPU scheduler: `submit()` returns a batch handle; decode work
+  uses the urgent lane and prefill the normal lane.
+- NumPy/llama.cpp reference-oracle scripts under `scripts/` and
+  `docs/BENCHMARK.md` with measurements and memory-bandwidth analysis.
+
+### Fixed
+
+- Qwen3 real-model inference: GQA head mapping (`h / kv_mul`, not `h % n_kv`),
+  per-head Q/K RMSNorm, half-split RoPE applied to every head, GGUF batched
+  weight layout, byte-level tokenizer, tied-embedding fallback.
+- `linear_batch` used a transposed weight layout, corrupting `decode_batch`
+  and speculative decoding; speculative output now matches greedy.
+- Qwen3 chat template: emit the `enable_thinking=False` `<think>` segment so
+  chat endpoints answer directly instead of stopping on a special token.
+- `embed()` cloned the whole ~622 MB dequantized embedding table per token;
+  cached rows cut decode latency several-fold.
+- Guided mask validated raw GGUF symbols while `advance` used decoded text;
+  both now use a decoded vocab, whitespace tokens are rejected for JSON, and
+  an all-masked step fails open instead of silently returning token 0.
+- Two-channel CPU scheduler deadlock: workers slept on the wrong lane when
+  urgent work arrived later; replaced with a single channel that always wakes
+  a worker, draining pending jobs by priority.
+
+### Changed
+
+- Prefill now uses the batched GEMM path; GEMM rewritten with L2-friendly loop
+  order and fused 4/8-output AVX2 kernels (~15 → 142 GMAC/s).
+- f16 weight cache with AVX2/F16C matvec for all quant formats (IQ4_NL included).
+- Fixed matvec worker count at 3 on the target 6-core host for best TTFT.
 
 ## [1.0.0] - 2026-11-19
 
