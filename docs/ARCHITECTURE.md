@@ -19,7 +19,7 @@ and the Apache-2.0 license. Crates fall into layers:
 | `novium-virt-dma` | Async DMA descriptor rings and bandwidth governor (safe Rust over the C++ shim) |
 | `novium-virt-rdma` | RDMA verbs abstraction with TCP fallback; NCCL-style collectives |
 | `novium-virt-kvcache` | Paged attention block pool, copy-on-write sharing, per-layer block tables, zero-copy migration |
-| `novium-virt-gpu` | CUDA / ROCm / Metal / oneAPI / ASIC backend registry with host fallbacks |
+| `novium-virt-gpu` | NVIDIA CUDA backend (sole accelerator) with CPU host fallback |
 | `novium-virt-execution` | Layer partitioning and CPU tensor-parallel shards |
 | `novium-virt-kernels` | AVX2/AVX-512 quant GEMM, FlashAttention, fused norm/RoPE/SiLU, async priority CPU scheduler |
 | `novium-virt-compress` | Compressed weight store |
@@ -198,8 +198,20 @@ structural experiments are in `docs/BENCHMARK.md`.
   max tokens, and batch size; read/write timeouts; typed error envelopes that
   never leak internal paths or stack traces.
 - **Native boundary:** all `cxx/` FFI and device backends are wrapped in safe
-  Rust; every accelerator path has a verified host fallback so a failed JIT or
-  launch never silently produces wrong results.
+  Rust; the CUDA backend has a verified host fallback so a failed JIT or launch
+  never silently produces wrong results. `GpuInferenceEngine` is stricter: it
+  reports device errors instead of falling back mid-forward.
+
+## Full CUDA Inference Path
+
+`novium-virt-llm::engine::gpu_inference::GpuInferenceEngine` reuses the GGUF
+loader and tokenizer but runs the entire dense transformer on an NVIDIA GPU:
+f16 weights resident in VRAM, `matvec_f16_f32` projections, device RMSNorm,
+per-head Q/K norm, half-split RoPE, a contiguous device KV cache indexed by an
+identity page table, the paged-attention kernel, SiLU-mul, residual adds and
+the output head. Only the logits vector crosses back to the host for sampling.
+Selected with `nve generate --gpu-inference`; dense, non-MLA, non-sparse models
+only. The default path remains CPU execution with optional `--gpu-attention`.
 - **Data boundary:** model files and KV contexts are process-local unless
   explicitly shared through the context fabric; replay manifests let operators
   verify deterministic behavior without exposing weights.

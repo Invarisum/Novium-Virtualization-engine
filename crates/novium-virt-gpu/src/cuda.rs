@@ -504,6 +504,189 @@ L_exit:
 }
 "#;
 
+/// Elementwise `out[i] = a[i] + b[i]` (residual connections).
+const PTX_ADD_F32: &str = r#"
+.version 7.0
+.target sm_50
+.address_size 64
+.visible .entry add_f32(
+    .param .u64 p_a,
+    .param .u64 p_b,
+    .param .u64 p_out,
+    .param .u32 p_n
+)
+{
+    .reg .f32 %f<4>;
+    .reg .u32 %r<10>;
+    .reg .u64 %rd<10>;
+    .reg .pred %p<2>;
+    ld.param.u64 %rd1, [p_a];
+    ld.param.u64 %rd2, [p_b];
+    ld.param.u64 %rd3, [p_out];
+    ld.param.u32 %r1, [p_n];
+    mov.u32 %r2, %ctaid.x;
+    mov.u32 %r3, %ntid.x;
+    mov.u32 %r4, %tid.x;
+    mad.lo.u32 %r5, %r2, %r3, %r4;
+    setp.ge.u32 %p0, %r5, %r1;
+    @%p0 bra L_exit;
+    cvt.u64.u32 %rd4, %r5;
+    mul.lo.u64 %rd4, %rd4, 4;
+    add.u64 %rd5, %rd1, %rd4;
+    add.u64 %rd6, %rd2, %rd4;
+    add.u64 %rd7, %rd3, %rd4;
+    ld.global.f32 %f1, [%rd5];
+    ld.global.f32 %f2, [%rd6];
+    add.f32 %f3, %f1, %f2;
+    st.global.f32 [%rd7], %f3;
+L_exit:
+    ret;
+}
+"#;
+
+/// One thread per output row: `y[row] = dot(weight[row], x)`.
+/// Weight elements are f16 (GGUF weights converted once on the host); both the
+/// input vector and output are f32. `cvt.f32.f16` is exact and available on
+/// sm_50, so no fp16 arithmetic capability is required.
+const PTX_MATVEC_F16: &str = r#"
+.version 7.0
+.target sm_50
+.address_size 64
+
+.visible .entry matvec_f16_f32(
+    .param .u64 p_w,
+    .param .u64 p_x,
+    .param .u64 p_y,
+    .param .u32 p_rows,
+    .param .u32 p_k
+)
+{
+    .reg .f32   %f<8>;
+    .reg .b16   %h<2>;
+    .reg .u32   %r<16>;
+    .reg .u64   %rd<16>;
+    .reg .pred  %p<4>;
+
+    ld.param.u64 %rd1, [p_w];
+    ld.param.u64 %rd2, [p_x];
+    ld.param.u64 %rd3, [p_y];
+    ld.param.u32 %r1, [p_rows];
+    ld.param.u32 %r2, [p_k];
+
+    mov.u32 %r3, %ctaid.x;
+    mov.u32 %r4, %ntid.x;
+    mov.u32 %r5, %tid.x;
+    mad.lo.u32 %r6, %r3, %r4, %r5;      // row
+    setp.ge.u32 %p0, %r6, %r1;
+    @%p0 bra L_exit;
+
+    mul.lo.u32 %r7, %r6, %r2;            // row * k
+    cvt.u64.u32 %rd4, %r7;
+    mul.lo.u64 %rd4, %rd4, 2;            // f16 byte offset
+    add.u64 %rd5, %rd1, %rd4;            // &w[row, 0]
+    mov.f32 %f1, 0f00000000;
+    mov.u32 %r8, 0;
+L_loop:
+    setp.ge.u32 %p1, %r8, %r2;
+    @%p1 bra L_done;
+    cvt.u64.u32 %rd6, %r8;
+    mul.lo.u64 %rd6, %rd6, 4;
+    add.u64 %rd7, %rd2, %rd6;
+    ld.global.f32 %f2, [%rd7];           // x[i]
+    cvt.u64.u32 %rd8, %r8;
+    shl.b64 %rd8, %rd8, 1;
+    add.u64 %rd9, %rd5, %rd8;
+    ld.global.b16 %h1, [%rd9];           // w[row, i] as f16
+    cvt.f32.f16 %f3, %h1;
+    fma.rn.f32 %f1, %f2, %f3, %f1;
+    add.u32 %r8, %r8, 1;
+    bra L_loop;
+L_done:
+    cvt.u64.u32 %rd10, %r6;
+    mul.lo.u64 %rd10, %rd10, 4;
+    add.u64 %rd11, %rd3, %rd10;
+    st.global.f32 [%rd11], %f1;
+L_exit:
+    ret;
+}
+"#;
+
+/// Qwen-style half-split RoPE: one thread per (head, i) with `i < head_dim/2`.
+/// Pairs dimension `i` with `i + head_dim/2` inside every head, matching
+/// `graph::attention::apply_rope_half_split`.
+const PTX_ROPE_HALF_SPLIT: &str = r#"
+.version 7.0
+.target sm_50
+.address_size 64
+
+.visible .entry rope_half_split_f32(
+    .param .u64 p_x,
+    .param .u32 p_head_dim,
+    .param .u32 p_pos,
+    .param .u32 p_pairs,
+    .param .f32 p_theta
+)
+{
+    .reg .f32   %f<14>;
+    .reg .u32   %r<20>;
+    .reg .u64   %rd<12>;
+    .reg .pred  %p<4>;
+
+    ld.param.u64 %rd1, [p_x];
+    ld.param.u32 %r1, [p_head_dim];
+    ld.param.u32 %r2, [p_pos];
+    ld.param.u32 %r3, [p_pairs];
+    ld.param.f32 %f1, [p_theta];
+
+    mov.u32 %r4, %ctaid.x;
+    mov.u32 %r5, %ntid.x;
+    mov.u32 %r6, %tid.x;
+    mad.lo.u32 %r7, %r4, %r5, %r6;      // pair index
+    setp.ge.u32 %p0, %r7, %r3;
+    @%p0 bra L_exit;
+
+    shr.u32 %r8, %r1, 1;                 // half = head_dim / 2
+    div.u32 %r9, %r7, %r8;               // head
+    mad.lo.u32 %r10, %r9, %r1, 0;        // head * head_dim
+    rem.u32 %r11, %r7, %r8;              // i within half
+
+    shl.b32 %r12, %r11, 1;               // 2 * i
+    cvt.rn.f32.u32 %f2, %r12;
+    cvt.rn.f32.u32 %f3, %r1;
+    div.rn.f32 %f4, %f2, %f3;            // 2*i / head_dim
+    neg.f32 %f4, %f4;
+    lg2.approx.f32 %f5, %f1;             // log2(theta)
+    mul.f32 %f6, %f5, %f4;
+    ex2.approx.f32 %f7, %f6;             // theta^(-2i/head_dim)
+    cvt.rn.f32.u32 %f8, %r2;             // pos
+    mul.f32 %f9, %f8, %f7;               // angle
+    cos.approx.f32 %f10, %f9;
+    sin.approx.f32 %f11, %f9;
+
+    add.u32 %r13, %r10, %r11;            // head*head_dim + i
+    add.u32 %r14, %r13, %r8;             // + half
+    cvt.u64.u32 %rd2, %r13;
+    mul.lo.u64 %rd2, %rd2, 4;
+    add.u64 %rd3, %rd1, %rd2;            // &x[i]
+    cvt.u64.u32 %rd4, %r14;
+    mul.lo.u64 %rd4, %rd4, 4;
+    add.u64 %rd5, %rd1, %rd4;            // &x[i+half]
+    ld.global.f32 %f6, [%rd3];           // x0
+    ld.global.f32 %f7, [%rd5];           // x1
+
+    mul.f32 %f8, %f6, %f10;              // x0 * c
+    mul.f32 %f9, %f7, %f11;              // x1 * s
+    sub.f32 %f12, %f8, %f9;              // new x0 = x0*c - x1*s
+    mul.f32 %f8, %f7, %f10;              // x1 * c
+    mul.f32 %f9, %f6, %f11;              // old x0 * s
+    add.f32 %f13, %f8, %f9;              // new x1 = x1*c + x0*s
+    st.global.f32 [%rd3], %f12;
+    st.global.f32 [%rd5], %f13;
+L_exit:
+    ret;
+}
+"#;
+
 pub struct CudaBackend {
     lib: Library,
     ctx: Mutex<u64>,
@@ -637,7 +820,10 @@ impl CudaBackend {
                 unsafe { self.lib.get(b"cuModuleLoadFatBinary") }?;
             let r = unsafe { load_fat(&mut module, CUDA_FATBIN.as_ptr() as *const c_void) };
             if r != 0 {
-                tracing::warn!("cuModuleLoadFatBinary failed ({}); falling back to PTX JIT", r);
+                tracing::warn!(
+                    "cuModuleLoadFatBinary failed ({}); falling back to PTX JIT",
+                    r
+                );
                 module = 0;
             }
             r == 0
@@ -886,6 +1072,142 @@ impl CudaBackend {
                 &params,
             )
         }
+    }
+
+    // ---- full GPU inference primitives ------------------------------------
+
+    /// `y = W * x` where `W` holds f16 weights and `x`/`y` are f32 vectors.
+    /// Errors are surfaced: callers decide whether to retry on the host.
+    pub fn matvec_f16_f32(
+        &self,
+        weight: &DmaBuf,
+        x: &DmaBuf,
+        y: &DmaBuf,
+        rows: usize,
+        k: usize,
+    ) -> Result<()> {
+        if rows == 0 || k == 0 {
+            return Ok(());
+        }
+        let w = weight.as_ptr() as u64;
+        let xp = x.as_ptr() as u64;
+        let yp = y.as_ptr() as u64;
+        let r = rows as u32;
+        let kk = k as u32;
+        let params: [*const c_void; 5] = [
+            &w as *const u64 as *const c_void,
+            &xp as *const u64 as *const c_void,
+            &yp as *const u64 as *const c_void,
+            &r as *const u32 as *const c_void,
+            &kk as *const u32 as *const c_void,
+        ];
+        const BLOCK: u32 = 128;
+        let grid = ((r + BLOCK - 1) / BLOCK).max(1);
+        unsafe {
+            self.launch_ptx_kernel(
+                PTX_MATVEC_F16,
+                "matvec_f16_f32",
+                (grid, 1, 1),
+                (BLOCK, 1, 1),
+                &params,
+            )
+        }
+    }
+
+    /// Qwen-style half-split RoPE over a concatenated `[heads, head_dim]` f32
+    /// vector, entirely on the device.
+    pub fn rope_half_split_f32(
+        &self,
+        x: &DmaBuf,
+        pos: usize,
+        head_dim: usize,
+        heads: usize,
+        theta: f32,
+    ) -> Result<()> {
+        if head_dim == 0 || head_dim % 2 != 0 || heads == 0 {
+            return Ok(());
+        }
+        let xp = x.as_ptr() as u64;
+        let hd = head_dim as u32;
+        let p = pos as u32;
+        let pairs = (heads * (head_dim / 2)) as u32;
+        let params: [*const c_void; 5] = [
+            &xp as *const u64 as *const c_void,
+            &hd as *const u32 as *const c_void,
+            &p as *const u32 as *const c_void,
+            &pairs as *const u32 as *const c_void,
+            &theta as *const f32 as *const c_void,
+        ];
+        const BLOCK: u32 = 128;
+        let grid = ((pairs + BLOCK - 1) / BLOCK).max(1);
+        unsafe {
+            self.launch_ptx_kernel(
+                PTX_ROPE_HALF_SPLIT,
+                "rope_half_split_f32",
+                (grid, 1, 1),
+                (BLOCK, 1, 1),
+                &params,
+            )
+        }
+    }
+
+    /// Elementwise device add: `out = a + b`.
+    pub fn add_f32(&self, a: &DmaBuf, b: &DmaBuf, out: &DmaBuf, n: usize) -> Result<()> {
+        if n == 0 {
+            return Ok(());
+        }
+        let ap = a.as_ptr() as u64;
+        let bp = b.as_ptr() as u64;
+        let op = out.as_ptr() as u64;
+        let len = n as u32;
+        let params: [*const c_void; 4] = [
+            &ap as *const u64 as *const c_void,
+            &bp as *const u64 as *const c_void,
+            &op as *const u64 as *const c_void,
+            &len as *const u32 as *const c_void,
+        ];
+        const BLOCK: u32 = 256;
+        let grid = ((len + BLOCK - 1) / BLOCK).max(1);
+        unsafe {
+            self.launch_ptx_kernel(PTX_ADD_F32, "add_f32", (grid, 1, 1), (BLOCK, 1, 1), &params)
+        }
+    }
+
+    /// Host-to-device copy into a byte offset of an existing allocation.
+    /// Used to append K/V rows to a persistent device KV cache.
+    pub fn copy_h2d_offset(&self, host: &[u8], device: &DmaBuf, offset: usize) -> Result<()> {
+        if host.is_empty() {
+            return Ok(());
+        }
+        anyhow::ensure!(
+            offset.saturating_add(host.len()) <= device.len(),
+            "H2D offset exceeds buffer length"
+        );
+        if device.is_shared() {
+            self.synchronize()?;
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    host.as_ptr(),
+                    device.as_ptr().add(offset) as *mut u8,
+                    host.len(),
+                );
+            }
+            return Ok(());
+        }
+        let cu_memcpy_h2d: Symbol<unsafe extern "C" fn(u64, *const u8, usize, i32) -> i32> =
+            unsafe { self.lib.get(b"cuMemcpyHtoD_v2") }?;
+        let result = unsafe {
+            cu_memcpy_h2d(
+                device.as_ptr() as u64 + offset as u64,
+                host.as_ptr(),
+                host.len(),
+                0,
+            )
+        };
+        if result != 0 {
+            anyhow::bail!("cuMemcpyHtoD at offset failed with error {}", result);
+        }
+        Ok(())
     }
 
     // ---- host fallbacks (D2H -> CPU kernel -> H2D) -------------------------
@@ -1384,7 +1706,7 @@ fn cuda_lib_name() -> &'static str {
     {
         "libcuda.dylib"
     }
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
     {
         "libcuda.so"
     }
@@ -1403,7 +1725,7 @@ fn cublas_lib_name() -> &'static str {
     {
         "libcublas.dylib"
     }
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
     {
         "libcublas.so"
     }
@@ -1433,7 +1755,15 @@ mod tests {
     // silu_mul_into} functions, so it matches the CPU semantics by construction.
     #[test]
     fn test_embedded_ptx_and_byte_helpers() {
-        for ptx in [PTX_RMS_NORM, PTX_ROPE, PTX_SILU_MUL, PTX_PAGED_ATTENTION] {
+        for ptx in [
+            PTX_RMS_NORM,
+            PTX_ROPE,
+            PTX_SILU_MUL,
+            PTX_PAGED_ATTENTION,
+            PTX_MATVEC_F16,
+            PTX_ROPE_HALF_SPLIT,
+            PTX_ADD_F32,
+        ] {
             assert!(ptx.contains(".version 7.0"));
             assert!(ptx.contains(".target sm_50"));
             assert!(ptx.contains(".visible .entry"));
@@ -1443,6 +1773,10 @@ mod tests {
         assert!(PTX_ROPE.contains("rope_f32"));
         assert!(PTX_SILU_MUL.contains("silu_mul_f32"));
         assert!(PTX_PAGED_ATTENTION.contains("paged_attention_f32"));
+        assert!(PTX_MATVEC_F16.contains("matvec_f16_f32"));
+        assert!(PTX_MATVEC_F16.contains("cvt.f32.f16")); // f16 weights, f32 math
+        assert!(PTX_ROPE_HALF_SPLIT.contains("rope_half_split_f32"));
+        assert!(PTX_ADD_F32.contains("add_f32"));
         assert!(PTX_PAGED_ATTENTION.contains("ex2.approx.f32"));
         assert!(PTX_PAGED_ATTENTION.contains("ld.global.u32")); // page table reads
 

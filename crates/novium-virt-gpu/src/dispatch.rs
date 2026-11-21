@@ -1,11 +1,8 @@
-//! Backend registry: runtime dispatch to the best available compute backend.
+//! Backend registry: NVIDIA CUDA is the only accelerator backend.
+//! The CPU backend remains as the verified host fallback.
 
 use crate::backend::{BackendInfo, BackendType, ComputeBackend};
 use crate::cuda::CudaBackend;
-use crate::custom_asic::CustomAsicBackend;
-use crate::intel::OneApiBackend;
-use crate::metal::MetalBackend;
-use crate::rocm::RocmBackend;
 use std::sync::Arc;
 
 /// Heuristic: does a reported device name look like an integrated GPU whose
@@ -82,21 +79,6 @@ impl BackendRegistry {
             Ok(cuda) => backends.push(Arc::new(cuda)),
             Err(e) => tracing::info!("CUDA backend unavailable: {}", e),
         }
-        match RocmBackend::new(0) {
-            Ok(rocm) => backends.push(Arc::new(rocm)),
-            Err(e) => tracing::info!("ROCm backend unavailable: {}", e),
-        }
-        match MetalBackend::new(0) {
-            Ok(metal) => backends.push(Arc::new(metal)),
-            Err(e) => tracing::info!("Metal backend unavailable: {}", e),
-        }
-        match OneApiBackend::new(0) {
-            Ok(oneapi) => backends.push(Arc::new(oneapi)),
-            Err(e) => tracing::info!("oneAPI backend unavailable: {}", e),
-        }
-        if let Ok(asic) = CustomAsicBackend::new(0, "nve", "libnve_asic.so") {
-            backends.push(Arc::new(asic));
-        }
         Self { backends }
     }
 
@@ -112,49 +94,11 @@ impl BackendRegistry {
     }
 
     pub fn best_for_gemm(&self, _flops: f64) -> Option<Arc<dyn ComputeBackend>> {
-        self.backends
-            .iter()
-            .max_by(|a, b| {
-                let a_score = match a.backend_type() {
-                    BackendType::Cuda | BackendType::Rocm => 1.0,
-                    BackendType::Metal | BackendType::OneApi => 0.8,
-                    BackendType::CustomAsic => 0.9,
-                    BackendType::Cpu => 0.1,
-                };
-                let b_score = match b.backend_type() {
-                    BackendType::Cuda | BackendType::Rocm => 1.0,
-                    BackendType::Metal | BackendType::OneApi => 0.8,
-                    BackendType::CustomAsic => 0.9,
-                    BackendType::Cpu => 0.1,
-                };
-                a_score.partial_cmp(&b_score).unwrap()
-            })
-            .cloned()
+        self.get(BackendType::Cuda)
     }
 
     pub fn best_for_latency(&self) -> Option<Arc<dyn ComputeBackend>> {
-        self.backends
-            .iter()
-            .min_by(|a, b| {
-                let a_score = match a.backend_type() {
-                    BackendType::Metal => 0.5,
-                    BackendType::OneApi => 0.6,
-                    BackendType::Cuda => 0.7,
-                    BackendType::CustomAsic => 0.4,
-                    BackendType::Cpu => 0.9,
-                    BackendType::Rocm => 0.7,
-                };
-                let b_score = match b.backend_type() {
-                    BackendType::Metal => 0.5,
-                    BackendType::OneApi => 0.6,
-                    BackendType::Cuda => 0.7,
-                    BackendType::CustomAsic => 0.4,
-                    BackendType::Cpu => 0.9,
-                    BackendType::Rocm => 0.7,
-                };
-                a_score.partial_cmp(&b_score).unwrap()
-            })
-            .cloned()
+        self.get(BackendType::Cuda)
     }
 
     pub fn enumerate(&self) -> Vec<BackendInfo> {

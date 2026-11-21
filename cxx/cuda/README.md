@@ -1,7 +1,10 @@
 # CUDA kernels for all NVIDIA GPUs
 
-`fused_kernels.cu` implements the inference fused ops (RMSNorm, RoPE, SiLU-mul,
-paged attention) once in CUDA C. The Makefile compiles it into a **fatbin**
+`fused_kernels.cu` implements the fused ops (RMSNorm, RoPE, SiLU-mul, paged
+attention) once in CUDA C. `novium-virt-gpu/src/cuda.rs` additionally embeds
+seven PTX kernels JIT-ed by the driver (no toolkit needed), including the
+`matvec_f16_f32`, `rope_half_split_f32` and `add_f32` primitives used by the
+full-device `GpuInferenceEngine`. The Makefile compiles it into a **fatbin**
 containing native cubins for every architecture CUDA 12.9 supports:
 
 | Family | Architectures |

@@ -1,0 +1,449 @@
+//! Full CUDA inference path for dense GGUF models.
+//!
+//! Unlike `gpu_attention`, which only offloads attention, this engine keeps
+//! every transformer op — norms, projections, RoPE, KV cache, attention,
+//! SwiGLU, residual adds and the output head — on the NVIDIA GPU. Weights are
+//! dequantized once on the host, converted to f16, and uploaded to VRAM.
+//! Everything else is f32 and stays resident on the device.
+
+use anyhow::{anyhow, bail, ensure, Result};
+use novium_virt_gpu::{ComputeBackend, CudaBackend, DmaBuf};
+use std::collections::HashMap;
+
+use super::layer_tensor_names;
+use crate::model::quant::f32_to_f16;
+use crate::model::{Model, ModelConfig};
+
+/// Bound the device KV cache so a 2 GB Maxwell card has room for weights.
+const KV_TOKENS: usize = 1024;
+
+fn f16_to_f32(h: u16) -> f32 {
+    let sign = ((h >> 15) & 1) as u32;
+    let exp = ((h >> 10) & 0x1f) as u32;
+    let frac = (h & 0x3ff) as u32;
+    let bits = if exp == 0 {
+        if frac == 0 {
+            sign << 31
+        } else {
+            let mut e = 113i32;
+            let mut m = frac;
+            while m & 0x400 == 0 {
+                m <<= 1;
+                e -= 1;
+            }
+            (sign << 31) | ((e as u32) << 23) | ((m & 0x3ff) << 13)
+        }
+    } else if exp == 31 {
+        (sign << 31) | 0x7f80_0000 | (frac << 13)
+    } else {
+        (sign << 31) | ((exp + 112) << 23) | (frac << 13)
+    };
+    f32::from_bits(bits)
+}
+
+fn f16_bytes(values: &[f32]) -> Vec<u8> {
+    values
+        .iter()
+        .flat_map(|&v| f32_to_f16(v).to_le_bytes())
+        .collect()
+}
+
+/// A dense transformer executing entirely on a CUDA device.
+pub struct GpuInferenceEngine<'a> {
+    model: &'a Model,
+    cfg: ModelConfig,
+    backend: CudaBackend,
+    weights: HashMap<String, DmaBuf>,
+    embed_f16: Vec<u8>,
+    kv: Vec<(DmaBuf, DmaBuf)>,
+    table: DmaBuf,
+    scratch: HashMap<String, DmaBuf>,
+    dim: usize,
+    q_dim: usize,
+    kv_dim: usize,
+    head_dim: usize,
+    intermediate: usize,
+    vocab: usize,
+}
+
+impl<'a> GpuInferenceEngine<'a> {
+    /// Upload the model to device memory. Fails clearly for unsupported
+    /// (MoE / MLA / sparse) models instead of silently using the CPU.
+    pub fn new(model: &'a Model) -> Result<Self> {
+        let cfg = model.config().clone();
+        ensure!(
+            cfg.expert_count == 0,
+            "GPU inference does not support MoE models"
+        );
+        ensure!(
+            cfg.q_lora_rank == 0 && cfg.kv_lora_rank == 0,
+            "GPU inference does not support MLA"
+        );
+        ensure!(
+            cfg.sparse_top_k == 0,
+            "GPU inference does not support sparse attention"
+        );
+
+        let backend =
+            CudaBackend::new(0).map_err(|e| anyhow!("CUDA backend unavailable: {}", e))?;
+        let dim = cfg.embedding_dim;
+        let q_dim = cfg.num_heads * cfg.head_dim;
+        let kv_dim = cfg.num_kv_heads * cfg.head_dim;
+        let head_dim = cfg.head_dim;
+        let intermediate = cfg.intermediate_size;
+        let vocab = cfg.vocab_size;
+        ensure!(
+            dim > 0 && q_dim > 0 && kv_dim > 0 && head_dim > 0 && vocab > 0,
+            "invalid model config"
+        );
+
+        let mut weights = HashMap::new();
+        let mut upload =
+            |key: String, name: &str, weights: &mut HashMap<String, DmaBuf>| -> Result<()> {
+                let f32 = model
+                    .tensor_f32_owned(name)
+                    .ok_or_else(|| anyhow!("missing GGUF tensor {}", name))?;
+                let bytes = f16_bytes(&f32);
+                let buf = backend.alloc(bytes.len())?;
+                backend.copy_h2d(&bytes, &buf)?;
+                weights.insert(key, buf);
+                Ok(())
+            };
+
+        for layer in 0..cfg.num_layers {
+            let names = layer_tensor_names(model, layer);
+            for (suffix, role) in [
+                ("attn_norm.weight", "attn_norm"),
+                ("ffn_norm.weight", "ffn_norm"),
+                ("attn_q.weight", "q"),
+                ("attn_k.weight", "k"),
+                ("attn_v.weight", "v"),
+                ("attn_output.weight", "o"),
+                ("ffn_gate.weight", "gate"),
+                ("ffn_up.weight", "up"),
+                ("ffn_down.weight", "down"),
+            ] {
+                let name = names
+                    .get(suffix)
+                    .cloned()
+                    .unwrap_or_else(|| format!("blk.{}.{}", layer, suffix));
+                let _ = role;
+                upload(format!("L{}.{}", layer, suffix), &name, &mut weights)?;
+            }
+            for role in ["attn_q_norm", "attn_k_norm"] {
+                let name = model.tensor_name(layer, role);
+                if model.reader().find_tensor(&name).is_some() {
+                    upload(format!("L{}.{}", layer, role), &name, &mut weights)?;
+                }
+            }
+        }
+
+        let final_norm_name = model.tensor_name(0, "final_norm");
+        upload("final_norm".into(), &final_norm_name, &mut weights)?;
+        let output_name = {
+            let candidate = model.tensor_name(0, "output");
+            if model.reader().find_tensor(&candidate).is_some() {
+                candidate
+            } else {
+                model.tensor_name(0, "embed")
+            }
+        };
+        upload("output".into(), &output_name, &mut weights)?;
+
+        let embed_name = model.tensor_name(0, "embed");
+        let embed_f32 = model
+            .tensor_f32_owned(&embed_name)
+            .ok_or_else(|| anyhow!("missing embedding tensor {}", embed_name))?;
+        ensure!(embed_f32.len() >= vocab * dim, "short embedding table");
+        let embed_f16 = f16_bytes(&embed_f32);
+        let embed_buf = backend.alloc(embed_f16.len())?;
+        backend.copy_h2d(&embed_f16, &embed_buf)?;
+        weights.insert("embed".into(), embed_buf);
+
+        // Identity page table: one token per block, so the paged-attention
+        // kernel indexes a contiguous per-token KV layout.
+        let table_bytes: Vec<u8> = (0..KV_TOKENS as u32)
+            .flat_map(|i| i.to_le_bytes())
+            .collect();
+        let table = backend.alloc(table_bytes.len())?;
+        backend.copy_h2d(&table_bytes, &table)?;
+
+        let kv_bytes = KV_TOKENS * kv_dim * 4;
+        let mut kv = Vec::with_capacity(cfg.num_layers);
+        for layer in 0..cfg.num_layers {
+            let k = backend.alloc(kv_bytes)?;
+            let v = backend.alloc(kv_bytes)?;
+            let _ = layer;
+            kv.push((k, v));
+        }
+
+        let mut scratch = HashMap::new();
+        let mut make =
+            |key: &str, elements: usize, scratch: &mut HashMap<String, DmaBuf>| -> Result<()> {
+                let buf = backend.alloc(elements.saturating_mul(4).max(4))?;
+                scratch.insert(key.into(), buf);
+                Ok(())
+            };
+        for (key, n) in [
+            ("x", dim),
+            ("x2", dim),
+            ("xn", dim),
+            ("proj", dim),
+            ("q", q_dim),
+            ("k", kv_dim),
+            ("v", kv_dim),
+            ("attn", q_dim),
+            ("gate", intermediate),
+            ("up", intermediate),
+            ("hidden", intermediate),
+            ("logits", vocab),
+        ] {
+            make(key, n, &mut scratch)?;
+        }
+
+        Ok(Self {
+            model,
+            cfg,
+            backend,
+            weights,
+            embed_f16,
+            kv,
+            table,
+            scratch,
+            dim,
+            q_dim,
+            kv_dim,
+            head_dim,
+            intermediate,
+            vocab,
+        })
+    }
+
+    pub fn device_name(&self) -> &str {
+        self.backend.device_name()
+    }
+
+    pub fn config(&self) -> &ModelConfig {
+        &self.cfg
+    }
+
+    fn buf(&self, key: &str) -> &DmaBuf {
+        self.scratch
+            .get(key)
+            .unwrap_or_else(|| panic!("missing scratch {}", key))
+    }
+
+    fn w(&self, key: &str) -> &DmaBuf {
+        self.weights
+            .get(key)
+            .unwrap_or_else(|| panic!("missing weight {}", key))
+    }
+
+    fn matvec(&self, weight: &str, input: &str, output: &str, rows: usize, k: usize) -> Result<()> {
+        self.backend
+            .matvec_f16_f32(self.w(weight), self.buf(input), self.buf(output), rows, k)
+    }
+
+    fn norm(&self, weight: &DmaBuf, input: &str, output: &str, len: usize, eps: f32) -> Result<()> {
+        self.backend
+            .rms_norm_f32(self.buf(input), weight, self.buf(output), len, eps)
+    }
+
+    fn residual(&self, a: &str, b: &str, out: &str, n: usize) -> Result<()> {
+        self.backend
+            .add_f32(self.buf(a), self.buf(b), self.buf(out), n)
+    }
+
+    /// Run the whole transformer for one token at `pos` and return logits.
+    pub fn forward(&mut self, token: u32, pos: usize) -> Result<Vec<f32>> {
+        ensure!(
+            pos < KV_TOKENS,
+            "GPU KV cache exhausted ({} >= {})",
+            pos,
+            KV_TOKENS
+        );
+        ensure!((token as usize) < self.vocab, "token id out of range");
+
+        // Embedding row: f16 host bytes -> f32 -> device (tiny H2D).
+        let off = token as usize * self.dim * 2;
+        let row_bytes = self
+            .embed_f16
+            .get(off..off + self.dim * 2)
+            .ok_or_else(|| anyhow!("short embedding row"))?;
+        let row: Vec<f32> = row_bytes
+            .chunks_exact(2)
+            .map(|c| f16_to_f32(u16::from_le_bytes([c[0], c[1]])))
+            .collect();
+        self.backend.copy_h2d(&f16_bytes(&row), self.buf("x"))?;
+
+        let eps = self.cfg.rms_norm_eps;
+        let theta = self.cfg.rope_theta;
+        let half_split = self.cfg.architecture.starts_with("qwen");
+        let mut cur = "x".to_string();
+        let mut next = "x2".to_string();
+
+        for layer in 0..self.cfg.num_layers {
+            let p = |s: &str| format!("L{}.{}", layer, s);
+
+            self.norm(self.w(&p("attn_norm.weight")), &cur, "xn", self.dim, eps)?;
+            self.matvec(&p("attn_q.weight"), "xn", "q", self.q_dim, self.dim)?;
+            self.matvec(&p("attn_k.weight"), "xn", "k", self.kv_dim, self.dim)?;
+            self.matvec(&p("attn_v.weight"), "xn", "v", self.kv_dim, self.dim)?;
+
+            // Per-head Q/K RMSNorm (Qwen3) directly on the device.
+            for (weight, vec) in [("attn_q_norm", "q"), ("attn_k_norm", "k")] {
+                let key = p(weight);
+                if self.weights.contains_key(&key) {
+                    let w = self.w(&key);
+                    let n = if vec == "q" { self.q_dim } else { self.kv_dim };
+                    self.backend
+                        .rms_norm_f32(self.buf(vec), w, self.buf(vec), n, eps)?;
+                }
+            }
+
+            if half_split {
+                self.backend.rope_half_split_f32(
+                    self.buf("q"),
+                    pos,
+                    self.head_dim,
+                    self.cfg.num_heads,
+                    theta,
+                )?;
+                self.backend.rope_half_split_f32(
+                    self.buf("k"),
+                    pos,
+                    self.head_dim,
+                    self.cfg.num_kv_heads,
+                    theta,
+                )?;
+            } else {
+                bail!("GPU inference currently supports Qwen-style RoPE only");
+            }
+
+            // Append K/V to the device KV cache at this token's slot.
+            for (vec, cache) in [("k", 0usize), ("v", 1usize)] {
+                let mut bytes = vec![0u8; self.kv_dim * 4];
+                self.backend.copy_d2h(self.buf(vec), &mut bytes)?;
+                let (kc, vc) = &self.kv[layer];
+                let target = if cache == 0 { kc } else { vc };
+                self.backend
+                    .copy_h2d_offset(&bytes, target, pos * self.kv_dim * 4)?;
+            }
+
+            let (kc, vc) = &self.kv[layer];
+            self.backend.paged_attention_f32(
+                self.buf("q"),
+                kc,
+                vc,
+                &self.table,
+                self.buf("attn"),
+                1,
+                self.kv_dim,
+                self.head_dim,
+                self.cfg.num_heads,
+                self.cfg.num_kv_heads,
+                pos,
+            )?;
+
+            self.matvec(
+                &p("attn_output.weight"),
+                "attn",
+                "proj",
+                self.dim,
+                self.q_dim,
+            )?;
+            self.residual(&cur, "proj", &next, self.dim)?;
+            std::mem::swap(&mut cur, &mut next);
+
+            self.norm(self.w(&p("ffn_norm.weight")), &cur, "xn", self.dim, eps)?;
+            self.matvec(
+                &p("ffn_gate.weight"),
+                "xn",
+                "gate",
+                self.intermediate,
+                self.dim,
+            )?;
+            self.matvec(&p("ffn_up.weight"), "xn", "up", self.intermediate, self.dim)?;
+            self.backend.silu_mul_f32(
+                self.buf("gate"),
+                self.buf("up"),
+                self.buf("hidden"),
+                self.intermediate,
+            )?;
+            self.matvec(
+                &p("ffn_down.weight"),
+                "hidden",
+                "proj",
+                self.dim,
+                self.intermediate,
+            )?;
+            self.residual(&cur, "proj", &next, self.dim)?;
+            std::mem::swap(&mut cur, &mut next);
+        }
+
+        self.norm(self.w("final_norm"), &cur, "xn", self.dim, eps)?;
+        self.backend.matvec_f16_f32(
+            self.w("output"),
+            self.buf("xn"),
+            self.buf("logits"),
+            self.vocab,
+            self.dim,
+        )?;
+        let mut logits = vec![0u8; self.vocab * 4];
+        self.backend.copy_d2h(self.buf("logits"), &mut logits)?;
+        Ok(logits
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect())
+    }
+
+    /// Greedy generation from a prompt, returning generated token ids.
+    pub fn generate_greedy(&mut self, prompt: &[u32], max_new: usize) -> Result<Vec<u32>> {
+        ensure!(!prompt.is_empty(), "empty prompt");
+        let argmax = |logits: &[f32]| -> u32 {
+            logits
+                .iter()
+                .enumerate()
+                .max_by(|a, b| a.1.partial_cmp(b.1).unwrap())
+                .map(|(i, _)| i as u32)
+                .unwrap_or(0)
+        };
+        // Consume the prompt; the logits after its last token yield token 1.
+        let mut next = 0u32;
+        for (pos, &token) in prompt.iter().enumerate() {
+            next = argmax(&self.forward(token, pos)?);
+        }
+        let mut out = Vec::with_capacity(max_new);
+        out.push(next);
+        for i in 1..max_new {
+            next = argmax(&self.forward(next, prompt.len() + i - 1)?);
+            out.push(next);
+        }
+        Ok(out)
+    }
+
+    /// Keep the model borrow alive for callers that need the tokenizer.
+    pub fn model(&self) -> &'a Model {
+        self.model
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn f16_roundtrip_preserves_typical_weights() {
+        for v in [0.0f32, 1.0, -1.0, 0.5, -0.125, 3.5, 1024.0] {
+            let bytes = f16_bytes(&[v]);
+            let h = u16::from_le_bytes([bytes[0], bytes[1]]);
+            let back = f16_to_f32(h);
+            assert!(
+                (back - v).abs() <= f32::EPSILON.max(v.abs() * 1e-3),
+                "{} -> {}",
+                v,
+                back
+            );
+        }
+    }
+}

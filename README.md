@@ -9,7 +9,7 @@ e.g. LLM **prefill → GPU cluster**, **decode/token-gen → edge NPU** — with
 | Layer | Tech |
 |---|---|
 | Orchestration / control plane | **Rust** (`crates/`) — device mesh, scheduler, memory-bandwidth QoS |
-| Hot-path DMA / PCIe / kernels | **C++17** (`cxx/`, `include/`) — pinned buffers, zero-copy rings, shim callable via FFI |
+| Hot-path DMA / PCIe / kernels | **CUDA 12.9** (`cxx/cuda/`) + **C++17** (`cxx/`, `include/`) — native cubins for every NVIDIA GPU, zero-copy rings, FFI shim |
 | Kernel memory mgmt | `novium-virt-kernel` — huge-pages, NUMA pinning, IOMMU/DMA-buf abstraction (Linux `hugetlbfs`/`dma-buf`, Windows locked-pages fallback) |
 | DMA transfers | `novium-virt-dma` + `cxx/nve_dma.cc` — async descriptor rings, bandwidth governor |
 | Fabric / scale-out | `novium-virt-rdma` — RDMA verbs abstraction w/ TCP fallback so it runs everywhere today, verbs on IB/RoCE hosts |
@@ -24,6 +24,8 @@ Novium Virtualization engine/
   include/novium_virt.h       # stable C ABI shared by C++/Rust/Python
   cxx/nve_dma.cc              # C++ DMA ring + bandwidth shaper (FFI)
   cxx/nve_kvcache.cc          # C++ KV-cache block pool FFI shim
+  cxx/cuda/fused_kernels.cu  # fused inference kernels (all NVIDIA architectures)
+  cxx/cuda/Makefile           # CUDA 12.9 multi-arch fatbin build
   cxx/CMakeLists.txt
   crates/novium-virt-core/    # DeviceMesh, MemoryFabric (bandwidth QoS), Workload IR
   crates/novium-virt-dma/     # DMA engine (safe Rust over C++ ring)
@@ -31,7 +33,7 @@ Novium Virtualization engine/
   crates/novium-virt-kernel/  # kernel mem mgmt + PCIe driver abstraction
   crates/novium-virt-kvcache/ # paged KV-cache: CoW sharing, prefix cache, Q8_0 mode
   crates/novium-virt-kernels/ # AVX2/AVX-512 quant GEMM, FlashAttention, fused norm/RoPE/SiLU
-  crates/novium-virt-gpu/     # CUDA/ROCm/Metal/oneAPI backend registry
+  crates/novium-virt-gpu/     # NVIDIA CUDA backend (sole accelerator) + CPU host fallback
   crates/novium-virt-execution/ # layer partitioning + CPU tensor-parallel shards
   crates/novium-virt-llm/     # GGUF loader, BPE tokenizer, transformer, batching, tiering
   crates/novium-virt-serve/   # HTTP chat/completions API + SSE streaming
@@ -305,18 +307,23 @@ cargo run -p novium-nano-host -- model.gguf 32
 
 ### iGPU support
 
-- `Arch::IntegratedGpu` plus `DeviceSpec::integrated()` model AMD APU / Intel
-  Iris / Apple M-class shared-memory devices; CUDA/ROCm/oneAPI backends prefer
-  managed/SVM allocations for them, and `nve mesh` labels detected iGPUs.
+- `Arch::IntegratedGpu` plus `DeviceSpec::integrated()` model shared-memory
+  devices; the CUDA backend prefers `cuMemAllocManaged` unified memory for
+  them, and `nve mesh` labels detected iGPUs.
   MLA metadata (`attention.*_lora_rank`, `qk_*_head_dim`, `nve.attention_pattern`)
   is parsed into `ModelConfig`; automatic MLA layer dispatch still requires
   model-specific GGUF tensor naming in the loader.
 
 ### Device kernels and distributed inference
 
-- CUDA backends now load embedded PTX kernels for RMSNorm, RoPE and SiLU-mul at
-  runtime (no `nvcc` required), with a correct host fallback if JIT/launch fails;
-  ROCm/Metal/oneAPI/ASIC backends use host fallbacks instead of silent no-ops.
+- NVIDIA CUDA is the only accelerator path. `GpuInferenceEngine` runs the whole
+  dense GGUF transformer — RMSNorm, QKV projections, per-head Q/K norm, RoPE,
+  paged KV cache, attention, SwiGLU, residual adds and the output head — on the
+  device; f16 weights are uploaded once and every op stays resident in VRAM.
+  The default build needs no toolkit: seven embedded `sm_50` PTX kernels are
+  JIT-ed by the driver and run on every NVIDIA GPU (Maxwell through Blackwell).
+  `nve generate --gpu-inference` selects the full device path; the CPU engine
+  remains as a verified fallback.
 - Tensor-parallel matmul runs collectives *inside* the graph: with `NVE_PEERS`
   and `NVE_RANK`, column shards are all-reduced and row shards all-gathered
   across nodes via `ClusterSession` / `ClusterConfig`.
@@ -339,19 +346,15 @@ cargo run -p novium-nano-host -- model.gguf 32
   `NVE_RDMA_ENDPOINT`) and NCCL-style collectives (`all_reduce`, `all_gather`,
   `broadcast`, `reduce_scatter`, `barrier`) for multi-node groups.
 
-All identified gaps are now implemented: CUDA PTX fused kernels and a
-GPU-resident paged-attention kernel (opt in with `--gpu-attention`), ROCm HIP
-kernels compiled via hiprtc, oneAPI kernels compiled via OpenCL CL source, and
-Metal MSL kernels compiled through the Objective-C runtime. Every native path
-falls back to verified host math on any failure. Cross-node layer pipelines and
-a portable paged-attention kernel are also included. Hardware validation on
-ROCm/Metal/oneAPI devices is still recommended; the test suite covers the
-fallbacks and kernel-source/marshalling invariants on machines without GPUs.
-
-CPU kernel tuning is now covered by `nve bench` and `docs/BENCHMARK.md`;
-real-model validation is covered by `nve feature-check` (33 checks) and the
-llama.cpp reference dumps under `llama-ref/` (gitignored). Still out of scope:
-GPU/NPU kernel tuning and hardware validation on ROCm/Metal/oneAPI devices.
+All accelerator work is NVIDIA CUDA: fused PTX kernels, a GPU-resident
+paged-attention kernel (`--gpu-attention`), and the full-device inference engine
+(`--gpu-inference`). Native cubins for every CUDA 12.9 architecture are built
+by `make -C cxx/cuda`; the driver selects the right one at runtime and falls back
+to embedded `sm_50` PTX. CPU kernel tuning is covered by `nve bench` and
+`docs/BENCHMARK.md`; real-model validation uses `nve feature-check` (33 checks)
+and the llama.cpp reference dumps under `llama-ref/` (gitignored). Still out of
+scope: GPU kernel tuning and hardware validation for the new full-device path
+(the sandbox driver blocks `cuInit`, so only compile/PTX/CPU checks ran here).
 
 ## The "no rewrite" contract
 
