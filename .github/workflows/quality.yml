@@ -53,6 +53,10 @@ jobs:
   build-all-features:
     name: Build (all features)
     runs-on: ubuntu-latest
+    env:
+      # PyO3 0.22's max supported interpreter is 3.13; runners with 3.14 need
+      # the stable-ABI forward-compatibility override for the `python` feature.
+      PYO3_USE_ABI3_FORWARD_COMPATIBILITY: "1"
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable

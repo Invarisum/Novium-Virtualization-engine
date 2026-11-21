@@ -14,6 +14,16 @@ use crate::load_engine;
 
 type CheckFn = Box<dyn Fn() -> Result<String> + 'static>;
 
+/// Token id with the highest logit, or 0 for an empty logit vector.
+fn argmax_id(logits: &[f32]) -> u32 {
+    logits
+        .iter()
+        .enumerate()
+        .max_by(|a, b| a.1.total_cmp(b.1))
+        .map(|(i, _)| i as u32)
+        .unwrap_or(0)
+}
+
 fn cos(a: &[f32], b: &[f32]) -> f64 {
     let dot: f64 = a
         .iter()
@@ -410,20 +420,10 @@ pub fn run(model: &str, prompt: &str, filter: &str) -> Result<()> {
             let ids = seq.tokenizer.encode(&prompt);
             let h = seq.prefill(&ids)?;
             let l = seq.logits(&h);
-            let t0 = l
-                .iter()
-                .enumerate()
-                .max_by(|a, b| a.1.total_cmp(b.1))
-                .unwrap()
-                .0 as u32;
+            let t0 = argmax_id(&l);
             let h1 = seq.forward_transformer(t0, ids.len(), seq.req_id)?;
             let l1 = seq.logits(&h1);
-            let t1 = l1
-                .iter()
-                .enumerate()
-                .max_by(|a, b| a.1.total_cmp(b.1))
-                .unwrap()
-                .0 as u32;
+            let t1 = argmax_id(&l1);
 
             let mut bat = load_engine(&model, false, 2048, None)?;
             bat.params.temperature = 0.0;
@@ -572,8 +572,16 @@ pub fn run(model: &str, prompt: &str, filter: &str) -> Result<()> {
             let mut fabric = ContextFabric::new(65536, 64).with_blocks_per_layer(8);
             let root = fabric.create("prefix", 4, 0x1234)?;
             let forked = fabric.fork("prefix", "branch")?;
-            assert_eq!(fabric.get("prefix").unwrap().id, root);
-            assert_eq!(fabric.get("branch").unwrap().id, forked);
+            let prefix_id = fabric
+                .get("prefix")
+                .ok_or_else(|| anyhow!("missing prefix"))?
+                .id;
+            let branch_id = fabric
+                .get("branch")
+                .ok_or_else(|| anyhow!("missing branch"))?
+                .id;
+            assert_eq!(prefix_id, root);
+            assert_eq!(branch_id, forked);
             assert_ne!(forked, root, "fork must be a distinct context id");
             let stats = fabric.stats();
             assert!(stats.contexts >= 2);
@@ -888,7 +896,9 @@ pub fn run(model: &str, prompt: &str, filter: &str) -> Result<()> {
                 let rel = release.clone();
                 blockers.push(move || {
                     st.fetch_add(1, Ordering::SeqCst);
-                    let _ = rel.lock().unwrap().recv();
+                    if let Ok(guard) = rel.lock() {
+                        let _ = guard.recv();
+                    }
                 });
             }
             let bb = submit(1, blockers);
@@ -898,25 +908,36 @@ pub fn run(model: &str, prompt: &str, filter: &str) -> Result<()> {
             let mut normal = Vec::new();
             for i in 0..6 {
                 let o = order.clone();
-                normal.push(move || o.lock().unwrap().push(format!("n{i}")));
+                normal.push(move || {
+                    if let Ok(mut guard) = o.lock() {
+                        guard.push(format!("n{i}"));
+                    }
+                });
             }
             let nb = submit(0, normal);
             let mut urgent = Vec::new();
             for i in 0..6 {
                 let o = order.clone();
-                urgent.push(move || o.lock().unwrap().push(format!("u{i}")));
+                urgent.push(move || {
+                    if let Ok(mut guard) = o.lock() {
+                        guard.push(format!("u{i}"));
+                    }
+                });
             }
             let ub = submit(1, urgent);
             for _ in 0..3 {
-                release_tx.send(()).unwrap();
+                let _ = release_tx.send(());
             }
             bb.wait();
             ub.wait();
             nb.wait();
-            let seq = order.lock().unwrap().clone();
+            let seq = order.lock().map(|g| g.clone()).unwrap_or_default();
             assert_eq!(seq.len(), 12);
-            let first_urgent = seq.iter().position(|x| x.starts_with('u')).unwrap();
-            let last_normal = seq.iter().rposition(|x| x.starts_with('n')).unwrap();
+            let first_urgent = seq
+                .iter()
+                .position(|x| x.starts_with('u'))
+                .unwrap_or(usize::MAX);
+            let last_normal = seq.iter().rposition(|x| x.starts_with('n')).unwrap_or(0);
             assert!(
                 first_urgent < last_normal,
                 "urgent jobs should pre-empt normal: {seq:?}"
@@ -949,7 +970,10 @@ pub fn run(model: &str, prompt: &str, filter: &str) -> Result<()> {
 
             let mut fabric = ContextFabric::new(32, 8).with_blocks_per_layer(2);
             fabric.create("src", 1, 0xabcd)?;
-            let req = fabric.get("src").unwrap().owner_req_id;
+            let req = fabric
+                .get("src")
+                .ok_or_else(|| anyhow!("missing src"))?
+                .owner_req_id;
             fabric
                 .store_mut()
                 .get_block_mut(req, 0, 0)

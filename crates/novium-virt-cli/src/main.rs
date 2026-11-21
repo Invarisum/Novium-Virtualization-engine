@@ -275,16 +275,16 @@ async fn main() -> Result<()> {
                 .iter()
                 .enumerate()
                 .max_by(|a, b| a.1.total_cmp(b.1))
-                .unwrap()
-                .0 as u32;
+                .map(|(i, _)| i as u32)
+                .unwrap_or(0);
             let h1 = engine.forward_transformer(t0, ids.len(), engine.req_id)?;
             let l1 = engine.logits(&h1);
             let t1 = l1
                 .iter()
                 .enumerate()
                 .max_by(|a, b| a.1.total_cmp(b.1))
-                .unwrap()
-                .0 as u32;
+                .map(|(i, _)| i as u32)
+                .unwrap_or(0);
             println!("sequential t0={} t1={}", t0, t1);
 
             let mut eng2 = load_engine(&model_path, false, 2048, None)?;
@@ -304,7 +304,7 @@ async fn main() -> Result<()> {
             let w = engine
                 .model
                 .tensor_f32("blk.0.attn_q.weight")
-                .unwrap()
+                .ok_or_else(|| anyhow!("missing blk.0.attn_q.weight"))?
                 .into_owned();
             let xv = vec![0.5f32; 1024];
             let a = novium_virt_llm::graph::attention::matvec(&xv, &w, 1024, 2048);
@@ -411,7 +411,7 @@ async fn main() -> Result<()> {
             let xn = novium_virt_llm::graph::rms_norm(&e, &norm, cfg.rms_norm_eps);
             let w = model
                 .tensor_f32(&format!("blk.{}.attn_q.weight", layer))
-                .expect("q weight")
+                .ok_or_else(|| anyhow!("missing q weight for layer {layer}"))?
                 .into_owned();
             let out_dim = cfg.num_heads * cfg.head_dim;
             let q = novium_virt_llm::graph::attention::matvec(&xn, &w, dim, out_dim);
