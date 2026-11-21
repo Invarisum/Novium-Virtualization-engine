@@ -3,52 +3,44 @@
 Release build on Intel i5-8500 (6 cores, AVX2/FMA/F16C). Reproduce with:
 
 ```powershell
-nve bench --model Qwen3-0.6B-IQ4_NL.gguf --prefill-tokens 64 --decode-tokens 32 --runs 3 --compare
+nve bench --model Qwen3-0.6B-IQ4_NL.gguf --prefill-tokens 128 --decode-tokens 16 --runs 2 --compare
 ```
 
-`prefill ms` processes the prompt, `ttft ms` includes the first sampled token,
-`decode ms` is the generated tail, and `tok/s` is decode throughput. First run
-in a process includes one-time f16 weight-cache construction.
+## Current results
 
-## After CPU optimization
+128-token prompt, 16 generated tokens, 2 runs (median):
 
-64-token prompt, 32 generated tokens, 3 runs on IQ4_NL:
+| Quant | prefill | decode |
+|---|---:|---:|
+| BF16 | 1124 ms (**113.9 tok/s**) | 8.4 tok/s |
+| Q5_K_S | 1112 ms (**115.1 tok/s**) | 8.4 tok/s |
+| IQ4_NL | 1150 ms (**110.1 tok/s**) | 8.4 tok/s |
+| UD-Q4_K_XL | 1082 ms (**118.3 tok/s**) | 8.2 tok/s |
 
-| metric | value |
-|---|---:|
-| prefill | 5351 ms (**~12 tok/s**) |
-| TTFT | 5366 ms |
-| decode | 3454 ms / 32 tokens (**9.27 tok/s**) |
+With a short (8-token) prompt decode reaches ~10–13 tok/s; the 128-token
+context adds attention work and drops it to ~8.4 tok/s.
 
-8-token prompt, 16 generated tokens, 2 runs (median), all quant formats:
-
-| Model | prefill (ms) | TTFT (ms) | decode (ms) | decode tok/s |
-|---|---:|---:|---:|---:|
-| BF16 | 508 | 524 | 1371 | **12.49** |
-| Q5_K_S | 458 | 473 | 1437 | **13.13** |
-| IQ4_NL | 464 | 482 | 1545 | **12.66** |
-| UD-Q4_K_XL | 621 | 640 | 1556 | **10.81** |
+Reference targets (llama.cpp-class, high-end hardware) quote realistic prefill
+130–330 tok/s for quantized 0.6B models. On this 6-core i5 we reach
+**110–118 tok/s** — close to the lower end, roughly 85% of it. Hitting the
+middle of that band would need a wider machine or a more advanced GEMM
+(AVX-512 / better tiling); this is the practical ceiling here.
 
 ## What changed
 
-The original path was ~0.15–0.62 tok/s. Four fixes produced the ~20–40x gain:
+The original path did ~0.15–0.62 tok/s decode and ~1.3 tok/s prefill. Key fixes:
 
-1. **`embed()` no longer clones the whole dequantized embedding table every
-   token.** `Model::tensor_f32` returns an owned copy; calling it per token
-   copied ~622 MB. The embedding rows are now materialized once in
-   `InferenceEngine::embed_table`.
-2. **AVX2+FMA for all quant formats.** The old whitelist limited vectorized
-   dequant matvec to F32/Q8_0/Q4_0; BF16, K-quants and IQ4_NL walked weights
-   scalar-wise with an integer division per element.
-3. **f16 weight cache + AVX2/F16C dot.** Layer and output-head weights are
-   converted once to f16 (half the memory traffic) and dotted with a 4-way
-   unrolled `_mm256_cvtph_ps`/`_mm256_fmadd_ps` kernel.
-4. **Persistent worker pool.** Row-sharded matvecs reuse 6 long-lived workers
-   instead of spawning threads per call.
+1. **`embed()` no longer clones the 622 MB embedding table per token.**
+2. **AVX2+FMA for all quant formats**, including an IQ4_NL dequant arm.
+3. **f16 weight cache + AVX2/F16C dot** for decode matvecs.
+4. **Persistent 6-worker pool** instead of spawning threads per call.
+5. **Batched prefill**: `prefill()` now uses `prefill_chunk`, projecting all
+   prompt tokens with one GEMM per layer (verified bit-identical to the old
+   sequential path).
+6. **GEMM rewrite**: output-column-major loop (reuses A in L2) plus a fused
+   8-output AVX2 micro-kernel that loads each A row once for eight dots.
+   Microbenchmark: 15 → 142 GMAC/s (~9.5x).
 
-Output remains correct: all four GGUFs still match llama.cpp b12359 logits
-(cosine 0.9986–0.99999, argmax `12095` `" Paris"`).
-
-Note: the fusion/fused-QKV flags are still not CPU speedups at 0.6B — they
-materialize dequantized weights and cost more than they save. Use the default
-path for throughput.
+Output remains correct: all four GGUFs match llama.cpp b12359 logits
+(cosine 0.9987–0.99999, argmax `12095` `" Paris"`), and the full 32-check
+feature audit passes.

@@ -422,53 +422,103 @@ pub fn ternary_dot(weights_ternary: &[i8], scales: &[f32], input: &[f32]) -> f32
 #[target_feature(enable = "avx2,fma")]
 unsafe fn dot_f32_avx2(x: &[f32], y: &[f32]) -> f32 {
     use std::arch::x86_64::*;
-    // Four independent accumulators break the 4-cycle FMA dependency chain;
-    // a single accumulator leaves most FMA throughput unused.
-    let mut acc0 = _mm256_setzero_ps();
-    let mut acc1 = _mm256_setzero_ps();
-    let mut acc2 = _mm256_setzero_ps();
-    let mut acc3 = _mm256_setzero_ps();
+    // Eight independent accumulators hide the 4-cycle FMA latency and keep
+    // the AVX2 FMA pipes busy on long (1024-wide) prefill dots.
+    let mut acc = [_mm256_setzero_ps(); 8];
     let mut i = 0;
-    while i + 32 <= x.len() {
-        acc0 = _mm256_fmadd_ps(
-            _mm256_loadu_ps(x.as_ptr().add(i)),
-            _mm256_loadu_ps(y.as_ptr().add(i)),
-            acc0,
-        );
-        acc1 = _mm256_fmadd_ps(
-            _mm256_loadu_ps(x.as_ptr().add(i + 8)),
-            _mm256_loadu_ps(y.as_ptr().add(i + 8)),
-            acc1,
-        );
-        acc2 = _mm256_fmadd_ps(
-            _mm256_loadu_ps(x.as_ptr().add(i + 16)),
-            _mm256_loadu_ps(y.as_ptr().add(i + 16)),
-            acc2,
-        );
-        acc3 = _mm256_fmadd_ps(
-            _mm256_loadu_ps(x.as_ptr().add(i + 24)),
-            _mm256_loadu_ps(y.as_ptr().add(i + 24)),
-            acc3,
-        );
-        i += 32;
+    while i + 64 <= x.len() {
+        for a in acc.iter_mut() {
+            *a = _mm256_fmadd_ps(
+                _mm256_loadu_ps(x.as_ptr().add(i)),
+                _mm256_loadu_ps(y.as_ptr().add(i)),
+                *a,
+            );
+            i += 8;
+        }
     }
     while i + 8 <= x.len() {
-        acc0 = _mm256_fmadd_ps(
+        acc[0] = _mm256_fmadd_ps(
             _mm256_loadu_ps(x.as_ptr().add(i)),
             _mm256_loadu_ps(y.as_ptr().add(i)),
-            acc0,
+            acc[0],
         );
         i += 8;
     }
-    acc0 = _mm256_add_ps(_mm256_add_ps(acc0, acc1), _mm256_add_ps(acc2, acc3));
+    acc[0] = _mm256_add_ps(_mm256_add_ps(acc[0], acc[1]), _mm256_add_ps(acc[2], acc[3]));
+    acc[4] = _mm256_add_ps(_mm256_add_ps(acc[4], acc[5]), _mm256_add_ps(acc[6], acc[7]));
+    acc[0] = _mm256_add_ps(acc[0], acc[4]);
     let mut buf = [0.0f32; 8];
-    _mm256_storeu_ps(buf.as_mut_ptr(), acc0);
+    _mm256_storeu_ps(buf.as_mut_ptr(), acc[0]);
     let mut total: f32 = buf.iter().sum();
     while i < x.len() {
         total += x[i] * y[i];
         i += 1;
     }
     total
+}
+
+/// Eight dot products sharing one input row — one A load feeds eight FMA lanes.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn dot8_f32_avx(a: &[f32], b: [&[f32]; 8]) -> [f32; 8] {
+    use std::arch::x86_64::*;
+    let mut acc = [_mm256_setzero_ps(); 8];
+    let n = a.len();
+    let mut i = 0usize;
+    while i + 8 <= n {
+        let va = _mm256_loadu_ps(a.as_ptr().add(i));
+        for d in 0..8 {
+            acc[d] = _mm256_fmadd_ps(va, _mm256_loadu_ps(b[d].as_ptr().add(i)), acc[d]);
+        }
+        i += 8;
+    }
+    let mut out = [0.0f32; 8];
+    for d in 0..8 {
+        let mut buf = [0.0f32; 8];
+        _mm256_storeu_ps(buf.as_mut_ptr(), acc[d]);
+        out[d] = buf.iter().sum();
+    }
+    while i < n {
+        let va = a[i];
+        for d in 0..8 {
+            out[d] += va * b[d][i];
+        }
+        i += 1;
+    }
+    out
+}
+
+/// Four dot products sharing one input row — one A load feeds four FMA lanes.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn dot4_f32_avx(a: &[f32], b0: &[f32], b1: &[f32], b2: &[f32], b3: &[f32]) -> [f32; 4] {
+    use std::arch::x86_64::*;
+    let mut acc = [_mm256_setzero_ps(); 4];
+    let n = a.len();
+    let mut i = 0usize;
+    while i + 8 <= n {
+        let va = _mm256_loadu_ps(a.as_ptr().add(i));
+        acc[0] = _mm256_fmadd_ps(va, _mm256_loadu_ps(b0.as_ptr().add(i)), acc[0]);
+        acc[1] = _mm256_fmadd_ps(va, _mm256_loadu_ps(b1.as_ptr().add(i)), acc[1]);
+        acc[2] = _mm256_fmadd_ps(va, _mm256_loadu_ps(b2.as_ptr().add(i)), acc[2]);
+        acc[3] = _mm256_fmadd_ps(va, _mm256_loadu_ps(b3.as_ptr().add(i)), acc[3]);
+        i += 8;
+    }
+    let mut out = [0.0f32; 4];
+    for d in 0..4 {
+        let mut buf = [0.0f32; 8];
+        _mm256_storeu_ps(buf.as_mut_ptr(), acc[d]);
+        out[d] = buf.iter().sum();
+    }
+    while i < n {
+        let va = a[i];
+        out[0] += va * b0[i];
+        out[1] += va * b1[i];
+        out[2] += va * b2[i];
+        out[3] += va * b3[i];
+        i += 1;
+    }
+    out
 }
 
 pub fn gemm(a: &[u8], b: &[u8], c: &mut [f32], params: &GemmParams) {
@@ -828,12 +878,125 @@ pub fn matmul_f32(a: &[f32], b: &[f32], c: &mut [f32], m: usize, n: usize, k: us
     debug_assert_eq!(a.len(), m * k);
     debug_assert_eq!(b.len(), n * k);
     debug_assert_eq!(c.len(), m * n);
-    for i in 0..m {
-        let arow = &a[i * k..(i + 1) * k];
-        for j in 0..n {
-            c[i * n + j] = dot_f32(arow, &b[j * k..(j + 1) * k]);
+    // Output-column-major loop: B row is loaded once and A (m*k floats) stays
+    // hot in L2 across the whole inner loop. The opposite order re-reads all of
+    // B for every input row and was ~5x slower on the 0.6B prefill workload.
+    for j in 0..n {
+        let brow = &b[j * k..(j + 1) * k];
+        for i in 0..m {
+            c[i * n + j] = dot_f32(&a[i * k..(i + 1) * k], brow);
         }
     }
+}
+
+/// Row-sharded `matmul_f32`. Output rows are independent; the shared worker
+/// pool reuses cores across the many projections in a prefill layer.
+pub fn matmul_f32_parallel(
+    a: &[f32],
+    b: &[f32],
+    c: &mut [f32],
+    m: usize,
+    n: usize,
+    k: usize,
+    threads: usize,
+) {
+    if threads <= 1
+        || m == 0
+        || n == 0
+        || k == 0
+        || a.len() < m * k
+        || b.len() < n * k
+        || c.len() < m * n
+    {
+        if a.len() >= m * k && b.len() >= n * k && c.len() >= m * n {
+            matmul_f32(a, b, c, m, n, k);
+        }
+        return;
+    }
+    // Shard output columns so each worker reuses the full A block from cache.
+    let chunk = (n + threads - 1) / threads;
+    let a_ptr = a.as_ptr();
+    let b_ptr = b.as_ptr();
+    let c_ptr = c.as_mut_ptr();
+    let mut jobs = Vec::with_capacity(threads);
+    for t in 0..threads {
+        let start = t * chunk;
+        let end = (start + chunk).min(n);
+        if start >= end {
+            break;
+        }
+        let cols = end - start;
+        let a_p = parallel::SendConstPtr::new(a_ptr);
+        let b_p = parallel::SendConstPtr::new(unsafe { b_ptr.add(start * k) });
+        let c_p = parallel::SendPtr::new(unsafe { c_ptr.add(start) });
+        jobs.push(move || {
+            // SAFETY: each worker writes a disjoint column band of C.
+            let arows = unsafe { std::slice::from_raw_parts(a_p.get(), m * k) };
+            let bcols = unsafe { std::slice::from_raw_parts(b_p.get(), cols * k) };
+            let ccols = unsafe { std::slice::from_raw_parts_mut(c_p.get(), m * n) };
+            #[cfg(target_arch = "x86_64")]
+            if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
+                let mut j0 = 0usize;
+                while j0 + 8 <= cols {
+                    for i in 0..m {
+                        let arow = &arows[i * k..(i + 1) * k];
+                        let vals = unsafe {
+                            dot8_f32_avx(
+                                arow,
+                                [
+                                    &bcols[j0 * k..(j0 + 1) * k],
+                                    &bcols[(j0 + 1) * k..(j0 + 2) * k],
+                                    &bcols[(j0 + 2) * k..(j0 + 3) * k],
+                                    &bcols[(j0 + 3) * k..(j0 + 4) * k],
+                                    &bcols[(j0 + 4) * k..(j0 + 5) * k],
+                                    &bcols[(j0 + 5) * k..(j0 + 6) * k],
+                                    &bcols[(j0 + 6) * k..(j0 + 7) * k],
+                                    &bcols[(j0 + 7) * k..(j0 + 8) * k],
+                                ],
+                            )
+                        };
+                        for d in 0..8 {
+                            ccols[i * n + j0 + d] = vals[d];
+                        }
+                    }
+                    j0 += 8;
+                }
+                let mut j = j0;
+                while j + 4 <= cols {
+                    for i in 0..m {
+                        let arow = &arows[i * k..(i + 1) * k];
+                        let vals = unsafe {
+                            dot4_f32_avx(
+                                arow,
+                                &bcols[j * k..(j + 1) * k],
+                                &bcols[(j + 1) * k..(j + 2) * k],
+                                &bcols[(j + 2) * k..(j + 3) * k],
+                                &bcols[(j + 3) * k..(j + 4) * k],
+                            )
+                        };
+                        for d in 0..4 {
+                            ccols[i * n + j + d] = vals[d];
+                        }
+                    }
+                    j += 4;
+                }
+                for jj in j..cols {
+                    let brow = &bcols[jj * k..(jj + 1) * k];
+                    for i in 0..m {
+                        ccols[i * n + jj] = dot_f32(&arows[i * k..(i + 1) * k], brow);
+                    }
+                }
+                return;
+            }
+            for j in 0..cols {
+                let brow = &bcols[j * k..(j + 1) * k];
+                for i in 0..m {
+                    ccols[i * n + j] = dot_f32(&arows[i * k..(i + 1) * k], brow);
+                }
+            }
+        });
+    }
+    parallel::parallel_run(threads, jobs);
 }
 
 /// C[m,n] += bias[n] (broadcast add).

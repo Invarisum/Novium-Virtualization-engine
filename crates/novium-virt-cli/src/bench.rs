@@ -221,6 +221,22 @@ pub fn run(
             "micro: 200 f16 matvecs in {ms:.1}ms = {:.2} GMAC/s",
             macs / ms / 1e6
         );
+
+        let (m, n, k) = (256usize, 3072usize, 1024usize);
+        let a: Vec<f32> = (0..m * k).map(|i| (i % 17) as f32 * 0.01).collect();
+        let b: Vec<f32> = (0..n * k).map(|i| ((i % 13) as f32 - 6.0) * 0.01).collect();
+        let mut c = vec![0.0f32; m * n];
+        let t = Instant::now();
+        for _ in 0..20 {
+            novium_virt_kernels::matmul_f32_parallel(&a, &b, &mut c, m, n, k, 6);
+            std::hint::black_box(&c);
+        }
+        let ms = t.elapsed().as_secs_f64() * 1000.0;
+        let macs = m as f64 * n as f64 * k as f64 * 20.0;
+        println!(
+            "micro: 20 GEMMs(256x3072x1024) in {ms:.1}ms = {:.2} GMAC/s",
+            macs / ms / 1e6
+        );
         return Ok(());
     }
 

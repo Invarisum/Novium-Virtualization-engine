@@ -1329,7 +1329,9 @@ impl InferenceEngine {
             return Ok(vec![0.0; self.model.config().embedding_dim]);
         }
         let req_id = self.req_id;
-        self.prefill_tokens(tokens, 0, req_id)
+        // The batched chunk path projects every prompt token with one GEMM
+        // per layer instead of one matvec per token — the main prefill lever.
+        self.prefill_chunk(tokens, 0, req_id)
     }
 
     pub fn logprobs_for(&mut self, hidden: &[f32], top: usize) -> Vec<(u32, f32, f32)> {

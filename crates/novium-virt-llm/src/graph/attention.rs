@@ -190,17 +190,13 @@ pub fn linear_batch(
         y.fill(0.0);
         return;
     }
-    for b in 0..batch {
-        let xrow = &x[b * in_dim..(b + 1) * in_dim];
-        for i in 0..out_dim {
-            let row = &w[i * in_dim..(i + 1) * in_dim];
-            let mut acc = 0.0f32;
-            for (j, &xv) in xrow.iter().enumerate() {
-                acc += xv * row[j];
-            }
-            y[b * out_dim + i] = acc;
-        }
-    }
+    // matmul_f32 uses the AVX2+FMA dot kernel; shard output rows over the
+    // worker pool so prefill projections scale with core count.
+    let threads = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+        .min(8);
+    novium_virt_kernels::matmul_f32_parallel(x, w, y, batch, out_dim, in_dim, threads);
 }
 
 /// Batched requests processed through attention (single-request loops, shared KV pool).
