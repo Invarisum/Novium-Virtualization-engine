@@ -19,7 +19,7 @@ and the Apache-2.0 license. Crates fall into layers:
 | `novium-virt-dma` | Async DMA descriptor rings and bandwidth governor (safe Rust over the C++ shim) |
 | `novium-virt-rdma` | RDMA verbs abstraction with TCP fallback; NCCL-style collectives |
 | `novium-virt-kvcache` | Paged attention block pool, copy-on-write sharing, per-layer block tables, zero-copy migration |
-| `novium-virt-gpu` | NVIDIA CUDA backend (sole accelerator) with CPU host fallback |
+| `novium-virt-gpu` | CUDA / ROCm / Metal / oneAPI / ASIC backend registry with host fallbacks |
 | `novium-virt-execution` | Layer partitioning and CPU tensor-parallel shards |
 | `novium-virt-kernels` | AVX2/AVX-512 quant GEMM, FlashAttention, fused norm/RoPE/SiLU, async priority CPU scheduler |
 | `novium-virt-compress` | Compressed weight store |
@@ -198,7 +198,7 @@ structural experiments are in `docs/BENCHMARK.md`.
   max tokens, and batch size; read/write timeouts; typed error envelopes that
   never leak internal paths or stack traces.
 - **Native boundary:** all `cxx/` FFI and device backends are wrapped in safe
-  Rust; the CUDA backend has a verified host fallback so a failed JIT or launch
+  Rust; every backend has a verified host fallback so a failed JIT or launch
   never silently produces wrong results. `GpuInferenceEngine` is stricter: it
   reports device errors instead of falling back mid-forward.
 

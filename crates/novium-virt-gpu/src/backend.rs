@@ -1,6 +1,6 @@
-//! Compute backend trait. The only accelerator implementation is CUDA;
-//! `CpuBackend` is the verified host fallback. Legacy variant names are kept
-//! so downstream enums and serialized configs remain compatible.
+//! Vendor-neutral compute backend trait. Implementations: CUDA (validated),
+//! ROCm, Metal, oneAPI and custom ASIC (ready for hardware), plus `CpuBackend`
+//! as the verified host fallback.
 
 use crate::buffer::DmaBuf;
 use anyhow::Result;

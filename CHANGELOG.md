@@ -47,9 +47,9 @@ and this project adheres to [Semantic Versioning](docs/SEMVER.md).
 
 ### Changed
 
-- NVIDIA CUDA is now the sole accelerator backend; ROCm/Metal/oneAPI/ASIC
-  backends and their docs were removed. Linux builds no longer fail on the
-  stale `cfg` library-name functions.
+- CUDA is now the validated full-device accelerator path; ROCm/Metal/oneAPI/ASIC
+  backends are retained for when that hardware is wired up. Fixed stale `cfg`
+  library-name functions that broke Linux builds.
 - Prefill now uses the batched GEMM path; GEMM rewritten with L2-friendly loop
   order and fused 4/8-output AVX2 kernels (~15 → 142 GMAC/s).
 - f16 weight cache with AVX2/F16C matvec for all quant formats (IQ4_NL included).

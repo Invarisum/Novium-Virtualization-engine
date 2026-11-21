@@ -33,7 +33,7 @@ Novium Virtualization engine/
   crates/novium-virt-kernel/  # kernel mem mgmt + PCIe driver abstraction
   crates/novium-virt-kvcache/ # paged KV-cache: CoW sharing, prefix cache, Q8_0 mode
   crates/novium-virt-kernels/ # AVX2/AVX-512 quant GEMM, FlashAttention, fused norm/RoPE/SiLU
-  crates/novium-virt-gpu/     # NVIDIA CUDA backend (sole accelerator) + CPU host fallback
+  crates/novium-virt-gpu/     # CUDA/ROCm/Metal/oneAPI/ASIC registry + host fallback
   crates/novium-virt-execution/ # layer partitioning + CPU tensor-parallel shards
   crates/novium-virt-llm/     # GGUF loader, BPE tokenizer, transformer, batching, tiering
   crates/novium-virt-serve/   # HTTP chat/completions API + SSE streaming
@@ -308,15 +308,16 @@ cargo run -p novium-nano-host -- model.gguf 32
 ### iGPU support
 
 - `Arch::IntegratedGpu` plus `DeviceSpec::integrated()` model shared-memory
-  devices; the CUDA backend prefers `cuMemAllocManaged` unified memory for
-  them, and `nve mesh` labels detected iGPUs.
+  devices; CUDA/ROCm/oneAPI backends prefer managed/SVM allocations for them,
+  and `nve mesh` labels detected iGPUs.
   MLA metadata (`attention.*_lora_rank`, `qk_*_head_dim`, `nve.attention_pattern`)
   is parsed into `ModelConfig`; automatic MLA layer dispatch still requires
   model-specific GGUF tensor naming in the loader.
 
 ### Device kernels and distributed inference
 
-- NVIDIA CUDA is the only accelerator path. `GpuInferenceEngine` runs the whole
+- CUDA is the validated full-device path; ROCm/Metal/oneAPI/ASIC backends stay
+  in the registry for when that hardware arrives. `GpuInferenceEngine` runs the whole
   dense GGUF transformer — RMSNorm, QKV projections, per-head Q/K norm, RoPE,
   paged KV cache, attention, SwiGLU, residual adds and the output head — on the
   device; f16 weights are uploaded once and every op stays resident in VRAM.
@@ -346,11 +347,13 @@ cargo run -p novium-nano-host -- model.gguf 32
   `NVE_RDMA_ENDPOINT`) and NCCL-style collectives (`all_reduce`, `all_gather`,
   `broadcast`, `reduce_scatter`, `barrier`) for multi-node groups.
 
-All accelerator work is NVIDIA CUDA: fused PTX kernels, a GPU-resident
+The validated accelerator work is NVIDIA CUDA: fused PTX kernels, a GPU-resident
 paged-attention kernel (`--gpu-attention`), and the full-device inference engine
-(`--gpu-inference`). Native cubins for every CUDA 12.9 architecture are built
-by `make -C cxx/cuda`; the driver selects the right one at runtime and falls back
-to embedded `sm_50` PTX. CPU kernel tuning is covered by `nve bench` and
+(`--gpu-inference`). The ROCm/Metal/oneAPI/ASIC backends remain wired into the
+registry with their host fallbacks and can be enabled as that hardware arrives.
+Native cubins for every CUDA 12.9 architecture are built by `make -C cxx/cuda`;
+the driver selects the right one at runtime and falls back to embedded `sm_50`
+PTX. CPU kernel tuning is covered by `nve bench` and
 `docs/BENCHMARK.md`; real-model validation uses `nve feature-check` (33 checks)
 and the llama.cpp reference dumps under `llama-ref/` (gitignored). Still out of
 scope: GPU kernel tuning and hardware validation for the new full-device path
