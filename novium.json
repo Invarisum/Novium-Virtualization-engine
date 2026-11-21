@@ -1,0 +1,44 @@
+{
+  "name": "novium_virt_engine",
+  "version": "0.1.0",
+  "edition": "2024",
+  "kind": "crate",
+  "description": "Novium Virtualization engine \u2014 distributed LLM execution mesh (Rust workspace + Python bindings)",
+  "license": "Apache-2.0",
+  "authors": [
+    "Novium Software Stack"
+  ],
+  "crate_dependencies": {
+    "novium-virt-core": "0.1.0",
+    "novium-virt-cli": "0.1.0"
+  },
+  "build": {
+    "target": "native",
+    "profile": "release",
+    "system": "cargo"
+  },
+  "requirements": {
+    "package_manager": "nupm",
+    "test_framework": "novium_stress",
+    "runtime": "novium_runtime",
+    "git": {
+      "commit_signing": "gpg",
+      "required": true
+    }
+  },
+  "ecosystem": {
+    "workspace": "..\\novium.workspace.json",
+    "role": "virtualization",
+    "stress": {
+      "suite": "virt",
+      "command": "python -m novium_stress --tier quick --only virt",
+      "report": "STRESS_REPORT.md"
+    },
+    "nupm": {
+      "build": "cargo build -p novium-virt-cli",
+      "sync": "nupm workspace sync",
+      "stress": "nupm stress --path .",
+      "run": "cargo run -p novium-virt-cli --release"
+    }
+  }
+}

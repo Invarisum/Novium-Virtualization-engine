@@ -1,0 +1,592 @@
+//! Speculative decoding: a small draft model proposes γ tokens and the target
+//! model verifies them in a single pass.
+//!
+//! KV invariant: after every round, both the target's and the draft's KV tables
+//! for their request contain **exactly the committed prefix** (prompt +
+//! generated tokens) at positions `0..committed_len`. Rejected / speculative
+//! suffix tokens are discarded with `PagedKvStore::truncate_request` instead of
+//! replaying the whole prefix. Only the short committed tail (at most γ+1
+//! tokens) is re-forwarded to restore each engine's hidden state, so positions
+//! stay monotonic and consistent with the cached block indices.
+//!
+//! Two refinements over the basic scheme:
+//! * **Adaptive γ**: an acceptance-rate EMA grows γ when the draft is reliable
+//!   and shrinks it when proposals are usually rejected.
+//! * **Batched verification**: when γ > 1 and `use_batched_verify` is set, all
+//!   drafted tokens are verified in one `InferenceEngine::decode_batch` call
+//!   instead of γ sequential target forwards. Any failure falls back to the
+//!   original sequential verifier.
+
+use super::{DecodeItem, InferenceEngine};
+use crate::graph::softmax;
+use crate::sampling::sample;
+use anyhow::{bail, Result};
+
+#[derive(Clone, Debug)]
+pub struct SpeculativeConfig {
+    /// Starting number of tokens the draft proposes per round. Kept as the
+    /// user-facing value but adjusted adaptively during decoding.
+    pub gamma: usize,
+    /// Floor for adaptive γ (always ≥ 1).
+    pub min_gamma: usize,
+    /// Ceiling for adaptive γ.
+    pub max_gamma: usize,
+    /// Seed value for γ; matches `gamma`'s default for fresh runs/tooling.
+    pub initial_gamma: usize,
+    /// Acceptance-rate target driving the adaptive γ controller.
+    pub acceptance_target: f32,
+    /// Verify drafted tokens in one `decode_batch` call when γ > 1.
+    pub use_batched_verify: bool,
+    pub max_tokens: usize,
+    pub temperature: f32,
+}
+
+impl Default for SpeculativeConfig {
+    fn default() -> Self {
+        Self {
+            gamma: 4,
+            min_gamma: 1,
+            max_gamma: 8,
+            initial_gamma: 4,
+            acceptance_target: 0.6,
+            use_batched_verify: true,
+            max_tokens: 64,
+            temperature: 0.0,
+        }
+    }
+}
+
+/// Accumulators and running acceptance EMA for a speculative decode run.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct SpeculativeStats {
+    /// Draft tokens proposed across all rounds.
+    pub proposed: u64,
+    /// Draft tokens accepted by the target across all rounds.
+    pub accepted: u64,
+    /// Number of verification rounds.
+    pub rounds: u64,
+    /// Exponentially-weighted acceptance rate (in `[0, 1]`).
+    pub ema_acceptance: f32,
+}
+
+/// Clamp γ into the configured `[min_gamma, max_gamma]` range (with a floor of 1).
+pub fn clamp_gamma(gamma: usize, cfg: &SpeculativeConfig) -> usize {
+    let lo = cfg.min_gamma.max(1);
+    let hi = cfg.max_gamma.max(lo);
+    gamma.clamp(lo, hi)
+}
+
+/// Fold one acceptance rate into an EMA, keeping both inputs/output in `[0, 1]`.
+/// `ema = 0.8 * ema + 0.2 * rate`.
+pub fn update_ema(ema: f32, rate: f32) -> f32 {
+    let ema = ema.clamp(0.0, 1.0);
+    let rate = rate.clamp(0.0, 1.0);
+    (0.8 * ema + 0.2 * rate).clamp(0.0, 1.0)
+}
+
+/// Adaptive γ update: grow by one when the EMA is above the target, shrink by
+/// one when it falls below half the target, otherwise hold. Always clamped.
+pub fn update_gamma(gamma: usize, ema: f32, cfg: &SpeculativeConfig) -> usize {
+    let lo = cfg.min_gamma.max(1);
+    let hi = cfg.max_gamma.max(lo);
+    let gamma = gamma.clamp(lo, hi);
+    if ema > cfg.acceptance_target {
+        (gamma + 1).min(hi)
+    } else if ema < cfg.acceptance_target * 0.5 {
+        gamma.saturating_sub(1).max(lo)
+    } else {
+        gamma
+    }
+}
+
+/// Pure helper: build a [`SpeculativeStats`] snapshot from cumulative counters
+/// and the running EMA, folding `accepted / proposed` into `ema` once.
+pub fn stats(ema: f32, accepted: u64, proposed: u64, rounds: u64) -> SpeculativeStats {
+    let rate = acceptance_stats(accepted.min(proposed) as usize, proposed as usize);
+    SpeculativeStats {
+        proposed,
+        accepted,
+        rounds,
+        ema_acceptance: update_ema(ema, rate),
+    }
+}
+
+/// Fill `engine`'s KV table with `tokens` from position 0 and return the hidden
+/// state at the final token. This is the *only* full prefill; the decode loop
+/// never replays the committed prefix.
+fn prefill_prompt(engine: &mut InferenceEngine, tokens: &[u32]) -> Result<Vec<f32>> {
+    let req_id = engine.req_id;
+    engine.kv_store.reset_request(req_id)?;
+    let dim = engine.model.config().embedding_dim;
+    let mut hidden = vec![0.0f32; dim];
+    for (pos, &tok) in tokens.iter().enumerate() {
+        hidden = engine.forward_transformer(tok, pos, req_id)?;
+    }
+    Ok(hidden)
+}
+
+/// Sample one token from the logits of an already computed hidden state.
+fn sample_from_hidden(engine: &mut InferenceEngine, hidden: &[f32], history: &[u32]) -> u32 {
+    let mut logits = engine.logits(hidden);
+    softmax(&mut logits);
+    sample(&logits, &engine.params, &mut engine.rng, history) as u32
+}
+
+/// Have `engine` propose up to `gamma` tokens starting at `base_pos`.
+/// `last_hidden` is the hidden state at `base_pos - 1`.
+fn propose(
+    engine: &mut InferenceEngine,
+    last_hidden: &[f32],
+    base_pos: usize,
+    gamma: usize,
+    history: &[u32],
+) -> Result<Vec<u32>> {
+    let mut hidden = last_hidden.to_vec();
+    let mut out = Vec::with_capacity(gamma);
+    let req_id = engine.req_id;
+    for i in 0..gamma {
+        let tok = sample_from_hidden(engine, &hidden, history);
+        out.push(tok);
+        hidden = engine.forward_transformer(tok, base_pos + i, req_id)?;
+    }
+    Ok(out)
+}
+
+/// Convenience draft helper: fill `engine` with `prompt` and propose `gamma`
+/// continuation tokens.
+pub fn draft_tokens(
+    engine: &mut InferenceEngine,
+    prompt: &[u32],
+    gamma: usize,
+) -> Result<Vec<u32>> {
+    let hidden = prefill_prompt(engine, prompt)?;
+    propose(engine, &hidden, prompt.len(), gamma, prompt)
+}
+
+pub fn acceptance_stats(accepted: usize, proposed: usize) -> f32 {
+    if proposed == 0 {
+        0.0
+    } else {
+        accepted.min(proposed) as f32 / proposed as f32
+    }
+}
+
+/// Sequential target verification (the original path). The target predicts each
+/// drafted token from the carried hidden state, stopping at the first rejection.
+/// Returns the emitted tail, the number of accepted drafted tokens, and the
+/// hidden state at the last position the target wrote to KV.
+fn verify_sequential(
+    target: &mut InferenceEngine,
+    last_hidden: &[f32],
+    drafted: &[u32],
+    base_pos: usize,
+    req_id: u64,
+    prefix: &[u32],
+) -> Result<(Vec<u32>, usize, Vec<f32>)> {
+    let mut hidden = last_hidden.to_vec();
+    let mut emitted = Vec::with_capacity(drafted.len() + 1);
+    let mut accepted = 0usize;
+    let mut rejected = false;
+    for &tok in drafted {
+        let prediction = sample_from_hidden(target, &hidden, prefix);
+        if prediction == tok {
+            emitted.push(tok);
+            hidden = target.forward_transformer(tok, base_pos + accepted, req_id)?;
+            accepted += 1;
+        } else {
+            // Correction token: emitted but not yet written to any KV.
+            emitted.push(prediction);
+            rejected = true;
+            break;
+        }
+    }
+    if !rejected {
+        // Bonus token on a perfect match; also not yet written to KV.
+        emitted.push(sample_from_hidden(target, &hidden, prefix));
+    }
+    Ok((emitted, accepted, hidden))
+}
+
+/// Batched target verification via `InferenceEngine::decode_batch`.
+///
+/// One `DecodeItem` is built per drafted token at `pos = base_pos + i`. Because
+/// `decode_batch` processes items in order and each item writes its K/V before
+/// attending, item `i` sees the correct context `0..=base_pos+i` and returns the
+/// target's prediction for position `base_pos+i+1`. We therefore compare
+/// `next[i-1]` with `drafted[i]` (and compute the very first prediction directly
+/// from `last_hidden`, which needs no KV).
+fn verify_batched(
+    target: &mut InferenceEngine,
+    last_hidden: &[f32],
+    drafted: &[u32],
+    base_pos: usize,
+    req_id: u64,
+    prefix: &[u32],
+) -> Result<(Vec<u32>, usize, Vec<f32>)> {
+    let n = drafted.len();
+    if n == 0 {
+        return Ok((Vec::new(), 0, last_hidden.to_vec()));
+    }
+
+    // First drafted token is predicted from the already-materialised hidden
+    // state at base_pos - 1; this costs no KV write.
+    let first = sample_from_hidden(target, last_hidden, prefix);
+
+    let mut items = Vec::with_capacity(n);
+    for (i, &tok) in drafted.iter().enumerate() {
+        items.push(DecodeItem {
+            req_id,
+            token: tok,
+            pos: base_pos + i,
+            // Use the committed prefix as sampling history to match the
+            // sequential verifier's sampling context exactly.
+            history: prefix.to_vec(),
+            params: target.params.clone(),
+        });
+    }
+    let next = target.decode_batch(&mut items)?;
+    if next.len() != n {
+        bail!(
+            "decode_batch returned {} tokens, expected {}",
+            next.len(),
+            n
+        );
+    }
+
+    let mut emitted = Vec::with_capacity(n + 1);
+    let mut accepted = 0usize;
+    let mut rejected = false;
+    for i in 0..n {
+        let prediction = if i == 0 { first } else { next[i - 1] };
+        if prediction == drafted[i] {
+            emitted.push(drafted[i]);
+            accepted += 1;
+        } else {
+            // Correction token (the target's prediction at the rejected slot).
+            emitted.push(prediction);
+            rejected = true;
+            break;
+        }
+    }
+    if !rejected {
+        // All drafted tokens matched: the final batch item supplies the bonus.
+        emitted.push(next[n - 1]);
+    }
+
+    // `decode_batch` does not expose hidden states. Recompute the hidden state
+    // at the last KV position the target wrote for the accepted draft tokens;
+    // the caller re-forwards only the unwritten committed tail from there.
+    let mut hidden = last_hidden.to_vec();
+    for i in 0..accepted {
+        hidden = target.forward_transformer(drafted[i], base_pos + i, req_id)?;
+    }
+    Ok((emitted, accepted, hidden))
+}
+
+pub fn speculative_decode(
+    target: &mut InferenceEngine,
+    draft: &mut InferenceEngine,
+    prompt: &[u32],
+    config: &SpeculativeConfig,
+) -> Result<Vec<u32>> {
+    speculative_decode_with_stats(target, draft, prompt, config).map(|(tokens, _)| tokens)
+}
+
+/// Like [`speculative_decode`], but also returns the final acceptance counters
+/// and EMA so callers can observe how the adaptive controller behaved.
+pub fn speculative_decode_with_stats(
+    target: &mut InferenceEngine,
+    draft: &mut InferenceEngine,
+    prompt: &[u32],
+    config: &SpeculativeConfig,
+) -> Result<(Vec<u32>, SpeculativeStats)> {
+    target.params.temperature = config.temperature;
+    draft.params.temperature = config.temperature;
+
+    let target_req = target.req_id;
+    let draft_req = draft.req_id;
+
+    // One-time prefill of the prompt into both independent KV caches.
+    let mut target_hidden = prefill_prompt(target, prompt)?;
+    let mut draft_hidden = prefill_prompt(draft, prompt)?;
+
+    let mut prefix: Vec<u32> = prompt.to_vec();
+    let mut generated: Vec<u32> = Vec::new();
+
+    // Next KV write position for each engine. At the start of every round both
+    // equal `prefix.len()`: each cache holds exactly the committed prefix.
+    let mut target_pos = prefix.len();
+    let mut draft_pos = prefix.len();
+
+    // Adaptive-state. The EMA starts neutral at the target rate so an unusually
+    // good/bad first round does not immediately bias γ.
+    let mut gamma = clamp_gamma(config.gamma, config);
+    let mut ema = config.acceptance_target.clamp(0.0, 1.0);
+    let mut proposed_total = 0u64;
+    let mut accepted_total = 0u64;
+    let mut rounds = 0u64;
+
+    while generated.len() < config.max_tokens {
+        let base_pos = prefix.len();
+        debug_assert_eq!(base_pos, target_pos);
+        debug_assert_eq!(base_pos, draft_pos);
+
+        // The draft writes all γ proposals (including soon-to-be-rejected ones)
+        // into its KV table at base_pos..base_pos+γ.
+        let drafted = propose(draft, &draft_hidden, draft_pos, gamma, &prefix)?;
+        if std::env::var_os("NVE_SPEC_DEBUG").is_some() {
+            eprintln!(
+                "SPEC round={} base={} gamma={} drafted={:?}",
+                rounds, base_pos, gamma, drafted
+            );
+        }
+
+        // Target verification: batched when enabled and γ > 1, with a safe
+        // fallback to the original sequential sweep.
+        let (emitted, accepted, hidden) = if config.use_batched_verify && drafted.len() > 1 {
+            match verify_batched(
+                target,
+                &target_hidden,
+                &drafted,
+                base_pos,
+                target_req,
+                &prefix,
+            ) {
+                Ok(v) => v,
+                Err(_) => {
+                    // A failed decode_batch may have left speculative K/V behind;
+                    // drop it before falling back to the sequential verifier.
+                    let _ = target.kv_store.truncate_request(target_req, base_pos);
+                    verify_sequential(
+                        target,
+                        &target_hidden,
+                        &drafted,
+                        base_pos,
+                        target_req,
+                        &prefix,
+                    )?
+                }
+            }
+        } else {
+            verify_sequential(
+                target,
+                &target_hidden,
+                &drafted,
+                base_pos,
+                target_req,
+                &prefix,
+            )?
+        };
+
+        if std::env::var_os("NVE_SPEC_DEBUG").is_some() {
+            eprintln!(
+                "SPEC round={} emitted={:?} accepted={} hidden0={:.3}",
+                rounds, emitted, accepted, hidden[0]
+            );
+        }
+
+        // Update acceptance EMA and adapt γ for the next round.
+        rounds += 1;
+        proposed_total += drafted.len() as u64;
+        accepted_total += accepted as u64;
+        ema = update_ema(ema, acceptance_stats(accepted, drafted.len()));
+        gamma = update_gamma(gamma, ema, config);
+
+        // Commit as many emitted tokens as the budget / EOS allows.
+        let mut stop = false;
+        for tok in emitted {
+            if generated.len() >= config.max_tokens {
+                break;
+            }
+            generated.push(tok);
+            prefix.push(tok);
+            if target.tokenizer.is_special(tok) || draft.tokenizer.is_special(tok) {
+                stop = true;
+                break;
+            }
+        }
+        let committed_len = prefix.len();
+
+        // Reconcile both caches to the committed prefix. `truncate_request`
+        // takes a *token* count (it keeps ceil(tokens / 8) blocks per layer)
+        // and frees every block beyond it, dropping all rejected / speculative
+        // KV. No prefix replay is performed. Remaining positions are exactly
+        // the committed ones, so the next round resumes at the rejected slot.
+        target
+            .kv_store
+            .truncate_request(target_req, committed_len)?;
+        draft.kv_store.truncate_request(draft_req, committed_len)?;
+        target_pos = committed_len;
+        draft_pos = committed_len;
+
+        // Re-forward only the short committed tail [base_pos, committed_len).
+        // This materialises the correction/bonus token's KV at the right slot
+        // (overwriting the stale rejected token the draft wrote there) and
+        // restores each engine's hidden state at committed_len - 1 for the
+        // next round. The target already wrote the `accepted` matched tokens
+        // during verification, so only its unwritten tail needs forwarding.
+        let mut th = hidden;
+        for pos in (base_pos + accepted)..committed_len {
+            th = target.forward_transformer(prefix[pos], pos, target_req)?;
+        }
+        target_hidden = th;
+
+        let mut dh = draft_hidden;
+        for pos in base_pos..committed_len {
+            dh = draft.forward_transformer(prefix[pos], pos, draft_req)?;
+        }
+        draft_hidden = dh;
+
+        if stop || generated.len() >= config.max_tokens {
+            break;
+        }
+    }
+
+    // Invariant: both KV tables now contain exactly `prefix`, the committed
+    // output (prompt + generated tokens), at positions 0..prefix.len().
+    Ok((
+        generated,
+        SpeculativeStats {
+            proposed: proposed_total,
+            accepted: accepted_total,
+            rounds,
+            ema_acceptance: ema,
+        },
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cfg() -> SpeculativeConfig {
+        SpeculativeConfig::default()
+    }
+
+    #[test]
+    fn default_config() {
+        let c = cfg();
+        assert_eq!(c.gamma, 4);
+        assert_eq!(c.min_gamma, 1);
+        assert_eq!(c.max_gamma, 8);
+        assert_eq!(c.initial_gamma, 4);
+        assert!((c.acceptance_target - 0.6).abs() < 1e-6);
+        assert!(c.use_batched_verify);
+        assert_eq!(c.max_tokens, 64);
+        assert_eq!(c.temperature, 0.0);
+    }
+
+    #[test]
+    fn acceptance_stats_ratio() {
+        assert!((acceptance_stats(3, 4) - 0.75).abs() < 1e-6);
+        assert!((acceptance_stats(4, 4) - 1.0).abs() < 1e-6);
+        assert!((acceptance_stats(0, 4) - 0.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn acceptance_stats_edges() {
+        assert_eq!(acceptance_stats(0, 0), 0.0);
+        assert_eq!(acceptance_stats(9, 4), 1.0);
+    }
+
+    #[test]
+    fn acceptance_math_round_rate() {
+        // A round always emits one extra token: the correction on rejection or
+        // the bonus on a perfect match. Its round-level acceptance rate is
+        // (accepted + 1) / (gamma + 1).
+        let round_rate =
+            |accepted: usize, gamma: usize| -> f32 { acceptance_stats(accepted + 1, gamma + 1) };
+        assert!((round_rate(4, 4) - 1.0).abs() < 1e-6); // all matched + bonus
+        assert!((round_rate(2, 4) - 0.6).abs() < 1e-6); // 2 accepted + correction
+        assert!((round_rate(0, 4) - 0.2).abs() < 1e-6); // immediate rejection
+        assert!((round_rate(0, 0) - 1.0).abs() < 1e-6); // bonus-only round
+
+        // The emitted tail of a round is bounded by gamma + 1 tokens, and the
+        // per-token acceptance ratio stays in [0, 1] for every gamma.
+        for gamma in 0..8 {
+            for accepted in 0..=gamma {
+                assert!(accepted + 1 <= gamma + 1);
+                let rate = acceptance_stats(accepted, gamma);
+                assert!((0.0..=1.0).contains(&rate));
+                if gamma > 0 {
+                    assert!((rate - accepted as f32 / gamma as f32).abs() < 1e-6);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn adaptive_gamma_grows_shrinks_and_holds() {
+        let mut c = cfg();
+        c.acceptance_target = 0.6;
+        let hi = c.max_gamma;
+        let lo = c.min_gamma;
+
+        // Above the target: grow by exactly one, capped at max_gamma.
+        assert_eq!(update_gamma(4, 0.9, &c), 5);
+        assert_eq!(update_gamma(4, 0.6, &c), 4); // exactly target: hold
+        assert_eq!(update_gamma(4, 0.61, &c), 5);
+        assert_eq!(update_gamma(hi, 1.0, &c), hi); // ceiling
+
+        // Below half the target: shrink by one, floored at min_gamma.
+        assert_eq!(update_gamma(4, 0.2, &c), 3); // 0.2 < 0.3
+        assert_eq!(update_gamma(4, 0.31, &c), 4); // 0.31 >= 0.3: hold
+        assert_eq!(update_gamma(lo, 0.0, &c), lo); // floor
+    }
+
+    #[test]
+    fn adaptive_gamma_clamps_to_configured_range() {
+        let mut c = cfg();
+        c.min_gamma = 2;
+        c.max_gamma = 6;
+        assert_eq!(clamp_gamma(0, &c), 2);
+        assert_eq!(clamp_gamma(99, &c), 6);
+        assert_eq!(clamp_gamma(4, &c), 4);
+        // Out-of-range incoming γ is clamped before the update is applied.
+        assert_eq!(update_gamma(0, 1.0, &c), 3); // 2 -> grow
+        assert_eq!(update_gamma(99, 0.0, &c), 5); // 6 -> shrink
+    }
+
+    #[test]
+    fn ema_bounds_and_direction() {
+        // EMA always stays in [0, 1] for arbitrary inputs.
+        for ema in [-2.0, -0.5, 0.0, 0.5, 1.0, 2.0] {
+            for rate in [-2.0, -0.5, 0.0, 0.5, 1.0, 2.0] {
+                let out = update_ema(ema, rate);
+                assert!((0.0..=1.0).contains(&out), "ema={ema} rate={rate} -> {out}");
+            }
+        }
+        // Fixed point of the 0.8/0.2 weighting is the rate itself.
+        assert!((update_ema(0.0, 1.0) - 0.2).abs() < 1e-6);
+        assert!((update_ema(1.0, 0.0) - 0.8).abs() < 1e-6);
+        assert!((update_ema(0.5, 0.5) - 0.5).abs() < 1e-6);
+        // Repeated application converges toward a constant rate.
+        let mut e = 0.0;
+        for _ in 0..40 {
+            e = update_ema(e, 0.9);
+        }
+        assert!((e - 0.9).abs() < 1e-3);
+    }
+
+    #[test]
+    fn stats_helper_acceptance_math() {
+        // Pure helper folds the cumulative ratio into the supplied EMA once.
+        let s = stats(0.5, 3, 4, 2);
+        assert_eq!(s.proposed, 4);
+        assert_eq!(s.accepted, 3);
+        assert_eq!(s.rounds, 2);
+        let expected = update_ema(0.5, 0.75);
+        assert!((s.ema_acceptance - expected).abs() < 1e-6);
+
+        // Zero proposals contribute a zero rate, pulling the EMA down by 0.2.
+        let s0 = stats(1.0, 0, 0, 0);
+        assert_eq!(s0.proposed, 0);
+        assert_eq!(s0.accepted, 0);
+        assert_eq!(s0.rounds, 0);
+        assert!((s0.ema_acceptance - 0.8).abs() < 1e-6);
+
+        // accepted is clamped to proposed before the ratio is taken.
+        let s1 = stats(0.0, 9, 4, 1);
+        assert!((s1.ema_acceptance - 0.2).abs() < 1e-6);
+    }
+}

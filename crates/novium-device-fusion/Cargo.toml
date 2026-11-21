@@ -1,0 +1,14 @@
+[package]
+name = "novium-device-fusion"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[dependencies]
+novium-virt-core.workspace = true
+novium-transport.workspace = true
+anyhow.workspace = true
+serde.workspace = true
+tracing.workspace = true

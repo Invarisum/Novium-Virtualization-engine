@@ -1,0 +1,13 @@
+[package]
+name = "novium-gguf-tools"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "nve-gguf"
+path = "src/main.rs"
+
+[dependencies]
+novium-virt-llm.workspace = true
+anyhow.workspace = true

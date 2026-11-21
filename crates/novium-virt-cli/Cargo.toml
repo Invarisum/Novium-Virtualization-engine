@@ -1,0 +1,31 @@
+[package]
+name = "novium-virt-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "nve"
+path = "src/main.rs"
+
+[dependencies]
+novium-virt-core.workspace = true
+novium-virt-runtime.workspace = true
+novium-virt-kernel.workspace = true
+novium-virt-llm.workspace = true
+novium-virt-gpu.workspace = true
+novium-virt-kvcache.workspace = true
+novium-virt-kernels.workspace = true
+novium-virt-execution.workspace = true
+novium-virt-rdma.workspace = true
+novium-slice-compiler.workspace = true
+novium-device-fusion.workspace = true
+novium-context-fabric.workspace = true
+novium-transport.workspace = true
+novium-virt-build-info.workspace = true
+novium-virt-serve.workspace = true
+anyhow.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+serde.workspace = true

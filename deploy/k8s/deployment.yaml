@@ -1,0 +1,118 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: nve
+  labels:
+    app: nve
+    app.kubernetes.io/name: novium-virtualization-engine
+    app.kubernetes.io/version: "1.0.0"
+spec:
+  replicas: 2
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 1
+      maxUnavailable: 0
+  selector:
+    matchLabels:
+      app: nve
+  template:
+    metadata:
+      labels:
+        app: nve
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: nve
+          image: novium/nve:1.0.0
+          imagePullPolicy: IfNotPresent
+          command: ["/usr/local/bin/nve"]
+          args: ["serve"]
+          ports:
+            - name: http
+              containerPort: 8080
+              protocol: TCP
+            - name: nvp1
+              containerPort: 8081
+              protocol: TCP
+          env:
+            - name: NVE_ADDR
+              value: "0.0.0.0:8080"
+            - name: NVE_BINARY_ADDR
+              value: "0.0.0.0:8081"
+            - name: NVE_MODEL
+              value: "/opt/nve/models/model.gguf"
+            - name: NVE_MAX_BATCH
+              value: "32"
+            - name: RUST_LOG
+              value: "info"
+            - name: NVE_API_KEYS
+              valueFrom:
+                secretKeyRef:
+                  name: nve-secrets
+                  key: api-keys
+                  optional: true
+          resources:
+            requests:
+              cpu: "1"
+              memory: "2Gi"
+            limits:
+              cpu: "4"
+              memory: "8Gi"
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: models
+              mountPath: /opt/nve/models
+              readOnly: true
+            - name: data
+              mountPath: /opt/nve/data
+            - name: tmp
+              mountPath: /tmp
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: http
+            initialDelaySeconds: 30
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 3
+          readinessProbe:
+            httpGet:
+              path: /ready
+              port: http
+            initialDelaySeconds: 10
+            periodSeconds: 5
+            timeoutSeconds: 3
+            failureThreshold: 3
+          startupProbe:
+            httpGet:
+              path: /ready
+              port: http
+            initialDelaySeconds: 5
+            periodSeconds: 5
+            timeoutSeconds: 3
+            failureThreshold: 60
+          lifecycle:
+            preStop:
+              exec:
+                command: ["sh", "-c", "curl -fsS -X POST http://127.0.0.1:8080/shutdown || true; sleep 5"]
+      terminationGracePeriodSeconds: 30
+      volumes:
+        - name: models
+          persistentVolumeClaim:
+            claimName: nve-models
+        - name: data
+          emptyDir: {}
+        - name: tmp
+          emptyDir:
+            sizeLimit: 64Mi

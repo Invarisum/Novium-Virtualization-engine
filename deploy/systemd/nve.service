@@ -1,0 +1,50 @@
+[Unit]
+Description=Novium Virtualization Engine (nve) HTTP inference server
+Documentation=https://novium.dev/virtualization-engine
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=nve
+Group=nve
+EnvironmentFile=-/etc/nve/nve.env
+ExecStart=/usr/local/bin/nve serve
+WorkingDirectory=/opt/nve
+Restart=on-failure
+RestartSec=5s
+TimeoutStopSec=30s
+KillSignal=SIGTERM
+
+# Hardening
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+ProtectClock=true
+ProtectHostname=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=true
+RestrictRealtime=true
+RestrictSUIDSGID=true
+LockPersonality=true
+MemoryDenyWriteExecute=true
+PrivateTmp=true
+PrivateDevices=true
+PrivateMounts=true
+RemoveIPC=true
+ReadOnlyPaths=/
+ReadWritePaths=/var/lib/nve /var/log/nve
+SupplementaryGroups=
+UMask=0077
+
+# Resource limits
+LimitNOFILE=65536
+LimitNPROC=4096
+LimitCORE=0
+
+[Install]
+WantedBy=multi-user.target

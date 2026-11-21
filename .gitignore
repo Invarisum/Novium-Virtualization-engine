@@ -1,0 +1,77 @@
+# Rust build output
+/target/
+**/target/
+*.rlib
+*.rmeta
+*.d
+*.pdb
+*.ilk
+*.exp
+*.lib
+*.obj
+*.o
+
+# Native / plugin build artifacts
+*.dll
+*.so
+*.dylib
+*.a
+/build/
+/build-dbg/
+CMakeFiles/
+CMakeCache.txt
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Editor / OS caches (project config folders are kept)
+.DS_Store
+Thumbs.db
+*.swp
+*.tmp
+*~
+.idea/
+*.code-workspace
+
+# Stray source files accidentally written at the repo root
+/*.rs
+
+# Logs and local environment
+*.log
+*.log.*
+.env
+.env.*
+!.env.example
+
+# Model weights and large binaries (never commit checkpoints)
+*.gguf
+*.ggml
+*.safetensors
+*.onnx
+*.pt
+*.pth
+*.bin
+*.wasm
+*.exe
+*.out
+
+# Test / coverage / reference-oracle output
+/llama-ref*/
+/ref/
+*.zip
+nve-tiny-*.gguf
+*.f32
+*.npy
+*.pt
+feature_check.log
+coverage/
+.coverage
+*.profraw
+*.profdata

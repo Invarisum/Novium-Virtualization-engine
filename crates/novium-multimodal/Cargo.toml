@@ -1,0 +1,12 @@
+[package]
+name = "novium-multimodal"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+serde.workspace = true
+novium-virt-kernels.workspace = true

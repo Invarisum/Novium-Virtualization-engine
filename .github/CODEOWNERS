@@ -1,0 +1,22 @@
+# CODEOWNERS for Novium Virtualization Engine
+#
+# Syntax: each line is a file pattern followed by one or more owners.
+# The last matching pattern takes precedence. Owners listed on the matching
+# line are requested for review. See:
+# https://docs.github.com/en/repositories/managing-your-repositorys-settings-and-features/customizing-your-repository/about-code-owners
+
+# Default owner for everything in the repository.
+*       @Invarisum
+
+# Crate sources and their build metadata.
+/crates/    @Invarisum
+
+# Repository automation, workflows, and templates.
+/.github/   @Invarisum
+
+# Public documentation (API, architecture, semver policy).
+/docs/      @Invarisum
+
+# Deployment and installer artifacts.
+/deploy/    @Invarisum
+/scripts/   @Invarisum

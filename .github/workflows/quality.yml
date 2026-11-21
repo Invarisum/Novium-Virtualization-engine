@@ -1,0 +1,97 @@
+name: Quality gates
+
+# Reusable workflow invoked by ci.yml (and manually dispatchable). It holds the
+# extended checks that are intentionally separate from the fast PR signal.
+on:
+  workflow_call:
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTUP_TOOLCHAIN: stable
+
+jobs:
+  test-all-targets:
+    name: Tests (all targets)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo test --workspace --all-targets
+
+  test-doc:
+    name: Doc tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo test --doc --workspace
+
+  test-release-smoke:
+    name: Release smoke tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo test --release --workspace
+
+  check-panics:
+    name: Panic guard
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: sh scripts/check-panics.sh
+
+  check-licenses:
+    name: License guard
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      # check-licenses.sh uses bash features ([[ ... ]], process substitution).
+      - run: bash scripts/check-licenses.sh
+
+  build-all-features:
+    name: Build (all features)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo build --workspace --all-features
+
+  cross-aarch64:
+    name: Cross check (aarch64-unknown-linux-gnu)
+    runs-on: ubuntu-latest
+    # Best-effort: native C dependencies may not cross-compile in this runner.
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-unknown-linux-gnu
+      - run: rustup target add aarch64-unknown-linux-gnu
+      - run: cargo check --target aarch64-unknown-linux-gnu
+
+  coverage:
+    name: Coverage (cargo-llvm-cov)
+    runs-on: ubuntu-latest
+    # Optional: tooling installation and instrumentation are not guaranteed.
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: llvm-tools-preview
+      - name: Install cargo-llvm-cov
+        continue-on-error: true
+        run: cargo install cargo-llvm-cov --locked
+      - name: Collect coverage
+        continue-on-error: true
+        run: cargo llvm-cov --workspace --all-targets --lcov --output-path lcov.info
+      - name: Upload coverage
+        if: always()
+        continue-on-error: true
+        uses: actions/upload-artifact@v4
+        with:
+          name: lcov.info
+          path: lcov.info
+          if-no-files-found: ignore

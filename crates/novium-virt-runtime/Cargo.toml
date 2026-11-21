@@ -1,0 +1,19 @@
+[package]
+name = "novium-virt-runtime"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+novium-virt-core.workspace = true
+novium-virt-dma.workspace = true
+novium-virt-rdma.workspace = true
+novium-virt-kernel.workspace = true
+novium-virt-kvcache.workspace = true
+novium-device-fusion.workspace = true
+anyhow.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+libloading = "0.8"

@@ -1,0 +1,13 @@
+[package]
+name = "novium-virt-compress"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+serde.workspace = true
+anyhow.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+novium-virt-kvcache = { path = "../novium-virt-kvcache" }
+half = { version = "2", features = ["std"] }

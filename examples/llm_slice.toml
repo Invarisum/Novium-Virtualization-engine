@@ -1,0 +1,13 @@
+[workload.llm-7b]
+# Developer writes this once. Engine decides placement.
+phases = ["prefill", "decode"]
+
+[prefill]
+flops = 2.5e12
+bytes_mib = 512
+affinity = "max_flops"    # scheduler -> x86/GPU or RISC-V/Custom ASIC cluster
+
+[decode]
+flops = 5.0e10
+bytes_mib = 64
+affinity = "min_latency"  # scheduler -> edge NPU

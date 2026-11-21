@@ -1,0 +1,88 @@
+# panic-allowlist.txt -- baseline of intentional panicking calls in library code.
+#
+# check-panics.sh flags `.unwrap()`, `.expect()`, `panic!`, `todo!` and
+# `unimplemented!` in non-test code under crates/*/src/. Each non-comment line
+# below is a fixed substring: if a flagged source line contains it, that
+# violation is treated as a known, documented exception and is not reported.
+#
+# The entries under KNOWN BASELINE are the pre-existing calls at the time this
+# guard was introduced. They fall into three documented categories:
+#   * lock poisoning   -- `.lock().unwrap()` / `expect("... mutex poisoned")`:
+#                         a poisoned lock is an unrecoverable process invariant.
+#   * invariant asserts-- `expect("... non-empty")`, `.partial_cmp(...).unwrap()`:
+#                         guarded by a preceding emptiness/finiteness check.
+#   * fixed-size slices-- header decoders unwrapping a `try_into()` on a slice
+#                         whose length was already validated.
+#
+# Policy: only ADD narrow, justified entries here when a panicking call is
+# genuinely intentional. Prefer refactoring to `?`/`ok_or` over allowlisting.
+# Any NEW, unlisted panicking call makes the script exit non-zero.
+
+# --- KNOWN BASELINE -------------------------------------------------------
+let idx = table.get(pos).expect("table length checked");
+.expect("member set was validated as non-empty");
+let offload = offload_choice(&all).expect("member set was validated as non-empty");
+best_for(compute_pool, role, &policy).expect("compute pool was validated as non-empty");
+let best = best_candidate(&compute_only, &policy).expect("compute pool is non-empty");
+.expect("storage pool is non-empty");
+.expect("tensor-parallel pool is non-empty");
+let best = best_candidate(&candidates, &policy).expect("members are non-empty");
+let target = offload_choice(&all).expect("members are non-empty");
+.expect("spawn swap worker");
+let mut state = self.shared.0.lock().unwrap();
+self.shared.0.lock().unwrap().inflight
+self.shared.0.lock().unwrap().host_bytes
+let state = self.shared.0.lock().unwrap();
+let mut state = shared.0.lock().unwrap();
+state = shared.1.wait(state).unwrap();
+let state = shared.0.lock().unwrap();
+let page = state.host_pages.get_mut(&req.id).unwrap();
+score(a).partial_cmp(&score(b)).unwrap()
+let ring = DmaRing::new(depth, 16 * 1024 * 1024).unwrap();
+*self.ctx.lock().unwrap()
+a_score.partial_cmp(&b_score).unwrap()
+let guard = self.opencl.lock().unwrap();
+self.tables.get_mut(&(req_id, layer)).unwrap().blocks[pos] = new_idx;
+let idx = table.blocks.pop().unwrap();
+.expect("key was just checked");
+let mut engine = self.inner.lock().unwrap();
+let engine = self.inner.lock().unwrap();
+let mut inner = self.inner.lock().unwrap();
+let inner = self.inner.lock().unwrap();
+let mut guard = self.inner.lock().unwrap();
+let mut req = waiting.pop_front().unwrap();
+let mut v = running.remove(&vid).unwrap();
+let req = running.get(&id).unwrap();
+.expect("spawn scheduler thread");
+.expect("non-empty active set");
+.expect("non-empty prefix group")
+self.decode.lock().expect("decode mutex poisoned")
+let mut engine = decode.lock().expect("decode mutex poisoned");
+.expect("pipeline mailbox poisoned")
+let mut map = mailbox.lock().expect("pipeline mailbox poisoned");
+d[0] = (u64::from_le_bytes(b[0..8].try_into().unwrap()) as i64) as f32
+GgufTensorType::F64 => d[0] = f64::from_le_bytes(b[0..8].try_into().unwrap()) as f32,
+let mut file = self.read_file.lock().unwrap();
+let mut state = self.state.lock().unwrap();
+self.core.state.lock().unwrap().prefetches += 1;
+let mut state = self.core.state.lock().unwrap();
+let state = self.core.state.lock().unwrap();
+let top = self.frames.last().unwrap();
+let state = self.num.as_mut().unwrap();
+let kind = self.str_kind.take().unwrap();
+let top = self.frames.last_mut().unwrap();
+Ok(alts.pop().unwrap())
+Ok(parts.pop().unwrap())
+let (min, max) = quant.unwrap();
+let mut state = GuidedState::new(&GuidedMode::Regex(r"\d{3}-\d{2}".to_string())).unwrap();
+GuidedState::new(&GuidedMode::Regex(r"^(cat|dog)[0-9]+$".to_string())).unwrap();
+let mut inner = state.inner.lock().unwrap();
+let inner = wait_for(&state.cv, state.inner.lock().unwrap(), |i| {
+let value = inner.broadcast.as_ref().unwrap().clone();
+.expect("collective lock poisoned");
+let state = self.state.lock().unwrap();
+.expect("emu device registered while toggle is on")
+let mut last = self.last.lock().unwrap();
+let mut tokens = self.tokens.lock().unwrap();
+self.last.lock().unwrap().elapsed()
+let mut buckets = self.buckets.lock().unwrap();

@@ -1,0 +1,79 @@
+[workspace]
+members = [
+  "crates/novium-virt-core",
+  "crates/novium-virt-dma",
+  "crates/novium-virt-rdma",
+  "crates/novium-virt-kernel",
+  "crates/novium-virt-kvcache",
+  "crates/novium-virt-execution",
+  "crates/novium-virt-kernels",
+  "crates/novium-virt-llm",
+  "crates/novium-virt-serve",
+  "crates/novium-virt-router",
+  "crates/novium-context-fabric",
+  "crates/novium-slice-compiler",
+  "crates/novium-virt-build-info",
+  "crates/novium-nano",
+  "crates/novium-nano-host",
+  "crates/novium-model-registry",
+  "crates/novium-gguf-tools",
+  "crates/novium-device-fusion",
+  "crates/novium-transport",
+  "crates/novium-multimodal",
+  "crates/novium-parallel",
+  "crates/novium-swap",
+  "crates/novium-errors",
+  "crates/novium-fuzz",
+  "crates/novium-governor",
+  "crates/novium-observe",
+  "crates/novium-virt-gpu",
+  "crates/novium-virt-compress",
+  "crates/novium-virt-runtime",
+  "crates/novium-virt-cli",
+]
+resolver = "2"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+authors = ["Novium Software Stack"]
+repository = "https://novium.dev/virtualization-engine"
+
+[workspace.dependencies]
+novium-virt-core = { path = "crates/novium-virt-core" }
+novium-virt-dma = { path = "crates/novium-virt-dma" }
+novium-virt-rdma = { path = "crates/novium-virt-rdma" }
+novium-virt-kernel = { path = "crates/novium-virt-kernel" }
+novium-virt-kvcache = { path = "crates/novium-virt-kvcache" }
+novium-virt-execution = { path = "crates/novium-virt-execution" }
+novium-virt-kernels = { path = "crates/novium-virt-kernels" }
+novium-virt-llm = { path = "crates/novium-virt-llm" }
+novium-virt-serve = { path = "crates/novium-virt-serve" }
+novium-virt-router = { path = "crates/novium-virt-router" }
+novium-context-fabric = { path = "crates/novium-context-fabric" }
+novium-slice-compiler = { path = "crates/novium-slice-compiler" }
+novium-virt-build-info = { path = "crates/novium-virt-build-info" }
+novium-nano = { path = "crates/novium-nano" }
+novium-nano-host = { path = "crates/novium-nano-host" }
+novium-model-registry = { path = "crates/novium-model-registry" }
+novium-gguf-tools = { path = "crates/novium-gguf-tools" }
+novium-device-fusion = { path = "crates/novium-device-fusion" }
+novium-transport = { path = "crates/novium-transport" }
+novium-multimodal = { path = "crates/novium-multimodal" }
+novium-parallel = { path = "crates/novium-parallel" }
+novium-swap = { path = "crates/novium-swap" }
+novium-errors = { path = "crates/novium-errors" }
+novium-fuzz = { path = "crates/novium-fuzz" }
+novium-governor = { path = "crates/novium-governor" }
+novium-observe = { path = "crates/novium-observe" }
+novium-virt-gpu = { path = "crates/novium-virt-gpu" }
+novium-virt-compress = { path = "crates/novium-virt-compress" }
+novium-virt-runtime = { path = "crates/novium-virt-runtime" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["full"] }
+anyhow = "1"
+thiserror = "1"
+tracing = "0.1"
+tracing-subscriber = "0.3"
