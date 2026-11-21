@@ -17,6 +17,7 @@
 *.dylib
 *.a
 *.cubin
+*.fatbin
 /build/
 /build-dbg/
 CMakeFiles/

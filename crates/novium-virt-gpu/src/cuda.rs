@@ -28,6 +28,15 @@ use libloading::{Library, Symbol};
 use std::ffi::c_void;
 use std::sync::Mutex;
 
+/// Optional multi-architecture fatbin built by `make -C cxx/cuda` (CUDA 12.9).
+/// The driver picks the native cubin for the current GPU; the embedded PTX
+/// below stays as the fallback and is the only path in default builds.
+#[cfg(feature = "cuda-fatbin")]
+const CUDA_FATBIN: &[u8] = include_bytes!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../cxx/cuda/kernels.fatbin"
+));
+
 // ---------------------------------------------------------------------------
 // Embedded PTX (compiled by the CUDA driver at load time; no nvcc required).
 // sm_50 targets the Maxwell GTX 960M (compute capability 5.0). Maxwell is
@@ -537,6 +546,20 @@ impl CudaBackend {
                 .into_owned()
         };
 
+        // Report the actual compute capability so multi-GPU deployments can
+        // confirm which architecture the driver selected for the kernels.
+        let cu_get_attr: Option<Symbol<unsafe extern "C" fn(*mut i32, i32, i32) -> i32>> =
+            unsafe { lib.get(b"cuDeviceGetAttribute") }.ok();
+        let (mut cc_major, mut cc_minor) = (0i32, 0i32);
+        let cc_major_ok = cu_get_attr
+            .as_ref()
+            .map(|f| unsafe { f(&mut cc_major, 75, dev) } == 0)
+            .unwrap_or(false);
+        let cc_minor_ok = cu_get_attr
+            .as_ref()
+            .map(|f| unsafe { f(&mut cc_minor, 76, dev) } == 0)
+            .unwrap_or(false);
+
         let cu_ctx_create: Symbol<unsafe extern "C" fn(*mut u64, u32, i32) -> i32> =
             unsafe { lib.get(b"cuCtxCreate_v2") }?;
         let mut ctx = 0u64;
@@ -545,7 +568,12 @@ impl CudaBackend {
             anyhow::bail!("cuCtxCreate failed with error {}", result);
         }
 
-        tracing::info!(device = device_id, name = %device_name, "CUDA backend initialized");
+        let arch = if cc_major_ok && cc_minor_ok {
+            format!("sm_{}{}", cc_major, cc_minor)
+        } else {
+            "unknown".to_string()
+        };
+        tracing::info!(device = device_id, name = %device_name, arch = %arch, "CUDA backend initialized");
         Ok(Self {
             lib,
             ctx: Mutex::new(ctx),
@@ -601,9 +629,27 @@ impl CudaBackend {
         let name_c = std::ffi::CString::new(name)?;
 
         let mut module = 0u64;
-        let r = unsafe { cu_module_load_data(&mut module, ptx_c.as_ptr() as *const c_void) };
-        if r != 0 {
-            anyhow::bail!("cuModuleLoadData({}) failed with error {}", name, r);
+
+        // Prefer the native cubin for this GPU from the multi-arch fatbin.
+        #[cfg(feature = "cuda-fatbin")]
+        let fat_ok = {
+            let load_fat: Symbol<unsafe extern "C" fn(*mut u64, *const c_void) -> i32> =
+                unsafe { self.lib.get(b"cuModuleLoadFatBinary") }?;
+            let r = unsafe { load_fat(&mut module, CUDA_FATBIN.as_ptr() as *const c_void) };
+            if r != 0 {
+                tracing::warn!("cuModuleLoadFatBinary failed ({}); falling back to PTX JIT", r);
+                module = 0;
+            }
+            r == 0
+        };
+        #[cfg(not(feature = "cuda-fatbin"))]
+        let fat_ok = false;
+
+        if !fat_ok {
+            let r = unsafe { cu_module_load_data(&mut module, ptx_c.as_ptr() as *const c_void) };
+            if r != 0 {
+                anyhow::bail!("cuModuleLoadData({}) failed with error {}", name, r);
+            }
         }
 
         let mut function = 0u64;
