@@ -5,7 +5,9 @@
 //! REAL device kernels via runtime PTX JIT (`cuModuleLoadData` +
 //! `cuModuleGetFunction` + `cuLaunchKernel`).
 //! No `nvcc` and no CUDA SDK are required: the PTX is embedded below and JIT-ed
-//! by the driver. If any step fails (driver missing, JIT error, launch error,
+//! by the driver. Kernels are compiled for `sm_50` (Maxwell, e.g. GTX 960M) so
+//! they load on compute-capability 5.0 devices with the CUDA 12.9 driver.
+//! If any step fails (driver missing, JIT error, launch error,
 //! sync error) the op falls back to the exact same host kernels used by
 //! `novium-virt-kernels` (D2H -> CPU -> H2D) and logs a warning. These ops never
 //! silently succeed without doing the computation. `cuCtxGetCurrent` is not
@@ -28,7 +30,9 @@ use std::sync::Mutex;
 
 // ---------------------------------------------------------------------------
 // Embedded PTX (compiled by the CUDA driver at load time; no nvcc required).
-// sm_52 keeps the kernels loadable on virtually every supported GPU.
+// sm_50 targets the Maxwell GTX 960M (compute capability 5.0). Maxwell is
+// deprecated but still JIT-supported by the CUDA 12.9 driver; PTX is not
+// backward compatible, so sm_52 PTX would fail to load on this GPU.
 // ---------------------------------------------------------------------------
 
 /// One thread per row. Thread `row` reduces that row's sum of squares, then
@@ -37,7 +41,7 @@ use std::sync::Mutex;
 /// a multiple of the row width) are copied through by thread 0.
 const PTX_RMS_NORM: &str = r#"
 .version 7.0
-.target sm_52
+.target sm_50
 .address_size 64
 
 .visible .entry rms_norm_f32(
@@ -96,7 +100,7 @@ L_sum:
 L_sum_end:
 
     // inv = rsqrt(sum / n + eps) == 1.0 / sqrt(...) in rmsnorm_inplace.
-    cvt.f32.u32 %f5, %r5;
+    cvt.rn.f32.u32 %f5, %r5;
     div.rn.f32 %f6, %f2, %f5;
     add.f32 %f7, %f6, %f1;
     rsqrt.approx.f32 %f8, %f7;
@@ -147,7 +151,7 @@ L_exit:
 /// `angle = pos * pow(theta, -i/head_dim)`, matching `rope_inplace`.
 const PTX_ROPE: &str = r#"
 .version 7.0
-.target sm_52
+.target sm_50
 .address_size 64
 
 .visible .entry rope_f32(
@@ -177,14 +181,14 @@ const PTX_ROPE: &str = r#"
     @%p0 bra L_exit;
 
     shl.b32 %r8, %r7, 1;                 // i = 2 * pair
-    cvt.f32.u32 %f2, %r8;
-    cvt.f32.u32 %f3, %r1;
+    cvt.rn.f32.u32 %f2, %r8;
+    cvt.rn.f32.u32 %f3, %r1;
     div.rn.f32 %f4, %f2, %f3;            // i / head_dim
     neg.f32 %f4, %f4;
     lg2.approx.f32 %f5, %f1;             // log2(theta)
     mul.f32 %f6, %f5, %f4;
     ex2.approx.f32 %f7, %f6;             // theta^(-i/head_dim)
-    cvt.f32.u32 %f8, %r2;                // pos
+    cvt.rn.f32.u32 %f8, %r2;             // pos
     mul.f32 %f9, %f8, %f7;               // angle
 
     cos.approx.f32 %f10, %f9;
@@ -214,7 +218,7 @@ L_exit:
 /// `silu(z) = z / (1 + exp(-z))`, matching `silu_mul_into`.
 const PTX_SILU_MUL: &str = r#"
 .version 7.0
-.target sm_52
+.target sm_50
 .address_size 64
 
 .visible .entry silu_mul_f32(
@@ -276,7 +280,7 @@ L_exit:
 /// physical blocks are skipped, matching `novium_virt_kernels`.
 const PTX_PAGED_ATTENTION: &str = r#"
 .version 7.0
-.target sm_52
+.target sm_50
 .address_size 64
 
 .visible .entry paged_attention_f32(
@@ -1385,7 +1389,7 @@ mod tests {
     fn test_embedded_ptx_and_byte_helpers() {
         for ptx in [PTX_RMS_NORM, PTX_ROPE, PTX_SILU_MUL, PTX_PAGED_ATTENTION] {
             assert!(ptx.contains(".version 7.0"));
-            assert!(ptx.contains(".target sm_52"));
+            assert!(ptx.contains(".target sm_50"));
             assert!(ptx.contains(".visible .entry"));
             assert!(ptx.contains("ret;"));
         }

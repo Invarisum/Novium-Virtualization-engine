@@ -16,6 +16,7 @@
 *.so
 *.dylib
 *.a
+*.cubin
 /build/
 /build-dbg/
 CMakeFiles/
