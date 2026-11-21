@@ -64,6 +64,7 @@ impl Pool {
 
 /// Raw-pointer wrapper for safely moving a slice view into a pooled job.
 /// The caller must guarantee the pointed-to memory outlives the job batch.
+#[derive(Clone, Copy)]
 pub struct SendPtr<T>(*mut T);
 unsafe impl<T> Send for SendPtr<T> {}
 
@@ -76,6 +77,7 @@ impl<T> SendPtr<T> {
     }
 }
 
+#[derive(Clone, Copy)]
 pub struct SendConstPtr<T>(*const T);
 unsafe impl<T> Send for SendConstPtr<T> {}
 

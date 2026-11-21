@@ -44,3 +44,24 @@ The original path did ~0.15–0.62 tok/s decode and ~1.3 tok/s prefill. Key fixe
 Output remains correct: all four GGUFs match llama.cpp b12359 logits
 (cosine 0.9987–0.99999, argmax `12095` `" Paris"`), and the full 32-check
 feature audit passes.
+
+## Memory-bandwidth analysis (decode)
+
+At ~1.15 GB of f16 weights per token (840 MB layers + 311 MB head), dual-channel
+DDR4-2666 (~34 GB/s realistic) implies a ~25–30 tok/s ceiling. Measured:
+
+- **Head projection**: 311 MB in ~12 ms ⇒ **~25 GB/s** — essentially at the
+  memory ceiling.
+- **28 transformer layers**: 840 MB in ~115 ms ⇒ **~7 GB/s** — only ~20% of
+  available bandwidth.
+
+The gap is dispatch granularity: each layer issues 7 matvecs × 6 worker jobs,
+so ~1176 small pool jobs per token; each worker streams only 0.3–3 MB per job.
+A fused Q/K/V and gate/up dispatch (3 matvecs per pool round) was tried and
+made decode *worse* (~6.4 vs 8.0 tok/s), apparently from cache thrashing across
+three concurrent weight working sets. Single-threaded layers were also slower.
+
+Reaching the theoretical 20+ tok/s needs a deeper redesign (fused per-layer
+kernels or multi-token verification), not just SIMD tuning. Note also that the
+measurement host runs a competing `qemu-system-x86_64` VM and browsers, so
+short-run numbers vary substantially (4–8 tok/s observed).
