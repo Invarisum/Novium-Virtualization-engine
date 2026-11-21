@@ -672,6 +672,7 @@ dependencies = [
  "novium-virt-runtime",
  "novium-virt-serve",
  "serde",
+ "serde_json",
  "tokio",
  "tracing",
  "tracing-subscriber",

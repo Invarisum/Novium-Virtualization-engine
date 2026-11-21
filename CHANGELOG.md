@@ -10,6 +10,9 @@ and this project adheres to [Semantic Versioning](docs/SEMVER.md).
 
 ### Added
 
+- HTTP guided decoding: `response_format` on chat/completions and
+  `output_format` on messages are parsed into per-request JSON-Schema/regex
+  constraints; each batch request tracks its own `GuidedState`.
 - Repository foundation: security policy, contribution guide, API /
   architecture / semver documentation, container and Kubernetes deployment
   manifests, systemd unit, installer scripts, and release automation.
@@ -36,6 +39,9 @@ and this project adheres to [Semantic Versioning](docs/SEMVER.md).
 - Guided mask validated raw GGUF symbols while `advance` used decoded text;
   both now use a decoded vocab, whitespace tokens are rejected for JSON, and
   an all-masked step fails open instead of silently returning token 0.
+- Guided state was shared across all requests in a batch, so one request's
+  schema corrupted another's; constraints are now per-request throughout
+  `BatchEngine` (including `decode_batch` via `DecodeItem.guided`).
 - Two-channel CPU scheduler deadlock: workers slept on the wrong lane when
   urgent work arrived later; replaced with a single channel that always wakes
   a worker, draining pending jobs by priority.

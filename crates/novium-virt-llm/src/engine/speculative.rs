@@ -238,6 +238,7 @@ fn verify_batched(
             req_id,
             token: tok,
             pos: base_pos + i,
+            guided: None,
             // Use the committed prefix as sampling history to match the
             // sequential verifier's sampling context exactly.
             history: prefix.to_vec(),

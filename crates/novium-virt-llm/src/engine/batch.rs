@@ -33,6 +33,8 @@ pub struct RequestOptions {
     pub max_tokens: usize,
     pub stop: Vec<String>,
     pub deadline_ms: Option<u64>,
+    /// Per-request constrained decoding (JSON schema / regex).
+    pub guided: Option<novium_virt_serve::GuidedSpec>,
 }
 
 impl Default for RequestOptions {
@@ -42,6 +44,7 @@ impl Default for RequestOptions {
             max_tokens: 256,
             stop: Vec::new(),
             deadline_ms: None,
+            guided: None,
         }
     }
 }
@@ -99,6 +102,8 @@ struct Request {
     /// Full sequence resident in the KV cache: prompt + generated tokens.
     input: Vec<u32>,
     params: SamplingParams,
+    /// Per-request constrained-decoding state, independent of the engine global.
+    guided: Option<crate::sampling::guided::GuidedState>,
     max_tokens: usize,
     pos: usize,
     generated: Vec<u32>,
@@ -445,11 +450,37 @@ impl BatchEngine {
             .deadline_ms
             .map(|ms| Instant::now() + Duration::from_millis(ms));
         let input = tokens.clone();
+        let guided = match &options.guided {
+            Some(novium_virt_serve::GuidedSpec::Json(schema)) => {
+                match crate::sampling::guided::GuidedState::new(
+                    &crate::sampling::guided::GuidedMode::Json(schema.clone()),
+                ) {
+                    Ok(s) => Some(s),
+                    Err(e) => {
+                        tracing::warn!(error = %e, "invalid JSON guided schema; ignoring");
+                        None
+                    }
+                }
+            }
+            Some(novium_virt_serve::GuidedSpec::Regex(pattern)) => {
+                match crate::sampling::guided::GuidedState::new(
+                    &crate::sampling::guided::GuidedMode::Regex(pattern.clone()),
+                ) {
+                    Ok(s) => Some(s),
+                    Err(e) => {
+                        tracing::warn!(error = %e, "invalid regex guided pattern; ignoring");
+                        None
+                    }
+                }
+            }
+            None => None,
+        };
         let req = Request {
             id,
             tokens,
             input,
             params,
+            guided,
             max_tokens: options.max_tokens,
             pos: 0,
             generated: Vec::new(),
@@ -636,6 +667,7 @@ impl BatchEngine {
                                 pos,
                                 params: req.params.clone(),
                                 history: req.input.clone(),
+                                guided: req.guided.clone(),
                             },
                         ));
                     }
@@ -670,6 +702,9 @@ impl BatchEngine {
                     continue;
                 }
                 let next = *next;
+                if let Some(state) = req.guided.as_mut() {
+                    state.advance(&engine.tokenizer.decode(&[next]));
+                }
                 req.last = next;
                 req.generated.push(next);
                 req.input.push(next);
@@ -728,12 +763,20 @@ impl BatchEngine {
                     }
                 }
                 let mut logits = engine.logits(&req.hidden);
-                engine.mask_logits(&mut logits);
+                if let Some(state) = req.guided.as_ref() {
+                    engine.mask_logits_with(state, &mut logits);
+                } else {
+                    engine.mask_logits(&mut logits);
+                }
                 crate::graph::softmax(&mut logits);
                 req.last =
                     crate::sampling::sample(&logits, &req.params, &mut engine.rng, &req.input)
                         as u32;
-                engine.guided_advance(req.last);
+                if let Some(state) = req.guided.as_mut() {
+                    state.advance(&engine.tokenizer.decode(&[req.last]));
+                } else {
+                    engine.guided_advance(req.last);
+                }
                 req.generated.push(req.last);
                 req.input.push(req.last);
                 req.phase = Phase::Decode {
@@ -844,11 +887,15 @@ impl TextGenerator for BatchEngine {
             ..SamplingParams::default()
         };
         Ok(self
-            .submit_with_stop(
+            .submit_with_options(
                 tokens,
                 sampling,
-                params.max_tokens.unwrap_or(256),
-                params.stop.unwrap_or_default(),
+                RequestOptions {
+                    max_tokens: params.max_tokens.unwrap_or(256),
+                    stop: params.stop.unwrap_or_default(),
+                    guided: params.guided,
+                    ..RequestOptions::default()
+                },
             )
             .1)
     }

@@ -434,6 +434,7 @@ pub fn run(model: &str, prompt: &str, filter: &str) -> Result<()> {
                 pos: ids.len(),
                 history: ids.clone(),
                 params: bat.params.clone(),
+                guided: None,
             }];
             let out = bat.decode_batch(&mut items)?;
             assert_eq!(
@@ -702,6 +703,75 @@ pub fn run(model: &str, prompt: &str, filter: &str) -> Result<()> {
     });
 
     // ---- local-network (loopback) paths -----------------------------------
+    add!("http_guided_response_format", {
+        let model = model.clone();
+        move || {
+            use novium_virt_llm::engine::batch::RequestOptions;
+            use novium_virt_serve::{guided_from_response_format, GenParams, GuidedSpec};
+
+            // Parse OpenAI-style response_format into a GuidedSpec.
+            let j: serde_json::Value = serde_json::from_str(
+                r#"{"type":"json_schema","json_schema":{"schema":{"type":"object","properties":{"name":{"type":"string"}},"required":["name"]}}}"#,
+            )?;
+            assert!(matches!(
+                guided_from_response_format(&j),
+                Some(GuidedSpec::Json(_))
+            ));
+            let r: serde_json::Value =
+                serde_json::from_str(r#"{"type":"regex","pattern":"[0-9]{3}"}"#)?;
+            assert!(matches!(
+                guided_from_response_format(&r),
+                Some(GuidedSpec::Regex(_))
+            ));
+
+            // GenParams carries the guided spec through into a batch request.
+            let gp = GenParams {
+                temperature: Some(0.0),
+                max_tokens: Some(8),
+                guided: guided_from_response_format(&j),
+                ..GenParams::default()
+            };
+            assert!(gp.guided.is_some());
+
+            // The batch engine applies per-request state: JSON output starts '{'.
+            let mut e = load_engine(&model, false, 2048, None)?;
+            e.params.temperature = 0.0;
+            let ids = e.tokenizer.encode("Return a record");
+            let batch =
+                novium_virt_llm::BatchEngine::new(e, novium_virt_llm::BatchConfig::default());
+            let (_id, mut rx) = batch.submit_with_options(
+                ids,
+                SamplingParams::deterministic(5),
+                RequestOptions {
+                    max_tokens: 12,
+                    guided: gp.guided.clone(),
+                    ..RequestOptions::default()
+                },
+            );
+            let mut text = String::new();
+            for _ in 0..500 {
+                batch.tick()?;
+                while let Ok(ev) = rx.try_recv() {
+                    text.push_str(&ev.text);
+                    if ev.finish {
+                        break;
+                    }
+                }
+                if !text.is_empty() && text.trim_start().starts_with('{') {
+                    break;
+                }
+            }
+            assert!(
+                text.trim_start().starts_with('{'),
+                "HTTP-guided batch output must start with '{{', got {text:?}"
+            );
+            Ok(format!(
+                "guided spec parsed + applied, out={:?}",
+                &text[..text.len().min(40)]
+            ))
+        }
+    });
+
     add!("async_priority_lanes", {
         let model = model.clone();
         move || {

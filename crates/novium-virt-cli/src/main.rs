@@ -296,6 +296,7 @@ async fn main() -> Result<()> {
                 pos: ids.len(),
                 history: ids.clone(),
                 params: eng2.params.clone(),
+                guided: None,
             }];
             let out = eng2.decode_batch(&mut items)?;
             println!("batch     t0={} t1={}", t0, out[0]);

@@ -102,6 +102,8 @@ pub struct DecodeItem {
     pub pos: usize,
     pub params: SamplingParams,
     pub history: Vec<u32>,
+    /// Per-request constrained-decoding state. `None` means unconstrained.
+    pub guided: Option<crate::sampling::guided::GuidedState>,
 }
 
 impl pipeline::PipelineCompute for InferenceEngine {
@@ -532,6 +534,20 @@ impl InferenceEngine {
         if let Some(state) = &self.guided {
             apply_guided_mask(logits, &state.mask(&self.guided_vocab));
         }
+    }
+
+    /// Apply a specific guided state (used for per-request constraints).
+    pub fn mask_logits_with(
+        &mut self,
+        state: &crate::sampling::guided::GuidedState,
+        logits: &mut [f32],
+    ) {
+        if self.guided_vocab.is_empty() {
+            self.guided_vocab = (0..self.tokenizer.vocab_size())
+                .map(|id| self.tokenizer.decode(&[id as u32]))
+                .collect();
+        }
+        apply_guided_mask(logits, &state.mask(&self.guided_vocab));
     }
 
     pub fn guided_advance(&mut self, token: u32) {
@@ -1356,10 +1372,18 @@ impl InferenceEngine {
         let mut out = Vec::with_capacity(batch);
         for (i, item) in items.iter().enumerate() {
             let mut logits = logits_batch[i * vocab..(i + 1) * vocab].to_vec();
-            self.mask_logits(&mut logits);
+            if let Some(state) = &item.guided {
+                self.mask_logits_with(state, &mut logits);
+            } else {
+                self.mask_logits(&mut logits);
+            }
             softmax(&mut logits);
             let next = sample(&logits, &item.params, &mut self.rng, &item.history) as u32;
-            self.guided_advance(next);
+            if item.guided.is_some() {
+                // Per-item state is advanced by the caller after commit.
+            } else {
+                self.guided_advance(next);
+            }
             out.push(next);
         }
         Ok(out)
