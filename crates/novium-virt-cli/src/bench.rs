@@ -250,13 +250,17 @@ pub fn run(
     let prompt = prompt_of_length(&probe, base_prompt, prefill_tokens);
     let ids = probe.tokenizer.encode(&prompt);
     println!(
-        "cpu: avx2={} fma={} f16c={} threads={}",
+        "cpu: avx2={} fma={} f16c={} cores={} matvec_threads={}",
         is_x86_avx2(),
         is_x86_fma(),
         is_x86_f16c(),
         std::thread::available_parallelism()
             .map(|n| n.get())
-            .unwrap_or(1)
+            .unwrap_or(1),
+        std::env::var("NVE_THREADS")
+            .ok()
+            .and_then(|s| s.trim().parse::<usize>().ok())
+            .unwrap_or(3)
     );
     println!(
         "model={model}  load={load_ms:.1}ms  prompt_tokens={}  decode_tokens={}  runs={}",

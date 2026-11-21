@@ -120,18 +120,16 @@ impl pipeline::PipelineCompute for InferenceEngine {
     }
 }
 
-/// CPU worker count for parallel matvecs. `NVE_THREADS` overrides auto-detection.
+/// CPU worker count for parallel matvecs. `NVE_THREADS` overrides the default.
+/// Fixed at 3: on the target 6-core machine it gave the lowest TTFT (~1.28 s
+/// for a 128-token prompt vs ~1.51 s at 2 threads and ~1.33 s at 6), and more
+/// workers add dispatch contention without improving the memory-bound decode.
 fn matvec_threads() -> usize {
     std::env::var("NVE_THREADS")
         .ok()
         .and_then(|s| s.trim().parse::<usize>().ok())
         .filter(|&n| n >= 1)
-        .unwrap_or_else(|| {
-            std::thread::available_parallelism()
-                .map(|n| n.get())
-                .unwrap_or(1)
-                .min(8)
-        })
+        .unwrap_or(3)
 }
 
 fn cached_weight<'a>(
