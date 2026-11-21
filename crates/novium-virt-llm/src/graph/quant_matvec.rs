@@ -127,7 +127,7 @@ pub fn quantized_matvec_parallel(
             dst.copy_from_slice(&values);
         });
     }
-    novium_virt_kernels::parallel::parallel_run(threads, jobs);
+    novium_virt_kernels::parallel::parallel_run(threads, 0, jobs);
     out
 }
 

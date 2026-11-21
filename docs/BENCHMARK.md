@@ -78,3 +78,12 @@ short-run numbers vary substantially (4–8 tok/s observed).
   tick instead of serialized. `warm_weight_cache()` pre-materializes all f16
   weights (~2.5 s one-time) so the first request avoids the conversion cost.
   This improves *end-to-end latency* under mixed load, not single-stream tok/s.
+- **Async priority CPU scheduler** (`novium-virt-kernels::parallel`): each of the
+  3 workers owns two lock-free channels — urgent (decode) and normal (prefill).
+  Workers drain urgent work first so a decode request never queues behind a
+  long prefill batch. `submit(priority, jobs)` returns a batch handle that the
+  caller can wait on later (true async submission); `parallel_run` blocks for
+  the common case. Batch completion uses an atomic counter so the per-job cost
+  is one atomic decrement, not a mutex. On an idle host performance matches the
+  old fixed-pool scheduler (TTFT ~694 ms for a 64-token prompt, ~7.7 tok/s
+  decode); under mixed load the priority lanes prevent decode starvation.

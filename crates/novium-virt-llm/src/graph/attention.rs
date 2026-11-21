@@ -318,7 +318,7 @@ pub fn matvec_parallel(
             }
         });
     }
-    novium_virt_kernels::parallel::parallel_run(threads, jobs);
+    novium_virt_kernels::parallel::parallel_run(threads, 0, jobs);
     out
 }
 
@@ -369,7 +369,7 @@ pub fn matvec_parallel_f16(
             }
         });
     }
-    novium_virt_kernels::parallel::parallel_run(threads, jobs);
+    novium_virt_kernels::parallel::parallel_run(threads, 0, jobs);
     out
 }
 

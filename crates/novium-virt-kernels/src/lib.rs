@@ -996,7 +996,7 @@ pub fn matmul_f32_parallel(
             }
         });
     }
-    parallel::parallel_run(threads, jobs);
+    parallel::parallel_run(threads, 0, jobs);
 }
 
 /// C[m,n] += bias[n] (broadcast add).
