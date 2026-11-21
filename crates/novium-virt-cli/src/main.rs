@@ -1,6 +1,7 @@
 //! `nve` CLI: mesh demo, generation, and HTTP serving.
 mod bench;
 mod feature_check;
+mod overlap;
 
 use anyhow::{anyhow, Result};
 use novium_virt_core::edge::EdgeProfile;
@@ -231,6 +232,15 @@ async fn main() -> Result<()> {
                 println!("{} {:?}", l, &h[..4.min(h.len())]);
                 let _ = engine.kv_store.free_request(rid);
             }
+        }
+        "overlap" => {
+            let model_path = arg(&args, "--model", "");
+            if model_path.is_empty() {
+                return Err(anyhow!("--model <file.gguf> required"));
+            }
+            let prefill: usize = arg(&args, "--prefill-tokens", "256").parse()?;
+            let decode: usize = arg(&args, "--decode-tokens", "8").parse()?;
+            overlap::run(&model_path, prefill, decode)?;
         }
         "bench" => {
             let model_path = arg(&args, "--model", "");

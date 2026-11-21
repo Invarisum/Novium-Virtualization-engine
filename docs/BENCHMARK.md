@@ -65,3 +65,16 @@ Reaching the theoretical 20+ tok/s needs a deeper redesign (fused per-layer
 kernels or multi-token verification), not just SIMD tuning. Note also that the
 measurement host runs a competing `qemu-system-x86_64` VM and browsers, so
 short-run numbers vary substantially (4–8 tok/s observed).
+
+### Structural experiments
+
+- **Fused Q/K/V and gate/up weights into one contiguous f16 buffer** (one pool
+  dispatch per group, one large stream per worker): measured *slower*
+  (~5.6 tok/s) than separate matvecs (~8 tok/s) on this host — reverted.
+- **Async prefill/decode overlap**: `nve overlap` submits a short critical
+  decode request and a long prefill request to the continuous-batching engine.
+  Verified the short request's first token appears at tick 2 and the long
+  request's first token at tick 3 — decode and prefill interleave on the same
+  tick instead of serialized. `warm_weight_cache()` pre-materializes all f16
+  weights (~2.5 s one-time) so the first request avoids the conversion cost.
+  This improves *end-to-end latency* under mixed load, not single-stream tok/s.

@@ -485,6 +485,46 @@ impl InferenceEngine {
         Ok(())
     }
 
+    /// Materialize all f16 weight copies up front. Serving paths call this so
+    /// the first request does not pay the one-time dequantization cost, and the
+    /// cache is shared by every subsequent prefill/decode request.
+    pub fn warm_weight_cache(&mut self) -> Result<()> {
+        let layers = self.model.config().num_layers;
+        let mut names = Vec::new();
+        for layer in 0..layers {
+            let found = layer_tensor_names(&self.model, layer);
+            for key in [
+                "attn_q.weight",
+                "attn_k.weight",
+                "attn_v.weight",
+                "attn_output.weight",
+                "ffn_gate.weight",
+                "ffn_up.weight",
+                "ffn_down.weight",
+            ] {
+                if let Some(name) = found.get(key) {
+                    names.push(name.clone());
+                }
+            }
+        }
+        names.push(self.model.tensor_name(0, "embed"));
+        for name in names {
+            if self.f16_cache.contains_key(&name) {
+                continue;
+            }
+            let w = cached_weight(&mut self.weight_cache, &self.model, &name);
+            if !w.is_empty() {
+                self.f16_cache.insert(
+                    name,
+                    w.iter()
+                        .map(|&x| crate::model::quant::f32_to_f16(x))
+                        .collect(),
+                );
+            }
+        }
+        Ok(())
+    }
+
     /// Apply the active guided mask to raw logits (before softmax).
     pub fn mask_logits(&self, logits: &mut [f32]) {
         if let Some(state) = &self.guided {
