@@ -319,7 +319,9 @@ impl ModelConfig {
             meta_str(metadata, &["nve.attention_pattern".into()]).unwrap_or_else(|| "full".into());
         let layer_loop = meta_str(metadata, &["nve.layer_loop".into()]).and_then(|s| {
             let parts: Vec<&str> = s.split(':').collect();
-            if parts.len() != 3 { return None; }
+            if parts.len() != 3 {
+                return None;
+            }
             Some(LayerLoop {
                 from: parts[0].trim().parse().ok()?,
                 to: parts[1].trim().parse().ok()?,
@@ -545,11 +547,26 @@ mod tests {
 
     #[test]
     fn layer_loop_schedule() {
-        let lp = LayerLoop { from: 2, to: 5, repeats: 3 };
-        assert_eq!(lp.schedule(8), vec![0, 1, 2, 3, 4, 2, 3, 4, 2, 3, 4, 5, 6, 7]);
-        let all = LayerLoop { from: 0, to: 4, repeats: 2 };
+        let lp = LayerLoop {
+            from: 2,
+            to: 5,
+            repeats: 3,
+        };
+        assert_eq!(
+            lp.schedule(8),
+            vec![0, 1, 2, 3, 4, 2, 3, 4, 2, 3, 4, 5, 6, 7]
+        );
+        let all = LayerLoop {
+            from: 0,
+            to: 4,
+            repeats: 2,
+        };
         assert_eq!(all.schedule(4), vec![0, 1, 2, 3, 0, 1, 2, 3]);
-        let none = LayerLoop { from: 0, to: 0, repeats: 1 };
+        let none = LayerLoop {
+            from: 0,
+            to: 0,
+            repeats: 1,
+        };
         assert_eq!(none.schedule(4), vec![0, 1, 2, 3]);
     }
 
@@ -559,7 +576,14 @@ mod tests {
         m.insert("general.architecture".into(), V::String("llama".into()));
         m.insert("nve.layer_loop".into(), V::String("1:3:2".into()));
         let cfg = ModelConfig::from_metadata(&m).unwrap();
-        assert_eq!(cfg.layer_loop, Some(LayerLoop { from: 1, to: 3, repeats: 2 }));
+        assert_eq!(
+            cfg.layer_loop,
+            Some(LayerLoop {
+                from: 1,
+                to: 3,
+                repeats: 2
+            })
+        );
     }
 
     fn sample_metadata() -> HashMap<String, V> {

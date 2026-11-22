@@ -37,6 +37,106 @@ impl CompressionFormat {
     }
 }
 
+/// Pluggable KV compressor. Implement this to add a custom codec without
+/// changing the store or engine code. `decompress` must invert `compress` for
+/// the given output element count.
+pub trait KvCompressor: Send + Sync {
+    fn name(&self) -> &'static str;
+    fn ratio(&self) -> f32;
+    fn compress(&self, input: &[f32]) -> Vec<u8>;
+    fn decompress(&self, data: &[u8], count: usize) -> Vec<f32>;
+}
+
+/// Look up a built-in compressor by its short name. Returns `None` for unknown
+/// names so callers can implement custom codecs separately.
+pub fn compressor_by_name(name: &str) -> Option<Box<dyn KvCompressor>> {
+    let format = match name {
+        "none" | "raw" => CompressionFormat::None,
+        "fp16" => CompressionFormat::Fp16,
+        "fp8_e4m3" => CompressionFormat::Fp8E4M3,
+        "fp8_e5m2" => CompressionFormat::Fp8E5M2,
+        "int8" => CompressionFormat::Int8,
+        "int4" => CompressionFormat::Int4,
+        "nvfp4" => CompressionFormat::Nvfp4,
+        _ => return None,
+    };
+    Some(Box::new(format))
+}
+
+impl KvCompressor for CompressionFormat {
+    fn name(&self) -> &'static str {
+        CompressionFormat::name(self)
+    }
+
+    fn ratio(&self) -> f32 {
+        CompressionFormat::ratio(self)
+    }
+
+    fn compress(&self, input: &[f32]) -> Vec<u8> {
+        match self {
+            Self::None => input.iter().flat_map(|f| f.to_le_bytes()).collect(),
+            Self::Fp16 => compress_fp32_to_fp16(input),
+            Self::Fp8E4M3 => compress_fp32_to_fp8_e4m3(input),
+            Self::Fp8E5M2 => compress_fp32_to_fp8_e5m2(input),
+            Self::Int8 => {
+                let (data, scale) = compress_fp32_to_int8(input);
+                let mut out = scale.to_le_bytes().to_vec();
+                out.extend(data);
+                out
+            }
+            Self::Int4 => {
+                let (data, scale) = compress_fp32_to_int4(input);
+                let mut out = scale.to_le_bytes().to_vec();
+                out.extend(data);
+                out
+            }
+            Self::Nvfp4 => {
+                let (data, scale) = compress_fp32_to_nvfp4(input);
+                let mut out = scale.to_le_bytes().to_vec();
+                out.extend(data);
+                out
+            }
+        }
+    }
+
+    fn decompress(&self, data: &[u8], count: usize) -> Vec<f32> {
+        match self {
+            Self::None => data
+                .chunks_exact(4)
+                .take(count)
+                .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                .collect(),
+            Self::Fp16 => decompress_fp16_to_fp32(data),
+            Self::Fp8E4M3 => decompress_fp8_e4m3_to_fp32(data),
+            Self::Fp8E5M2 => decompress_fp8_e5m2_to_fp32(data),
+            Self::Int8 => {
+                if data.len() < 4 {
+                    return vec![0.0; count];
+                }
+                let (scale, rest) = data.split_at(4);
+                let scale = f32::from_le_bytes([scale[0], scale[1], scale[2], scale[3]]);
+                decompress_int8_to_fp32(rest, scale)
+            }
+            Self::Int4 => {
+                if data.len() < 4 {
+                    return vec![0.0; count];
+                }
+                let (scale, rest) = data.split_at(4);
+                let scale = f32::from_le_bytes([scale[0], scale[1], scale[2], scale[3]]);
+                decompress_int4_to_fp32(rest, scale)
+            }
+            Self::Nvfp4 => {
+                if data.len() < 4 {
+                    return vec![0.0; count];
+                }
+                let (scale, rest) = data.split_at(4);
+                let scale = f32::from_le_bytes([scale[0], scale[1], scale[2], scale[3]]);
+                decompress_nvfp4_to_fp32(rest, scale)
+            }
+        }
+    }
+}
+
 pub fn compress_fp32_to_fp16(input: &[f32]) -> Vec<u8> {
     input
         .iter()
@@ -226,6 +326,21 @@ fn nvfp4_nibble_to_fp32(n: u8) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn kv_compressor_trait_roundtrip() {
+        let values: Vec<f32> = (0..64).map(|i| (i as f32 - 32.0) * 0.01).collect();
+        for name in ["none", "fp16", "int8"] {
+            let codec = compressor_by_name(name).expect(name);
+            let packed = codec.compress(&values);
+            let restored = codec.decompress(&packed, values.len());
+            assert_eq!(restored.len(), values.len(), "{name}");
+            for (a, b) in restored.iter().zip(&values) {
+                assert!((a - b).abs() < 0.05, "{name}: {a} vs {b}");
+            }
+        }
+        assert!(compressor_by_name("does-not-exist").is_none());
+    }
 
     #[test]
     fn test_fp8_e4m3_roundtrip() {

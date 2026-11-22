@@ -110,7 +110,10 @@ impl RagStore {
 
     /// Archive a document to disk (portable warm snapshot file).
     pub fn save_document(&self, index: usize, path: &std::path::Path) -> Result<()> {
-        let doc = self.docs.get(index).ok_or_else(|| anyhow!("no document {index}"))?;
+        let doc = self
+            .docs
+            .get(index)
+            .ok_or_else(|| anyhow!("no document {index}"))?;
         std::fs::write(path, doc.snapshot.to_bytes()?)?;
         Ok(())
     }
@@ -118,7 +121,12 @@ impl RagStore {
     /// Load a previously saved warm snapshot as a new document. Tokens are
     /// optional (used only for lexical retrieval; pass the original text's
     /// tokens for best results).
-    pub fn load_document(&mut self, name: &str, path: &std::path::Path, tokens: Vec<u32>) -> Result<usize> {
+    pub fn load_document(
+        &mut self,
+        name: &str,
+        path: &std::path::Path,
+        tokens: Vec<u32>,
+    ) -> Result<usize> {
         let bytes = std::fs::read(path)?;
         let snapshot = WarmSnapshot::from_bytes(&bytes)?;
         self.docs.push(Document {
@@ -149,9 +157,15 @@ impl RagStore {
         Ok(injected)
     }
 
-    pub fn len(&self) -> usize { self.docs.len() }
-    pub fn is_empty(&self) -> bool { self.docs.is_empty() }
-    pub fn names(&self) -> Vec<&str> { self.docs.iter().map(|d| d.name.as_str()).collect() }
+    pub fn len(&self) -> usize {
+        self.docs.len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.docs.is_empty()
+    }
+    pub fn names(&self) -> Vec<&str> {
+        self.docs.iter().map(|d| d.name.as_str()).collect()
+    }
 }
 
 #[cfg(test)]

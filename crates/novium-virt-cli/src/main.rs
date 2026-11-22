@@ -270,7 +270,10 @@ async fn main() -> Result<()> {
             let gamma: usize = arg(&args, "--gamma", "4").parse()?;
             let runs: usize = arg(&args, "--runs", "2").parse()?;
             let batched = !args.iter().any(|a| a == "--sequential");
-            bench::spec_bench(&target, &draft, &prompt, decode, gamma, runs, batched)?;
+            let ngram = args.iter().any(|a| a == "--ngram");
+            bench::spec_bench(
+                &target, &draft, &prompt, decode, gamma, runs, batched, ngram,
+            )?;
         }
         "bench" => {
             let model_path = arg(&args, "--model", "");
@@ -291,7 +294,9 @@ async fn main() -> Result<()> {
             }
             let mut engine = load_engine(&model_path, false, 2048, None)?;
             let control = novium_virt_serve::EngineControl {
-                temperature: optional(&args, "--temperature").map(|s| s.parse()).transpose()?,
+                temperature: optional(&args, "--temperature")
+                    .map(|s| s.parse())
+                    .transpose()?,
                 kv_quantized: flag_bool(&args, "--kv-quant", "--no-kv-quant"),
                 fused_qkv: flag_bool(&args, "--fused-qkv", "--no-fused-qkv"),
                 fusion_enabled: flag_bool(&args, "--fusion", "--no-fusion"),
@@ -300,6 +305,12 @@ async fn main() -> Result<()> {
                     .map(|s| s.parse())
                     .transpose()?,
                 cpu_priority: optional(&args, "--cpu-priority")
+                    .map(|s| s.parse())
+                    .transpose()?,
+                max_tokens: optional(&args, "--max-tokens")
+                    .map(|s| s.parse())
+                    .transpose()?,
+                attention_window: optional(&args, "--attn-window")
                     .map(|s| s.parse())
                     .transpose()?,
                 speculative: None,

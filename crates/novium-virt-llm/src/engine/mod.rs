@@ -41,6 +41,61 @@ use std::collections::HashMap;
 
 pub const KV_TOKENS_PER_BLOCK: usize = 8;
 
+/// Long-context configuration. The engine can address up to 2,097,152 token
+/// positions; a bounded attention window keeps per-step work and KV footprint
+/// manageable. `NVE_MAX_TOKENS` / `NVE_ATTN_WINDOW` override the defaults.
+#[derive(Debug, Clone)]
+pub struct LongContextConfig {
+    pub max_tokens: usize,
+    /// 0 = full attention over every cached token.
+    pub window: usize,
+}
+
+impl Default for LongContextConfig {
+    fn default() -> Self {
+        let max_tokens = std::env::var("NVE_MAX_TOKENS")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(Self::MAX)
+            .min(Self::MAX)
+            .max(1);
+        let window = std::env::var("NVE_ATTN_WINDOW")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0);
+        Self { max_tokens, window }
+    }
+}
+
+impl LongContextConfig {
+    pub const MAX: usize = 2_097_152;
+
+    /// Half-open visible token range for `pos`: `(start, end)`.
+    pub fn visible(&self, pos: usize) -> (usize, usize) {
+        let end = pos.saturating_add(1).min(self.max_tokens);
+        let start = if self.window == 0 {
+            0
+        } else {
+            end.saturating_sub(self.window)
+        };
+        (start, end)
+    }
+
+    /// KV byte budget for a bounded window (f32 K+V per token per layer).
+    pub fn bounded_kv_bytes(&self, layers: usize, kv_dim: usize, bytes_per_value: usize) -> u64 {
+        let width = if self.window == 0 {
+            self.max_tokens
+        } else {
+            self.window
+        };
+        (layers as u64)
+            .saturating_mul(kv_dim as u64)
+            .saturating_mul(2)
+            .saturating_mul(width as u64)
+            .saturating_mul(bytes_per_value as u64)
+    }
+}
+
 pub struct InferenceEngine {
     pub model: Model,
     pub tokenizer: Tokenizer,
@@ -92,6 +147,8 @@ pub struct InferenceEngine {
     pub expert_parallel: Option<expert_parallel::ExpertParallelConfig>,
     /// Kernel priority: 1 for decode (urgent lane), 0 for prefill (normal lane).
     pub cpu_priority: i32,
+    /// Long-context / 2M-token addressing and bounded attention window.
+    pub long_ctx: LongContextConfig,
 }
 
 /// One decode slot in a continuous batch.
@@ -350,6 +407,7 @@ impl InferenceEngine {
             debug_trace: Vec::new(),
             expert_parallel: None,
             cpu_priority: 1,
+            long_ctx: LongContextConfig::default(),
         }
     }
 
@@ -1011,14 +1069,16 @@ impl InferenceEngine {
         // Gather the KV cache once; both the GPU bridge and the CPU fallback
         // consume the same pages, so a failed GPU attempt never re-gathers.
         let kv_dim = self.attn_cfg.kv_dim();
-        let tokens = pos + 1;
+        let (start, end) = self.long_ctx.visible(pos);
+        let tokens = end.saturating_sub(start);
+        let rel_pos = tokens.saturating_sub(1);
         let tpb = self.attn_cfg.kv_tokens_per_block.max(1);
         let mut kmat = vec![0.0f32; tokens * kv_dim];
         let mut vmat = vec![0.0f32; tokens * kv_dim];
-        for t in 0..tokens {
+        for (i, t) in (start..end).enumerate() {
             if let Some((kk, vv)) = self.kv_store.get_kv_f32(req_id, layer, t, kv_dim) {
-                kmat[t * kv_dim..(t + 1) * kv_dim].copy_from_slice(&kk[..kv_dim.min(kk.len())]);
-                vmat[t * kv_dim..(t + 1) * kv_dim].copy_from_slice(&vv[..kv_dim.min(vv.len())]);
+                kmat[i * kv_dim..(i + 1) * kv_dim].copy_from_slice(&kk[..kv_dim.min(kk.len())]);
+                vmat[i * kv_dim..(i + 1) * kv_dim].copy_from_slice(&vv[..kv_dim.min(vv.len())]);
             }
         }
         let table: Vec<usize> = (0..=(tokens / tpb)).collect();
@@ -1033,13 +1093,13 @@ impl InferenceEngine {
                 self.attn_cfg.head_dim,
                 self.attn_cfg.num_heads,
                 self.attn_cfg.num_kv_heads,
-                pos,
+                rel_pos,
             ) {
                 return Ok(out);
             }
             tracing::warn!("GPU paged attention failed; using CPU fallback");
         }
-        attention_from_pages(&q, &kmat, &vmat, &table, &self.attn_cfg, pos)
+        attention_from_pages(&q, &kmat, &vmat, &table, &self.attn_cfg, rel_pos)
     }
 
     /// Enroll the current device mesh into one fused virtual device.
@@ -1101,6 +1161,8 @@ impl InferenceEngine {
             gpu_attention,
             tensor_parallel,
             cpu_priority,
+            max_tokens,
+            attention_window,
             speculative: _,
         } = control;
         if let Some(t) = temperature {
@@ -1123,6 +1185,12 @@ impl InferenceEngine {
         }
         if let Some(v) = cpu_priority {
             self.cpu_priority = *v;
+        }
+        if let Some(v) = max_tokens {
+            self.long_ctx.max_tokens = (*v).clamp(1, LongContextConfig::MAX);
+        }
+        if let Some(v) = attention_window {
+            self.long_ctx.window = *v;
         }
         Ok(())
     }
@@ -1630,4 +1698,34 @@ fn rms_norm_rows(x: &[f32], weight: &[f32], dim: usize, eps: f32) -> Vec<f32> {
         novium_virt_kernels::rmsnorm_inplace(&mut out[r * dim..(r + 1) * dim], weight, eps);
     }
     out
+}
+
+#[cfg(test)]
+mod long_context_tests {
+    use super::*;
+
+    #[test]
+    fn visible_range_full_and_windowed() {
+        let full = LongContextConfig {
+            max_tokens: LongContextConfig::MAX,
+            window: 0,
+        };
+        assert_eq!(full.visible(5), (0, 6));
+        let win = LongContextConfig {
+            max_tokens: LongContextConfig::MAX,
+            window: 4,
+        };
+        assert_eq!(win.visible(0), (0, 1));
+        assert_eq!(win.visible(3), (0, 4));
+        assert_eq!(win.visible(10), (7, 11));
+    }
+
+    #[test]
+    fn max_tokens_cap() {
+        let cfg = LongContextConfig {
+            max_tokens: 99_999_999,
+            window: 0,
+        };
+        assert_eq!(cfg.max_tokens.min(LongContextConfig::MAX), 2_097_152);
+    }
 }

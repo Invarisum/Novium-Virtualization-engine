@@ -159,12 +159,31 @@ shipped in NVE, "◐" = partial/library-only, "—" = not implemented.
 | GPU-native kernels | fallback only | ✓ | ✓ | ✓ | ✓ | ✓ |
 
 **Honest gaps:** no GPU/NPU-native tuned kernels (host fallbacks only), no
-n-gram/EAGLE/MTP speculation, no radix-tree prefix cache, no per-token KV
-blocks, no Tauri UI. These are the highest-value next steps.
+radix-tree prefix cache, no per-token KV blocks, no Tauri UI. These are the
+highest-value next steps.
 
-## 11. Benchmarks
+## 11. Proprietary / custom features (CPU worktree)
+
+All features below are implemented on `nve-cpu-perf`; see
+[FEATURE_ROADMAP.md](FEATURE_ROADMAP.md) for exact source locations and
+honest limitations.
+
+| Feature | Status | Notes |
+|---|---|---|
+| RAG dataset injection | shipped | `RagStore` prefills a corpus once, archives Q8_0 warm KV, injects it directly into requests |
+| Model layer looping | shipped | GGUF `nve.layer_loop="from:to:repeats"`; looped layers reuse weights and KV |
+| System RAM caching | shipped | `Model::open_tiered` + CLI `--tiered --ram-cache-mb` (RAM/SSD weight tiering) |
+| Integer MAC kernel | shipped | `dot_i16` AVX2 `_mm256_madd_epi16`; exact i32 accumulation |
+| KV up to 2M tokens | shipped | `NVE_MAX_TOKENS` (cap 2,097,152) + `NVE_ATTN_WINDOW` bounded attention |
+| Custom KV compressor | shipped | `KvCompressor` trait + `compressor_by_name` (none/fp16/fp8/int8/int4/nvfp4) |
+| Warm KV cacher | shipped | portable Q8_0 snapshots, token filters, disk save/load/inject |
+| Unified engine control | shipped | `nve control` + `POST /v1/engine/control` (temp, speculation, KV, threads…) |
+| Hybrid n-gram speculation | shipped | free hash-based drafting via `SpeculativeConfig.use_ngram` |
+
+## 12. Benchmarks
 
 See [BENCHMARK.md](BENCHMARK.md). Summary on the CPU test host (i5-8500, 6
-cores, DDR4-2666): ~110 tok/s prefill, ~8–13 tok/s decode on Qwen3-0.6B.
+cores, DDR4-2666): ~110 tok/s prefill, ~16 tok/s decode on Qwen3-0.6B
+(clean host, 6 matvec workers).
 All four Qwen3 quant files match llama.cpp b12359 logits (cosine
 0.9986–0.99999).

@@ -22,8 +22,9 @@ pub fn spec_bench(
     gamma: usize,
     runs: usize,
     batched: bool,
+    ngram: bool,
 ) -> Result<()> {
-    use novium_virt_llm::engine::speculative::{speculative_decode_with_stats, SpeculativeConfig};
+    use novium_virt_llm::engine::speculative::{speculative_decode_auto, SpeculativeConfig};
 
     let mut target = load_engine(target_path, false, 2048, None)?;
     let mut draft = load_engine(draft_path, false, 2048, None)?;
@@ -52,10 +53,12 @@ pub fn spec_bench(
             max_tokens,
             temperature: 0.0,
             use_batched_verify: batched,
+            use_ngram: ngram,
+            ngram_size: 3,
             ..SpeculativeConfig::default()
         };
         let t1 = Instant::now();
-        let (spec, stats) = speculative_decode_with_stats(&mut target, &mut draft, &ids, &cfg)?;
+        let (spec, stats) = speculative_decode_auto(&mut target, &mut draft, &ids, &cfg)?;
         let spec_ms = t1.elapsed().as_secs_f64() * 1000.0;
 
         let plain_tps = plain_tokens as f64 / (plain_ms / 1000.0);

@@ -24,9 +24,8 @@ use crate::{
     build_prompt, build_prompt_with_tools, extract_tool_calls, next_request_id, tool_prompt,
     ApiError, AppState, ChatCompletionRequest, ChatMessageResponse, Choice, CompletionRequest,
     CompletionResponse, EmbeddingData, EmbeddingRequest, EmbeddingResponse, EmbeddingUsage,
-    EngineControl,
-    GenParams, MessagesContent, MessagesRequest, MessagesResponse, MessagesUsage, Metrics,
-    ModelInfo, ModelList, ReasoningParser, RerankRequest, RerankResponse, RerankResult,
+    EngineControl, GenParams, MessagesContent, MessagesRequest, MessagesResponse, MessagesUsage,
+    Metrics, ModelInfo, ModelList, ReasoningParser, RerankRequest, RerankResponse, RerankResult,
     ServerLimits, StreamEvent, Usage,
 };
 

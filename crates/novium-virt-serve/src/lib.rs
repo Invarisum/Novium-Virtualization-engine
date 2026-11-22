@@ -142,6 +142,8 @@ pub struct EngineControl {
     pub gpu_attention: Option<bool>,
     pub tensor_parallel: Option<usize>,
     pub cpu_priority: Option<i32>,
+    pub max_tokens: Option<usize>,
+    pub attention_window: Option<usize>,
     pub speculative: Option<SpeculativeControl>,
 }
 

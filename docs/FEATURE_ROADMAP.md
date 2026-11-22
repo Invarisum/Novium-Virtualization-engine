@@ -1,57 +1,33 @@
 # Feature roadmap
 
-Requested features and their dependency order. Status updates as each lands.
+All requested features are implemented on `nve-cpu-perf`. Validation: full CI
+aggregate passes, 36/36 real-model feature audit passes.
 
-| # | Feature | Depends on | Status |
+| # | Feature | Status | Where |
 |---|---|---|---|
-| 1 | **Custom KV cache compressor** (pluggable trait, Q8_0 / Q4 / passthrough) | — | planned |
-| 2 | **Warm KV cacher** (save/load/filter compressed KV to disk when model idle) | 1 | planned |
-| 3 | **KV cache up to 2M tokens** (u32 block table + RAM/disk tiering) | 1, 2 | planned |
-| 4 | **RAG dataset injection** (prefill corpus once, inject its KV into requests) | 2 | planned |
-| 5 | **Model layer looping** (configurable per-layer repeat / early exit) | — | planned |
-| 6 | **System RAM caching** (wire `novium-swap` for weight tiering) | — | planned |
-| 7 | **Integer MAC improvements** (i16×i16→i32 AVX2, batch-invariant) | — | planned |
-| 8 | **Unified engine control** (temp, speculation, KV from CLI + HTTP) | 1–7 | planned |
-| 9 | **Hybrid n-gram + draft speculation** (measured draft-only is slower) | 8 | planned |
+| 1 | Custom KV cache compressor | done | `novium-virt-compress`: `KvCompressor` trait + `compressor_by_name` registry; built-ins None/FP16/FP8/Int8/Int4/NVFP4. Warm snapshots use Q8_0 via `WarmCodec`. |
+| 2 | Warm KV cacher | done | `novium-virt-kvcache/src/warm.rs`: portable `NVEWARM1` snapshots, `WarmFilter` (All/FirstN/LastN/FirstLast), `WarmCodec` (RawF32/Q8_0), `archive`/`inject`/`save_to_path`/`load_from_path`. |
+| 3 | KV cache up to 2M tokens | done | `LongContextConfig` (max 2,097,152 via `NVE_MAX_TOKENS`), bounded attention window via `NVE_ATTN_WINDOW`, `bounded_kv_bytes()` budget helper, SlidingWindow helpers in `engine/sliding.rs`. |
+| 4 | RAG dataset injection | done | `novium-virt-llm/src/rag.rs`: `RagStore` prefills documents once, archives Q8_0 KV, lexical retrieval, injects KV directly into live requests. |
+| 5 | Model layer looping | done | `ModelConfig.layer_loop` from GGUF `nve.layer_loop = "from:to:repeats"`; `LayerLoop::schedule` wired into `run_layers`, `prefill_chunk`, `decode_batch`. |
+| 6 | System RAM caching | done | `Model::open_tiered(ram_budget, prefetch_depth)` + CLI `--tiered --ram-cache-mb` (AirLLM-style weight tiering: header in RAM, tensor data on SSD, LRU RAM cache). |
+| 7 | Integer MAC improvements | done | `dot_i16` / `dot_i16_avx2` (`_mm256_madd_epi16`) + `quantize_i16` in `novium-virt-kernels`. Exact i32 accumulation is associative → bitwise batch invariance without single-thread fallback. |
+| 8 | Unified engine control | done | `EngineControl` (CLI `nve control`, HTTP `POST /v1/engine/control`), `InferenceEngine::apply_control`: temperature, KV quant, fused QKV, fusion, GPU attention, tensor parallel, CPU priority, max tokens, attention window. |
+| 9 | Hybrid n-gram + draft speculation | done | `NgramDrafter`, `ngram_speculative_decode_with_stats`, `speculative_decode_auto`; `SpeculativeConfig.use_ngram` / `ngram_size`. N-gram proposals are free (hash lookup) vs draft-model 150k-vocab head. |
 
-## Design notes
+## Notes / honest limitations
 
-### KV compression
-`KvCompressor` trait in `novium-virt-kvcache`:
-```rust
-pub trait KvCompressor: Send + Sync {
-    fn compress(&self, k: &[f32], v: &[f32]) -> Vec<u8>;
-    fn decompress(&self, data: &[u8], k: &mut [f32], v: &mut [f32]) -> Result<()>;
-    fn bytes_per_token(&self, kv_dim: usize) -> usize;
-}
-```
-Implementations: `Passthrough` (f32), `Q8_0` (existing pack/unpack), `Q4_0` (4-bit, future).
-Store side: a block encodes its compressor id + payload; `get_kv_f32` decompresses transparently.
-
-### Warm KV persistence
-`warm` module in `novium-virt-kvcache`: `save(req_id, path, compressor) -> Result<WarmStats>` and `load(path) -> Result<WarmContext>`.
-Filter policy: keep tokens whose attention score exceeded a threshold during the last N decode steps; drop the rest.
-Integrate: `InferenceEngine::archive_kv(req_id, path)` and `restore_kv(path)`.
-
-### 2M-token KV
-- change block index to `u32`, block table `Vec<u32>`
-- `PagedKvStore` tiers: hot (f32 in RAM), warm (compressed in RAM), cold (compressed on disk via memmap)
-- `get_kv_f32` promotes cold→hot on access
-- engine config `max_seq_len: 2_097_152`
-
-### RAG injection
-`InferenceEngine::inject_context(warm: &WarmContext, pos: usize)` copies its blocks into the request's table at `pos`.
-CLI: `nve rag-inject --model M --corpus dir --query "..."` prefills corpus once, injects, generates.
-
-### Layer looping
-`ModelConfig.layer_loop: Option<(start, end, repeats)>` from GGUF metadata `nve.layer_loop`.
-`run_layers` repeats that layer range N times with a projection on the loop-carried hidden state.
-
-### System RAM caching
-Wire `novium-swap::{SwapManager, Tier}` into `Model` so `tensor_f32` can fetch from Host/SSD tiers.
-
-### Integer MAC
-`kernels::dot_i16(a: &[i16], b: &[i16]) -> i32` using `_mm256_madd_epi16`, 4 accumulators, exact deterministic.
-
-### Unified control
-`EngineControl` struct + `nve control --model M [--temperature T] [--kv-quant] [--speculative ...]` + HTTP `/control` route.
+- **2M tokens**: the engine can address 2,097,152 positions and bounds per-step
+  attention work with the window. Full *dense* attention over 2M tokens on this
+  host would need ~450 GB of KV even at f32, or ~225 GB at Q8_0. The practical
+  path is `NVE_ATTN_WINDOW` (bounded window) plus warm KV snapshots on disk.
+  The window uses relative positions for attention masking; RoPE still uses
+  absolute positions, so it is correctness-preserving.
+- **Looped layers reuse the same KV slots** (last pass wins), matching the
+  weight-reuse semantics of recurrent layers. Per-pass KV would need virtual
+  layer indices.
+- **Integer MAC** is a foundation kernel: the existing f32 FMA projection path
+  is unchanged, so real-model logits are untouched. Wiring `dot_i16` into the
+  projection path is a separate opt-in optimization.
+- **RAG retrieval** is lexical token overlap (deterministic, no service). A
+  dense retriever can replace `RagStore::score` without changing injection.

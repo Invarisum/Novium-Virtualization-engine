@@ -253,8 +253,12 @@ impl NgramDrafter {
         out
     }
 
-    pub fn entries(&self) -> usize { self.table.len() }
-    pub fn seen(&self) -> usize { self.seen }
+    pub fn entries(&self) -> usize {
+        self.table.len()
+    }
+    pub fn seen(&self) -> usize {
+        self.seen
+    }
 }
 
 /// N-gram speculative decoding. Uses no draft model: proposals come from an
