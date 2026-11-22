@@ -353,6 +353,16 @@ impl<'a> GpuInferenceEngine<'a> {
         let t_wall = std::time::Instant::now();
         let (mut t_proj, mut t_attn, mut t_other, mut t_host) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
         let fine = std::env::var_os("NVE_FINE").is_some();
+        let gate_timing = std::env::var_os("NVE_GATE_EVENTS").is_some();
+        let fwd_events = if std::env::var_os("NVE_FWD_EVENTS").is_some() {
+            (self.backend.event_create()?, self.backend.event_create()?)
+        } else {
+            (0, 0)
+        };
+        if fwd_events.0 != 0 {
+            self.backend.event_record(fwd_events.0)?;
+        }
+        let mut gate_ms = 0f32;
         let (mut t_qk, mut t_silu, mut t_res, mut t_ffn_norm) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
         let mut tk = std::time::Instant::now();
 
@@ -471,6 +481,14 @@ impl<'a> GpuInferenceEngine<'a> {
             if fine {
                 t_ffn_norm += tf.elapsed().as_secs_f64();
             }
+            let (ga, gb) = if gate_timing {
+                (self.backend.event_create()?, self.backend.event_create()?)
+            } else {
+                (0, 0)
+            };
+            if gate_timing {
+                self.backend.event_record(ga)?;
+            }
             self.matvec(
                 &p("ffn_gate.weight"),
                 "xn",
@@ -479,6 +497,13 @@ impl<'a> GpuInferenceEngine<'a> {
                 self.dim,
             )?;
             self.matvec(&p("ffn_up.weight"), "xn", "up", self.intermediate, self.dim)?;
+            if gate_timing {
+                self.backend.event_record(gb)?;
+                self.backend.synchronize()?;
+                gate_ms += self.backend.event_elapsed_ms(ga, gb)?;
+                self.backend.event_destroy(ga)?;
+                self.backend.event_destroy(gb)?;
+            }
             let tf = std::time::Instant::now();
             self.backend.silu_mul_f32(
                 self.buf("gate")?,
@@ -520,6 +545,17 @@ impl<'a> GpuInferenceEngine<'a> {
         self.backend.copy_d2h(self.buf("logits")?, &mut logits)?;
         self.backend.synchronize()?;
         t_host += tk.elapsed().as_secs_f64();
+        if gate_timing {
+            eprintln!("GATE_EVENT pos={pos} ms={gate_ms:.6}");
+        }
+        if fwd_events.0 != 0 {
+            self.backend.event_record(fwd_events.1)?;
+            self.backend.synchronize()?;
+            let ms = self.backend.event_elapsed_ms(fwd_events.0, fwd_events.1)?;
+            self.backend.event_destroy(fwd_events.0)?;
+            self.backend.event_destroy(fwd_events.1)?;
+            eprintln!("FWD_EVENT pos={pos} ms={ms:.6}");
+        }
         if prof {
             if fine {
                 eprintln!("FINE pos={pos} qk={t_qk:.6} silu={t_silu:.6} resid={t_res:.6} ffn_norm={t_ffn_norm:.6}");

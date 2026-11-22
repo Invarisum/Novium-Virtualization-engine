@@ -3821,6 +3821,49 @@ impl CudaBackend {
         self.sync_each.store(sync, Ordering::Relaxed);
     }
 
+    /// CUDA event helpers for attributing GPU time to a kernel sequence.
+    pub fn event_create(&self) -> Result<u64> {
+        let f: Symbol<unsafe extern "C" fn(*mut u64, u32) -> i32> =
+            unsafe { self.lib.get(b"cuEventCreate") }?;
+        let mut e = 0u64;
+        let r = unsafe { f(&mut e, 0) };
+        if r != 0 {
+            anyhow::bail!("cuEventCreate failed with error {}", r);
+        }
+        Ok(e)
+    }
+
+    pub fn event_record(&self, event: u64) -> Result<()> {
+        let f: Symbol<unsafe extern "C" fn(u64, u64) -> i32> =
+            unsafe { self.lib.get(b"cuEventRecord") }?;
+        let r = unsafe { f(event, 0) };
+        if r != 0 {
+            anyhow::bail!("cuEventRecord failed with error {}", r);
+        }
+        Ok(())
+    }
+
+    pub fn event_elapsed_ms(&self, start: u64, end: u64) -> Result<f32> {
+        let f: Symbol<unsafe extern "C" fn(*mut f32, u64, u64) -> i32> =
+            unsafe { self.lib.get(b"cuEventElapsedTime") }?;
+        let mut ms = 0f32;
+        let r = unsafe { f(&mut ms, start, end) };
+        if r != 0 {
+            anyhow::bail!("cuEventElapsedTime failed with error {}", r);
+        }
+        Ok(ms)
+    }
+
+    pub fn event_destroy(&self, event: u64) -> Result<()> {
+        let f: Symbol<unsafe extern "C" fn(u64) -> i32> =
+            unsafe { self.lib.get(b"cuEventDestroy") }?;
+        let r = unsafe { f(event) };
+        if r != 0 {
+            anyhow::bail!("cuEventDestroy failed with error {}", r);
+        }
+        Ok(())
+    }
+
     /// JIT-compile `ptx`, resolve `name` and launch it. `params` is the array
     /// of pointers to kernel arguments expected by `cuLaunchKernel` (a pointer
     /// argument is a pointer to the device pointer *value*). The module is

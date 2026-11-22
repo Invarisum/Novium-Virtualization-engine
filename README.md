@@ -92,15 +92,14 @@ Validated on Linux with a GTX 960M (CC 5.0, driver 580): all embedded PTX
 kernels pass on-device checks, and the Qwen3-0.6B IQ4_NL, Q5_K_S and BF16 GGUFs
 all generate the same greedy prefix on the GPU (`Paris. The capital of ...`).
 The GPU path caches JIT modules, launches asynchronously with one sync per
-forward, uses device-to-device KV writes, and (by default) an embedded sm_50
-cubin GEMV over 4-bit packed weights dequantized in registers
-(`cxx/cuda/q4_gemv.cu`). Startup is ~12 s (host dequant + upload). Measured
-steady-state decode on this 2 GB Maxwell card is ~13 tok/s — much better than
-the original ~5 tok/s, but far below 135+ tok/s. The 4-bit kernel is ALU-bound
-on Maxwell (32 nibble decodes per block); f16 bandwidth is ~6 ms for the head
-GEMV, while 4-bit dequant costs ~14 ms. Reaching the target needs a warp-
-coalesced low-bit kernel plus per-layer kernel fusion, which this hardware's
-low ALU throughput makes hard.
+forward, uses device-to-device KV writes, an embedded sm_50 cubin for paged
+attention with four warps per head, and an f16 warp GEMV for every projection.
+The GGUF weights are dequantized to f16 on the host at load (~12 s startup) and
+stay resident in VRAM; the 4-bit cubin in this directory is an experiment and
+is **not** used by the current engine. Measured steady-state decode on this
+2 GB Maxwell card is ~35 tok/s. IQ4_NL repacking and expanded-INT8 GEMV
+experiments were slower than f16 (see `cxx/cuda/README.md`), so f16 remains the
+projection format.
 `crates/novium-virt-llm/examples/gpu_debug.rs` prints GPU top-5 logits for a
 prompt if you need to compare against the CPU path.
 
