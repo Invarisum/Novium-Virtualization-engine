@@ -133,21 +133,23 @@ fn sample_from_hidden(engine: &mut InferenceEngine, hidden: &[f32], history: &[u
 }
 
 /// Have `engine` propose up to `gamma` tokens starting at `base_pos`.
-/// `last_hidden` is the hidden state at `base_pos - 1`.
+/// `last_hidden` is the hidden state at `base_pos - 1`. Returns each token
+/// together with the hidden state produced by forwarding it, so the caller can
+/// resume after an accepted prefix without re-running those forward passes.
 fn propose(
     engine: &mut InferenceEngine,
     last_hidden: &[f32],
     base_pos: usize,
     gamma: usize,
     history: &[u32],
-) -> Result<Vec<u32>> {
+) -> Result<Vec<(u32, Vec<f32>)>> {
     let mut hidden = last_hidden.to_vec();
     let mut out = Vec::with_capacity(gamma);
     let req_id = engine.req_id;
     for i in 0..gamma {
         let tok = sample_from_hidden(engine, &hidden, history);
-        out.push(tok);
         hidden = engine.forward_transformer(tok, base_pos + i, req_id)?;
+        out.push((tok, hidden.clone()));
     }
     Ok(out)
 }
@@ -160,7 +162,10 @@ pub fn draft_tokens(
     gamma: usize,
 ) -> Result<Vec<u32>> {
     let hidden = prefill_prompt(engine, prompt)?;
-    propose(engine, &hidden, prompt.len(), gamma, prompt)
+    Ok(propose(engine, &hidden, prompt.len(), gamma, prompt)?
+        .into_iter()
+        .map(|(tok, _)| tok)
+        .collect())
 }
 
 pub fn acceptance_stats(accepted: usize, proposed: usize) -> f32 {
@@ -232,6 +237,7 @@ fn verify_batched(
     // state at base_pos - 1; this costs no KV write.
     let first = sample_from_hidden(target, last_hidden, prefix);
 
+    let hidden_sink = std::sync::Arc::new(std::sync::Mutex::new(vec![None; n]));
     let mut items = Vec::with_capacity(n);
     for (i, &tok) in drafted.iter().enumerate() {
         items.push(DecodeItem {
@@ -239,6 +245,8 @@ fn verify_batched(
             token: tok,
             pos: base_pos + i,
             guided: None,
+            hidden_out: Some(hidden_sink.clone()),
+            hidden_index: i,
             // Use the committed prefix as sampling history to match the
             // sequential verifier's sampling context exactly.
             history: prefix.to_vec(),
@@ -274,13 +282,17 @@ fn verify_batched(
         emitted.push(next[n - 1]);
     }
 
-    // `decode_batch` does not expose hidden states. Recompute the hidden state
-    // at the last KV position the target wrote for the accepted draft tokens;
-    // the caller re-forwards only the unwritten committed tail from there.
-    let mut hidden = last_hidden.to_vec();
-    for i in 0..accepted {
-        hidden = target.forward_transformer(drafted[i], base_pos + i, req_id)?;
-    }
+    // Hidden states for the accepted prefix came free from `decode_batch` via
+    // the side channel — no re-forwarding of accepted tokens is needed.
+    let hidden = if accepted > 0 {
+        hidden_sink
+            .lock()
+            .ok()
+            .and_then(|sink| sink.get(accepted - 1).and_then(|h| h.clone()))
+            .unwrap_or_else(|| last_hidden.to_vec())
+    } else {
+        last_hidden.to_vec()
+    };
     Ok((emitted, accepted, hidden))
 }
 
@@ -333,8 +345,10 @@ pub fn speculative_decode_with_stats(
         debug_assert_eq!(base_pos, draft_pos);
 
         // The draft writes all γ proposals (including soon-to-be-rejected ones)
-        // into its KV table at base_pos..base_pos+γ.
-        let drafted = propose(draft, &draft_hidden, draft_pos, gamma, &prefix)?;
+        // into its KV table at base_pos..base_pos+γ, and returns the hidden state
+        // after each one so accepted prefixes never need re-forwarding.
+        let draft_proposals = propose(draft, &draft_hidden, draft_pos, gamma, &prefix)?;
+        let drafted: Vec<u32> = draft_proposals.iter().map(|(t, _)| *t).collect();
         if std::env::var_os("NVE_SPEC_DEBUG").is_some() {
             eprintln!(
                 "SPEC round={} base={} gamma={} drafted={:?}",
@@ -395,7 +409,8 @@ pub fn speculative_decode_with_stats(
 
         // Commit as many emitted tokens as the budget / EOS allows.
         let mut stop = false;
-        for tok in emitted {
+        for tok in &emitted {
+            let tok = *tok;
             if generated.len() >= config.max_tokens {
                 break;
             }
@@ -432,9 +447,17 @@ pub fn speculative_decode_with_stats(
         }
         target_hidden = th;
 
-        let mut dh = draft_hidden;
-        for pos in base_pos..committed_len {
-            dh = draft.forward_transformer(prefix[pos], pos, draft_req)?;
+        // The draft already forwarded every accepted token in `propose`; its
+        // hidden state after the last accepted one is cached in `draft_proposals`.
+        // Only the single correction/bonus token at base_pos+accepted is new.
+        let mut dh = if accepted > 0 {
+            draft_proposals[accepted - 1].1.clone()
+        } else {
+            draft_hidden
+        };
+        if committed_len > base_pos + accepted {
+            let emit = emitted[accepted];
+            dh = draft.forward_transformer(emit, base_pos + accepted, draft_req)?;
         }
         draft_hidden = dh;
 

@@ -200,6 +200,73 @@ pub fn linear_batch(
     novium_virt_kernels::matmul_f32_parallel(x, w, y, batch, out_dim, in_dim, threads, priority);
 }
 
+/// Batched linear op over f16 weights `[out_dim, in_dim]`. Halves weight
+/// traffic versus `linear_batch`; used by batch decode once the f16 cache is
+/// warm. Result is written to `y [batch, out_dim]`.
+pub fn linear_batch_f16(
+    x: &[f32],
+    w: &[u16],
+    y: &mut [f32],
+    batch: usize,
+    in_dim: usize,
+    out_dim: usize,
+    threads: usize,
+    priority: i32,
+) {
+    if in_dim == 0 || out_dim == 0 || w.len() < in_dim * out_dim || x.len() < batch * in_dim {
+        y.fill(0.0);
+        return;
+    }
+    let x_ptr = novium_virt_kernels::parallel::SendConstPtr::new(x.as_ptr());
+    let w_ptr = novium_virt_kernels::parallel::SendConstPtr::new(w.as_ptr());
+    let y_ptr = novium_virt_kernels::parallel::SendPtr::new(y.as_mut_ptr());
+    let simd = is_x86_f16c();
+    let mut jobs = Vec::with_capacity(threads.max(1));
+    for t in 0..threads.max(1) {
+        let start = t * out_dim / threads.max(1);
+        let end = (t + 1) * out_dim / threads.max(1);
+        if start >= end {
+            continue;
+        }
+        let xp = x_ptr;
+        let wp = w_ptr;
+        let yp = y_ptr;
+        jobs.push(move || {
+            let inputs = unsafe { std::slice::from_raw_parts(xp.get(), batch * in_dim) };
+            let weights = unsafe { std::slice::from_raw_parts(wp.get(), out_dim * in_dim) };
+            let out = unsafe { std::slice::from_raw_parts_mut(yp.get(), batch * out_dim) };
+            let mut row = vec![0.0f32; in_dim];
+            for j in start..end {
+                let wrow = &weights[j * in_dim..(j + 1) * in_dim];
+                if simd {
+                    for (k, chunk) in wrow.chunks_exact(8).enumerate() {
+                        let v = unsafe {
+                            std::arch::x86_64::_mm256_cvtph_ps(std::arch::x86_64::_mm_loadu_si128(
+                                chunk.as_ptr() as *const _,
+                            ))
+                        };
+                        let mut buf = [0.0f32; 8];
+                        unsafe { std::arch::x86_64::_mm256_storeu_ps(buf.as_mut_ptr(), v) };
+                        row[k * 8..k * 8 + 8].copy_from_slice(&buf);
+                    }
+                    for k in (wrow.len() / 8) * 8..wrow.len() {
+                        row[k] = crate::model::quant::f16_to_f32(wrow[k]);
+                    }
+                } else {
+                    for (k, &v) in wrow.iter().enumerate() {
+                        row[k] = crate::model::quant::f16_to_f32(v);
+                    }
+                }
+                for i in 0..batch {
+                    out[i * out_dim + j] =
+                        novium_virt_kernels::dot_f32(&inputs[i * in_dim..(i + 1) * in_dim], &row);
+                }
+            }
+        });
+    }
+    novium_virt_kernels::parallel::parallel_run(threads, priority, jobs);
+}
+
 /// Batched requests processed through attention (single-request loops, shared KV pool).
 #[derive(Debug, Clone)]
 pub struct AttentionBatch {

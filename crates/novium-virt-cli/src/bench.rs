@@ -2,6 +2,8 @@
 //!
 //! nve bench --model <file.gguf> [--prompt TEXT] [--prefill-tokens N]
 //!           [--decode-tokens N] [--runs N] [--compare]
+//! nve spec-bench --model <target.gguf> --draft <draft.gguf> [--prompt TEXT]
+//!           [--decode-tokens N] [--gamma N] [--runs N]
 
 use anyhow::{anyhow, Result};
 use novium_virt_llm::sampling::SamplingParams;
@@ -9,6 +11,78 @@ use novium_virt_llm::InferenceEngine;
 use std::time::Instant;
 
 use crate::load_engine;
+
+/// Compare plain greedy decoding with speculative decoding using a draft model.
+/// Reports wall-clock tok/s for both and the draft acceptance rate.
+pub fn spec_bench(
+    target_path: &str,
+    draft_path: &str,
+    prompt: &str,
+    max_tokens: usize,
+    gamma: usize,
+    runs: usize,
+    batched: bool,
+) -> Result<()> {
+    use novium_virt_llm::engine::speculative::{speculative_decode_with_stats, SpeculativeConfig};
+
+    let mut target = load_engine(target_path, false, 2048, None)?;
+    let mut draft = load_engine(draft_path, false, 2048, None)?;
+    target.warm_weight_cache()?;
+    draft.warm_weight_cache()?;
+    let ids = target.tokenizer.encode(prompt);
+    println!(
+        "spec-bench: target={target_path} draft={draft_path} prompt_tokens={} max_tokens={max_tokens} gamma={gamma} runs={runs}",
+        ids.len()
+    );
+
+    for run in 0..runs {
+        // Plain greedy (target only).
+        target.req_id += 1;
+        target.params = SamplingParams::deterministic(42);
+        let t0 = Instant::now();
+        let plain = target.generate(prompt, max_tokens)?;
+        let plain_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let plain_tokens = target.tokenizer.encode(&plain).len().max(1);
+
+        // Speculative with adaptive gamma.
+        target.req_id += 1;
+        draft.req_id += 1;
+        let cfg = SpeculativeConfig {
+            gamma,
+            max_tokens,
+            temperature: 0.0,
+            use_batched_verify: batched,
+            ..SpeculativeConfig::default()
+        };
+        let t1 = Instant::now();
+        let (spec, stats) = speculative_decode_with_stats(&mut target, &mut draft, &ids, &cfg)?;
+        let spec_ms = t1.elapsed().as_secs_f64() * 1000.0;
+
+        let plain_tps = plain_tokens as f64 / (plain_ms / 1000.0);
+        let spec_tps = spec.len() as f64 / (spec_ms / 1000.0);
+        let speedup = spec_tps / plain_tps.max(1e-6);
+        println!(
+            "  run {}/{}: greedy {:.0}ms ({:.2} tok/s, {plain_tokens} tok) | spec {:.0}ms ({:.2} tok/s, {} tok) | accept {}/{} ({:.0}%) rounds={} speedup={:.2}x",
+            run + 1,
+            runs,
+            plain_ms,
+            plain_tps,
+            spec_ms,
+            spec_tps,
+            spec.len(),
+            stats.accepted,
+            stats.proposed,
+            if stats.proposed > 0 {
+                100.0 * stats.accepted as f64 / stats.proposed as f64
+            } else {
+                0.0
+            },
+            stats.rounds,
+            speedup
+        );
+    }
+    Ok(())
+}
 
 struct Measurement {
     prefill_ms: f64,

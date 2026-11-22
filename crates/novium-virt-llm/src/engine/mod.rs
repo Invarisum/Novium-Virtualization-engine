@@ -104,6 +104,11 @@ pub struct DecodeItem {
     pub history: Vec<u32>,
     /// Per-request constrained-decoding state. `None` means unconstrained.
     pub guided: Option<crate::sampling::guided::GuidedState>,
+    /// Optional side channel to capture the pre-logits hidden state. Used by
+    /// speculative verification so accepted tokens are not re-forwarded.
+    pub hidden_out: Option<std::sync::Arc<std::sync::Mutex<Vec<Option<Vec<f32>>>>>>,
+    /// Index into `hidden_out` for this item.
+    pub hidden_index: usize,
 }
 
 impl pipeline::PipelineCompute for InferenceEngine {
@@ -142,6 +147,28 @@ fn matvec_threads() -> usize {
         .and_then(|s| s.trim().parse::<usize>().ok())
         .filter(|&n| n >= 1)
         .unwrap_or(3)
+}
+
+/// Worker count for batched GEMMs (prefill / decode_batch). Defaults to 6 on
+/// this 6-core host: GEMM is compute-bound and scales with cores, unlike the
+/// single-token GEMV. Override with `NVE_BATCH_THREADS`.
+fn batch_threads() -> usize {
+    if std::env::var("NVE_BATCH_INVARIANT")
+        .map(|v| matches!(v.trim(), "1" | "true" | "on" | "yes"))
+        .unwrap_or(false)
+    {
+        return 1;
+    }
+    std::env::var("NVE_BATCH_THREADS")
+        .ok()
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .filter(|&n| n >= 1)
+        .unwrap_or_else(|| {
+            std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(3)
+                .min(6)
+        })
 }
 
 fn cached_weight<'a>(
@@ -820,11 +847,8 @@ impl InferenceEngine {
                 if gate.is_empty() || up.is_empty() {
                     vec![0.0; dim]
                 } else {
-                    let hidden: Vec<f32> = gate
-                        .iter()
-                        .zip(up.iter())
-                        .map(|(&g, &u)| (g / (1.0 + (-g).exp())) * u)
-                        .collect();
+                    let mut hidden = vec![0.0f32; gate.len().min(up.len())];
+                    novium_virt_kernels::silu_mul_into(&mut hidden, &gate, &up);
                     self.matvec_named(&layer_name("ffn_down.weight"), &hidden, intermediate, dim)
                 }
             };
@@ -1083,6 +1107,19 @@ impl InferenceEngine {
             };
             let y = tp.matmul(x, &shards, batch, out_dim)?;
             out.copy_from_slice(&y);
+        } else if self.f16_cache.contains_key(name) {
+            // f16 weights halve memory traffic on the batched path too.
+            let fw = &self.f16_cache[name];
+            crate::graph::attention::linear_batch_f16(
+                x,
+                fw,
+                out,
+                batch,
+                in_dim,
+                out_dim,
+                batch_threads(),
+                self.cpu_priority,
+            );
         } else {
             linear_batch(x, w, out, batch, in_dim, out_dim, self.cpu_priority);
         }
@@ -1370,6 +1407,19 @@ impl InferenceEngine {
             }
         }
 
+        // Capture pre-logits hidden states for items that requested them
+        // (speculative verification), before the final norm consumes `x`.
+        if let Some(first) = items.first() {
+            if let Some(sink) = &first.hidden_out {
+                if let Ok(mut sink) = sink.lock() {
+                    for (i, item) in items.iter().enumerate() {
+                        if item.hidden_index < sink.len() {
+                            sink[item.hidden_index] = Some(x[i * dim..(i + 1) * dim].to_vec());
+                        }
+                    }
+                }
+            }
+        }
         let final_norm_name = self.model.tensor_name(0, "final_norm");
         let output_name = self.output_projection_name();
         let final_norm = self.norm_weight(&final_norm_name, dim);

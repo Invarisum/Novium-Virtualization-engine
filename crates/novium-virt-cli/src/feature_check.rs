@@ -435,6 +435,8 @@ pub fn run(model: &str, prompt: &str, filter: &str) -> Result<()> {
                 history: ids.clone(),
                 params: bat.params.clone(),
                 guided: None,
+                hidden_out: None,
+                hidden_index: 0,
             }];
             let out = bat.decode_batch(&mut items)?;
             assert_eq!(

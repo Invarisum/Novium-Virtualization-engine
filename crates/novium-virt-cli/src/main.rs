@@ -242,6 +242,19 @@ async fn main() -> Result<()> {
             let decode: usize = arg(&args, "--decode-tokens", "8").parse()?;
             overlap::run(&model_path, prefill, decode)?;
         }
+        "spec-bench" => {
+            let target = arg(&args, "--model", "");
+            let draft = arg(&args, "--draft", "");
+            if target.is_empty() || draft.is_empty() {
+                return Err(anyhow!("spec-bench requires --model and --draft"));
+            }
+            let prompt = arg(&args, "--prompt", "The capital of France is");
+            let decode: usize = arg(&args, "--decode-tokens", "32").parse()?;
+            let gamma: usize = arg(&args, "--gamma", "4").parse()?;
+            let runs: usize = arg(&args, "--runs", "2").parse()?;
+            let batched = !args.iter().any(|a| a == "--sequential");
+            bench::spec_bench(&target, &draft, &prompt, decode, gamma, runs, batched)?;
+        }
         "bench" => {
             let model_path = arg(&args, "--model", "");
             if model_path.is_empty() {
@@ -297,6 +310,8 @@ async fn main() -> Result<()> {
                 history: ids.clone(),
                 params: eng2.params.clone(),
                 guided: None,
+                hidden_out: None,
+                hidden_index: 0,
             }];
             let out = eng2.decode_batch(&mut items)?;
             println!("batch     t0={} t1={}", t0, out[0]);

@@ -679,6 +679,8 @@ impl BatchEngine {
                                 params: req.params.clone(),
                                 history: req.input.clone(),
                                 guided: req.guided.clone(),
+                                hidden_out: None,
+                                hidden_index: 0,
                             },
                         ));
                     }

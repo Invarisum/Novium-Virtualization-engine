@@ -107,3 +107,37 @@ short-run numbers vary substantially (4–8 tok/s observed).
   queues both kinds of work, then asserts urgent jobs run first. On an idle
   host performance matches the old fixed-pool scheduler; under mixed load the
   priority lanes prevent decode starvation.
+
+## Late CPU optimizations (f16 batched decode, per-phase threads)
+
+- **Batched decode f16 path:** `parallel_linear` now uses the f16 weight cache
+  via a new `linear_batch_f16` GEMM (F16C + AVX2). Previously batched decode
+  (used by the HTTP server) ran the old f32 GEMM while only single-token decode
+  used f16.
+- **Per-phase thread counts:** `NVE_THREADS` (default 3) controls single-token
+  decode GEMV; `NVE_BATCH_THREADS` (default: detected cores, capped at 6)
+  controls prefill/batched GEMM. GEMM scales with cores; GEMV is memory-bound
+  and prefers fewer workers.
+- **`silu_mul_into`** AVX2 kernel is now used in `decode_batch` (was inline scalar).
+
+## Speculative decoding: measured, not faster on this host
+
+```
+nve spec-bench --model Qwen3-0.6B-BF16.gguf --draft Qwen3-0.6B-UD-Q4_K_XL.gguf \
+  --prompt "The capital of France is" --decode-tokens 32 --gamma 4 --runs 3
+```
+
+Target BF16 (1200 MB), draft UD-Q4_K_XL (405 MB) — acceptance **84%**, yet
+speculative was **2–3× slower** than greedy (greedy 9–11 tok/s vs spec 3–4 tok/s).
+Two structural inefficiencies were found and fixed:
+- the draft re-forwarded every accepted token after `propose` had already
+  computed those hidden states (now cached via `propose`'s return value);
+- `verify_batched` re-forwarded the accepted prefix because `decode_batch`
+  didn't expose hidden states (now captured via a side channel in `DecodeItem`).
+
+After the fixes spec improved from ~2.4 to ~3.7 tok/s but still loses to greedy:
+the draft is only 3× smaller and shares the same 151936-token output head
+(~311 MB f16), so drafting costs nearly as much as the target work it saves.
+A genuinely tiny draft model (few layers, small vocab) is required for CPU
+speculation to pay off. `--sequential` verification was also tested and was
+not better.
