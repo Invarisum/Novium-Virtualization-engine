@@ -4084,6 +4084,12 @@ impl CudaBackend {
             return Ok(());
         }
         let rows = len / dim;
+        if std::env::var_os("NVE_RMS_DEBUG").is_some() {
+            eprintln!(
+                "RMS len={len} dim={dim} rows={rows} total={} wlen={weight_elems}",
+                len
+            );
+        }
         if rows == 0 {
             return Ok(());
         }
@@ -4405,6 +4411,9 @@ impl CudaBackend {
         let hd = head_dim as u32;
         let p = pos as u32;
         let pairs = (heads * (head_dim / 2)) as u32;
+        if std::env::var_os("NVE_ROPE_DEBUG").is_some() {
+            eprintln!("ROPE pos={pos} hd={head_dim} heads={heads} pairs={pairs} xp={xp:#x}");
+        }
         let params: [*const c_void; 5] = [
             &xp as *const u64 as *const c_void,
             &hd as *const u32 as *const c_void,

@@ -98,6 +98,7 @@ pub struct GpuInferenceEngine<'a> {
     head_dim: usize,
     intermediate: usize,
     vocab: usize,
+    debug: HashMap<String, Vec<f32>>,
 }
 
 impl<'a> GpuInferenceEngine<'a> {
@@ -297,6 +298,7 @@ impl<'a> GpuInferenceEngine<'a> {
             head_dim,
             intermediate,
             vocab,
+            debug: HashMap::new(),
         })
     }
 
@@ -398,6 +400,10 @@ impl<'a> GpuInferenceEngine<'a> {
             t_proj += tk.elapsed().as_secs_f64();
             tk = std::time::Instant::now();
 
+            if layer == 0 && std::env::var_os("NVE_CAPTURE").is_some() {
+                self.capture(&format!("seq/p{pos}/L0/qraw"), "q")?;
+                self.capture(&format!("seq/p{pos}/L0/kraw"), "k")?;
+            }
             // Per-head Q/K RMSNorm (Qwen3) directly on the device.
             for (weight, vec) in [("attn_q_norm", "q"), ("attn_k_norm", "k")] {
                 let key = p(weight);
@@ -414,6 +420,10 @@ impl<'a> GpuInferenceEngine<'a> {
             }
             t_other += tk.elapsed().as_secs_f64();
             tk = std::time::Instant::now();
+            if layer == 0 && std::env::var_os("NVE_CAPTURE").is_some() {
+                self.capture(&format!("seq/p{pos}/L0/qnorm"), "q")?;
+                self.capture(&format!("seq/p{pos}/L0/knorm"), "k")?;
+            }
             if half_split {
                 self.backend.rope_half_split_f32(
                     self.buf("q")?,
@@ -433,6 +443,10 @@ impl<'a> GpuInferenceEngine<'a> {
                 bail!("GPU inference currently supports Qwen-style RoPE only");
             }
 
+            if layer == 0 && std::env::var_os("NVE_CAPTURE").is_some() {
+                self.capture(&format!("seq/p{pos}/L0/q"), "q")?;
+                self.capture(&format!("seq/p{pos}/L0/k"), "k")?;
+            }
             // Append K/V to the device KV cache with a device-to-device copy;
             // a host round-trip here forced a sync twice per layer.
             for (vec, cache) in [("k", 0usize), ("v", 1usize)] {
@@ -464,6 +478,9 @@ impl<'a> GpuInferenceEngine<'a> {
 
             t_attn += tk.elapsed().as_secs_f64();
             tk = std::time::Instant::now();
+            if layer == 0 && std::env::var_os("NVE_CAPTURE").is_some() {
+                self.capture(&format!("seq/p{pos}/L0/attn"), "attn")?;
+            }
             self.matvec(
                 &p("attn_output.weight"),
                 "attn",
@@ -477,6 +494,9 @@ impl<'a> GpuInferenceEngine<'a> {
             self.residual(&cur, "proj", &next, self.dim)?;
             std::mem::swap(&mut cur, &mut next);
             let tf = std::time::Instant::now();
+            if layer == 0 && std::env::var_os("NVE_CAPTURE").is_some() {
+                self.capture(&format!("seq/p{pos}/L0/proj"), "proj")?;
+            }
             self.norm(self.w(&p("ffn_norm.weight"))?, &cur, "xn", self.dim, eps)?;
             if fine {
                 t_ffn_norm += tf.elapsed().as_secs_f64();
@@ -513,6 +533,9 @@ impl<'a> GpuInferenceEngine<'a> {
             )?;
             if fine {
                 t_silu += tf.elapsed().as_secs_f64();
+            }
+            if layer == 0 && std::env::var_os("NVE_CAPTURE").is_some() {
+                self.capture(&format!("seq/p{pos}/L0/hidden"), "hidden")?;
             }
             self.matvec(
                 &p("ffn_down.weight"),
@@ -566,6 +589,22 @@ impl<'a> GpuInferenceEngine<'a> {
             .chunks_exact(4)
             .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
             .collect())
+    }
+
+    pub fn take_debug(&mut self) -> HashMap<String, Vec<f32>> {
+        std::mem::take(&mut self.debug)
+    }
+
+    fn capture(&mut self, key: &str, buf: &str) -> Result<()> {
+        let n = self.buf(buf)?.len() / 4;
+        let mut bytes = vec![0u8; n * 4];
+        self.backend.copy_d2h(self.buf(buf)?, &mut bytes)?;
+        let values: Vec<f32> = bytes
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect();
+        self.debug.insert(key.to_string(), values);
+        Ok(())
     }
 
     fn ensure_scratch(&mut self, key: &str, elements: usize) -> Result<()> {
@@ -677,6 +716,10 @@ impl<'a> GpuInferenceEngine<'a> {
             t_gemm += __tt_gemm.elapsed().as_secs_f64();
 
             let tk = std::time::Instant::now();
+            if layer == 0 && std::env::var_os("NVE_CAPTURE").is_some() {
+                self.capture("bat/L0/bqraw", "bq")?;
+                self.capture("bat/L0/bkraw", "bk")?;
+            }
             for (role, vec) in [("attn_q_norm", "bq"), ("attn_k_norm", "bk")] {
                 let key = p(role);
                 if self.weights.contains_key(&key) {
@@ -695,6 +738,10 @@ impl<'a> GpuInferenceEngine<'a> {
 
             t_gemm += tk.elapsed().as_secs_f64();
             let tk = std::time::Instant::now();
+            if layer == 0 && std::env::var_os("NVE_CAPTURE").is_some() {
+                self.capture("bat/L0/bqnorm", "bq")?;
+                self.capture("bat/L0/bknorm", "bk")?;
+            }
             // RoPE on device, one launch per token/tensor using a non-owning
             // view into the batched buffer (host powf/cos/sin was ~2 s here).
             ensure!(half_split, "prefill requires Qwen-style half-split RoPE");
@@ -722,6 +769,10 @@ impl<'a> GpuInferenceEngine<'a> {
 
             t_rope += tk.elapsed().as_secs_f64();
             let tk = std::time::Instant::now();
+            if layer == 0 && std::env::var_os("NVE_CAPTURE").is_some() {
+                self.capture("bat/L0/bq", "bq")?;
+                self.capture("bat/L0/bk", "bk")?;
+            }
             let (kc, vc) = &self.kv[layer];
             let __tt_kv = std::time::Instant::now();
             self.backend.copy_d2d_offset(
@@ -772,6 +823,9 @@ impl<'a> GpuInferenceEngine<'a> {
             }
 
             t_attn += tk.elapsed().as_secs_f64();
+            if layer == 0 && std::env::var_os("NVE_CAPTURE").is_some() {
+                self.capture("bat/L0/battn", "battn")?;
+            }
             let __tt_gemm = std::time::Instant::now();
             self.backend.gemm_f16_f32(
                 self.buf("battn")?,
@@ -782,6 +836,9 @@ impl<'a> GpuInferenceEngine<'a> {
                 q_dim,
             )?;
             t_gemm += __tt_gemm.elapsed().as_secs_f64();
+            if layer == 0 && std::env::var_os("NVE_CAPTURE").is_some() {
+                self.capture("bat/L0/bproj", "bproj")?;
+            }
             self.residual(&cur, "bproj", &next, m * dim)?;
             std::mem::swap(&mut cur, &mut next);
 
@@ -807,12 +864,18 @@ impl<'a> GpuInferenceEngine<'a> {
             )?;
             t_gemm += __tt_gemm.elapsed().as_secs_f64();
             let __tt_silu = std::time::Instant::now();
+            if layer == 0 && std::env::var_os("NVE_CAPTURE").is_some() {
+                self.capture("bat/L0/bgate", "bgate")?;
+            }
             self.backend.silu_mul_f32(
                 self.buf("bgate")?,
                 self.buf("bup")?,
                 self.buf("bhidden")?,
                 m * intermediate,
             )?;
+            if layer == 0 && std::env::var_os("NVE_CAPTURE").is_some() {
+                self.capture("bat/L0/bhidden", "bhidden")?;
+            }
             t_silu += __tt_silu.elapsed().as_secs_f64();
             let __tt_gemm = std::time::Instant::now();
             self.backend.gemm_f16_f32(
