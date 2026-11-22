@@ -49,11 +49,21 @@ cached / 18 GB/s streaming. Fixing them is the critical path.
 **Exit:** fused Q6K dot exact; ≥15 GB/s; head matvec ≤8 ms.
 **Depends:** 1, 2 (reuse the i8→f32 accumulator pattern).
 
-## Step 4 — Remove the f16 head cache
+**STATUS (partial):** a correct fused Q6K kernel now exists in
+`graph/q6k_fused.rs` (LUT-based index lookup, validated against the scalar
+reference, 36/36 audit passes). Two bugs were found and fixed: wrong per-16
+scale index (`sc[g/2*4]` → `sc[g*2+{0,1}]`) and a missing row offset
+(`packed[sc]` → `rowp[sc]`). **BUT** the kernel is not faster: the Q6K matvec
+is ~1.4 GB/s versus the f16 cache's ~21 GB/s streaming, because 151936 rows ×
+~16 scalar scale operations per row dominates. Routing the head through it
+made decode *slower* (12 vs 17 tok/s), so that change was reverted. The head
+still uses the f16 cache. Step 3's throughput target is NOT met.
+
+## Step 4 — Remove the f16 head cache (BLOCKED on step 3)
 **Target:** head traffic 311 MB → 127 MB.
-- Route the output head through the fused Q6K kernel from step 3.
-- Delete the Q6K→f16 one-time dequant (~500 ms) and its 311 MB buffer.
-- Measure head cost in `NVE_PROFILE`; must drop to ~7–8 ms/token.
+- Requires step 3 to actually reach ≥15 GB/s — currently blocked.
+- The fused kernel must accumulate scales in SIMD across groups (currently
+  16 scalar scale multiplies per row) before this can win over f16.
 **Exit:** head no longer in `MATVEC_HEAD_NS` f16 counter; 36/36 passes.
 **Depends:** 3.
 

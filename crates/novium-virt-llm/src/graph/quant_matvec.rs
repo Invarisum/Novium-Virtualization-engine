@@ -259,8 +259,8 @@ unsafe fn iq4_nl_madd_matvec(
     }
 
     let lut = _mm256_setr_epi8(
-        -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113,
-        -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113,
+        -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113, -127, -104, -83,
+        -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113,
     );
     let mask0f = _mm_set1_epi8(0x0f);
     let row_bytes = in_dim / 32 * 18;
@@ -271,7 +271,8 @@ unsafe fn iq4_nl_madd_matvec(
         let mut q = 0usize;
         let mut bp = 0usize;
         while q + 32 <= in_dim {
-            let scale = f16_scale_table()[u16::from_le_bytes([*rowp.add(bp), *rowp.add(bp + 1)]) as usize];
+            let scale =
+                f16_scale_table()[u16::from_le_bytes([*rowp.add(bp), *rowp.add(bp + 1)]) as usize];
             let nib = _mm_loadu_si128(rowp.add(bp + 2) as *const __m128i);
             let lo = _mm_and_si128(nib, mask0f);
             let hi = _mm_and_si128(_mm_srli_epi16(nib, 4), mask0f);
