@@ -91,9 +91,16 @@ runtime, so no build-time GPU dependency exists.
 Validated on Linux with a GTX 960M (CC 5.0, driver 580): all embedded PTX
 kernels pass on-device checks, and the Qwen3-0.6B IQ4_NL, Q5_K_S and BF16 GGUFs
 all generate the same greedy prefix on the GPU (`Paris. The capital of ...`).
+Prefill uses a hardware-specific split: resident f16 weights are expanded one
+matrix at a time into a reusable ~12.6 MB f32 scratch on the GPU, then multiplied
+with cuBLAS FP32 SGEMM; the larger vocabulary head and decode use the f16 warp
+GEMV/GEMM path. `NVE_PREFILL_GEMM=custom` restores the pure custom path. A
+105-token prefill takes ~0.31 s on the GTX 960M; logits match the sequential
+path at lengths up to 128 with non-identity RoPE positions.
+
 The GPU path caches JIT modules, launches asynchronously with one sync per
 forward, uses device-to-device KV writes, an embedded sm_50 cubin for paged
-attention with four warps per head, and an f16 warp GEMV for every projection.
+attention with four warps per head, and an f16 warp GEMV for decode.
 The GGUF weights are dequantized to f16 on the host at load (~12 s startup) and
 stay resident in VRAM; the 4-bit cubin in this directory is an experiment and
 is **not** used by the current engine. Measured steady-state decode on this

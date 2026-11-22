@@ -99,6 +99,9 @@ pub struct GpuInferenceEngine<'a> {
     intermediate: usize,
     vocab: usize,
     debug: HashMap<String, Vec<f32>>,
+    /// Reusable f32 scratch for one expanded layer weight at a time.
+    gemm_scratch: DmaBuf,
+    prefill_cublas: bool,
 }
 
 impl<'a> GpuInferenceEngine<'a> {
@@ -283,6 +286,16 @@ impl<'a> GpuInferenceEngine<'a> {
             make(key, n, &mut scratch)?;
         }
 
+        let gemm_scratch =
+            backend.alloc(intermediate.max(dim).max(q_dim) * dim.max(intermediate) * 4)?;
+        eprintln!(
+            "PREFILL_GEMM={}",
+            if std::env::var("NVE_PREFILL_GEMM").as_deref() == Ok("custom") {
+                "custom"
+            } else {
+                "cublas-sgemm"
+            }
+        );
         Ok(Self {
             model,
             cfg,
@@ -299,6 +312,9 @@ impl<'a> GpuInferenceEngine<'a> {
             intermediate,
             vocab,
             debug: HashMap::new(),
+            gemm_scratch,
+
+            prefill_cublas: std::env::var("NVE_PREFILL_GEMM").as_deref() != Ok("custom"),
         })
     }
 
@@ -607,6 +623,49 @@ impl<'a> GpuInferenceEngine<'a> {
         Ok(())
     }
 
+    fn prefill_gemm(
+        &self,
+        input: &DmaBuf,
+        weight: &DmaBuf,
+        out: &DmaBuf,
+        m: usize,
+        n: usize,
+        k: usize,
+    ) -> Result<()> {
+        let dbg = std::env::var_os("NVE_GEMM_TIMING").is_some();
+        let te = std::time::Instant::now();
+        let mut expand_ms = 0f64;
+        let mut sgemm_ms = 0f64;
+        if self.prefill_cublas {
+            let r = self
+                .backend
+                .expand_f16_f32(weight, &self.gemm_scratch, n * k)
+                .and_then(|_| {
+                    if dbg {
+                        expand_ms += te.elapsed().as_secs_f64();
+                    }
+                    let ts = std::time::Instant::now();
+                    let r = self
+                        .backend
+                        .gemm_sgemm(input, &self.gemm_scratch, out, m, n, k);
+                    if dbg {
+                        sgemm_ms += ts.elapsed().as_secs_f64();
+                    }
+                    r
+                });
+            if dbg {
+                eprintln!("GEMM_TOTAL expand={expand_ms:.3}s sgemm={sgemm_ms:.3}s");
+            }
+            if r.is_ok() {
+                return Ok(());
+            }
+            if std::env::var_os("NVE_GEMM_DEBUG").is_some() {
+                eprintln!("PREFILL_GEMM_FALLBACK {:?}", r.err());
+            }
+        }
+        self.backend.gemm_f16_f32(input, weight, out, m, n, k)
+    }
+
     /// Byte offset of a token row in a token-major device buffer.
     /// `as_ptr()` returns `*const u8`, so element strides must be scaled by 4.
     fn view_byte_offset(token: usize, stride_elements: usize) -> usize {
@@ -691,7 +750,7 @@ impl<'a> GpuInferenceEngine<'a> {
             let p = |s: &str| format!("L{}.{}", layer, s);
             self.norm(self.w(&p("attn_norm.weight"))?, &cur, "bxn", m * dim, eps)?;
             let __tt_gemm = std::time::Instant::now();
-            self.backend.gemm_f16_f32(
+            self.prefill_gemm(
                 self.buf("bxn")?,
                 self.w(&p("attn_q.weight"))?,
                 self.buf("bq")?,
@@ -701,7 +760,7 @@ impl<'a> GpuInferenceEngine<'a> {
             )?;
             t_gemm += __tt_gemm.elapsed().as_secs_f64();
             let __tt_gemm = std::time::Instant::now();
-            self.backend.gemm_f16_f32(
+            self.prefill_gemm(
                 self.buf("bxn")?,
                 self.w(&p("attn_k.weight"))?,
                 self.buf("bk")?,
@@ -711,7 +770,7 @@ impl<'a> GpuInferenceEngine<'a> {
             )?;
             t_gemm += __tt_gemm.elapsed().as_secs_f64();
             let __tt_gemm = std::time::Instant::now();
-            self.backend.gemm_f16_f32(
+            self.prefill_gemm(
                 self.buf("bxn")?,
                 self.w(&p("attn_v.weight"))?,
                 self.buf("bv")?,
@@ -848,7 +907,7 @@ impl<'a> GpuInferenceEngine<'a> {
                 self.capture("bat/L0/battn", "battn")?;
             }
             let __tt_gemm = std::time::Instant::now();
-            self.backend.gemm_f16_f32(
+            self.prefill_gemm(
                 self.buf("battn")?,
                 self.w(&p("attn_output.weight"))?,
                 self.buf("bproj")?,
@@ -865,7 +924,7 @@ impl<'a> GpuInferenceEngine<'a> {
 
             self.norm(self.w(&p("ffn_norm.weight"))?, &cur, "bxn", m * dim, eps)?;
             let __tt_gemm = std::time::Instant::now();
-            self.backend.gemm_f16_f32(
+            self.prefill_gemm(
                 self.buf("bxn")?,
                 self.w(&p("ffn_gate.weight"))?,
                 self.buf("bgate")?,
@@ -875,7 +934,7 @@ impl<'a> GpuInferenceEngine<'a> {
             )?;
             t_gemm += __tt_gemm.elapsed().as_secs_f64();
             let __tt_gemm = std::time::Instant::now();
-            self.backend.gemm_f16_f32(
+            self.prefill_gemm(
                 self.buf("bxn")?,
                 self.w(&p("ffn_up.weight"))?,
                 self.buf("bup")?,
@@ -899,7 +958,7 @@ impl<'a> GpuInferenceEngine<'a> {
             }
             t_silu += __tt_silu.elapsed().as_secs_f64();
             let __tt_gemm = std::time::Instant::now();
-            self.backend.gemm_f16_f32(
+            self.prefill_gemm(
                 self.buf("bhidden")?,
                 self.w(&p("ffn_down.weight"))?,
                 self.buf("bproj")?,
