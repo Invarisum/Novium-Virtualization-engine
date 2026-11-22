@@ -59,24 +59,32 @@ feature audit passes.
 
 ## Memory-bandwidth analysis (decode)
 
-At ~1.15 GB of f16 weights per token (840 MB layers + 311 MB head), dual-channel
-DDR4-2666 (~34 GB/s realistic) implies a ~25–30 tok/s ceiling. Measured:
+**Correction:** the earlier "head 25 GB/s vs layers 7 GB/s" figures were
+measurement artifacts from a host loaded with a VM, browsers and a game. On a
+clean host (9% background load), the `NVE_BENCH_MICRO=1` kernel microbenchmark
+shows the *same* f16 matvec kernel reaching similar bandwidth at both sizes:
 
-- **Head projection**: 311 MB in ~12 ms ⇒ **~25 GB/s** — essentially at the
-  memory ceiling.
-- **28 transformer layers**: 840 MB in ~115 ms ⇒ **~7 GB/s** — only ~20% of
-  available bandwidth.
+| Shape | Threads | Bandwidth |
+|---|---:|---:|
+| q (1024×2048) | 6 | ~51 GB/s |
+| head (1024×151936) | 6 | ~27 GB/s |
 
-The gap is dispatch granularity: each layer issues 7 matvecs × 6 worker jobs,
-so ~1176 small pool jobs per token; each worker streams only 0.3–3 MB per job.
-A fused Q/K/V and gate/up dispatch (3 matvecs per pool round) was tried and
-made decode *worse* (~6.4 vs 8.0 tok/s), apparently from cache thrashing across
-three concurrent weight working sets. Single-threaded layers were also slower.
+Head and layers are within a factor of ~2, both close to this host's effective
+memory ceiling. The real bottleneck is **thread count**: 6 workers gives ~1.5×
+the bandwidth of 3 for both shapes. `matvec_threads()` now defaults to detected
+cores capped at 6 (was fixed at 3). Clean-host decode throughput improved from
+~13.7 to **~16 tok/s** (BF16, 32-token generation).
 
-Reaching the theoretical 20+ tok/s needs a deeper redesign (fused per-layer
-kernels or multi-token verification), not just SIMD tuning. Note also that the
-measurement host runs a competing `qemu-system-x86_64` VM and browsers, so
-short-run numbers vary substantially (4–8 tok/s observed).
+The original narrative below is retained for context but the "gap" it describes
+was not reproducible:
+
+- ~~Head projection: 311 MB in ~12 ms ⇒ ~25 GB/s — at the memory ceiling.~~
+- ~~28 transformer layers: 840 MB in ~115 ms ⇒ ~7 GB/s — only ~20% of bandwidth.~~
+
+Earlier attempts to "fix the gap" with fused Q/K/V buffers and software
+prefetch were based on those loaded-host numbers and were correctly reverted
+(they measured slower). The actionable finding was simply the worker count;
+memory bandwidth itself is near its ceiling on this host.
 
 ### Structural experiments
 

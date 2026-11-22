@@ -296,6 +296,34 @@ pub fn run(
             macs / ms / 1e6
         );
 
+        // Layer-size vs head-size f16 matvec: isolate kernel bandwidth from
+        // the rest of the layer (RMSNorm/RoPE/KV/attention/SiLU).
+        for (label, rows, iters, threads) in [
+            ("q   (1024x2048) t1", 2048usize, 200usize, 1usize),
+            ("q   (1024x2048) t2", 2048, 200, 2),
+            ("q   (1024x2048) t3", 2048, 200, 3),
+            ("gate(1024x3072) t1", 3072, 200, 1),
+            ("gate(1024x3072)", 3072, 200, 3),
+            ("head(1024x151936) t3", 151936, 20, 3),
+            ("head(1024x151936) t6", 151936, 20, 6),
+            ("head(1024x151936) t2", 151936, 20, 2),
+            ("gate(1024x3072)@6", 3072, 200, 6),
+        ] {
+            let w2: Vec<u16> = (0..dim * rows)
+                .map(|i| novium_virt_llm::model::quant::f32_to_f16(((i % 13) as f32 - 6.0) * 0.01))
+                .collect();
+            let t2 = Instant::now();
+            for _ in 0..iters {
+                std::hint::black_box(matvec_parallel_f16(&x, &w2, dim, rows, threads, 0));
+            }
+            let ms = t2.elapsed().as_secs_f64() * 1000.0;
+            let bytes = dim as f64 * rows as f64 * 2.0 * iters as f64;
+            println!(
+                "micro: {label} {iters} iters in {ms:.1}ms = {:.2} GB/s",
+                bytes / ms / 1e6
+            );
+        }
+
         let (m, n, k) = (256usize, 3072usize, 1024usize);
         let a: Vec<f32> = (0..m * k).map(|i| (i % 17) as f32 * 0.01).collect();
         let b: Vec<f32> = (0..n * k).map(|i| ((i % 13) as f32 - 6.0) * 0.01).collect();
@@ -334,7 +362,12 @@ pub fn run(
         std::env::var("NVE_THREADS")
             .ok()
             .and_then(|s| s.trim().parse::<usize>().ok())
-            .unwrap_or(3)
+            .unwrap_or_else(|| {
+                std::thread::available_parallelism()
+                    .map(|n| n.get())
+                    .unwrap_or(3)
+                    .min(6)
+            })
     );
     println!(
         "model={model}  load={load_ms:.1}ms  prompt_tokens={}  decode_tokens={}  runs={}",

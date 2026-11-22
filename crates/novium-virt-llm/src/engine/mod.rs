@@ -130,9 +130,10 @@ impl pipeline::PipelineCompute for InferenceEngine {
 }
 
 /// CPU worker count for parallel matvecs. `NVE_THREADS` overrides the default.
-/// Fixed at 3: on the target 6-core machine it gave the lowest TTFT (~1.28 s
-/// for a 128-token prompt vs ~1.51 s at 2 threads and ~1.33 s at 6), and more
-/// workers add dispatch contention without improving the memory-bound decode.
+/// Defaults to 6 on the 6-core target: microbenchmarks on a clean host show
+/// ~1.5× higher bandwidth for the f16 matvec at 6 threads versus 3
+/// (head 27 vs 18 GB/s, gate 51 vs 28 GB/s). Earlier 3-thread tuning was done
+/// on a host loaded with a VM and browsers, which masked this.
 fn matvec_threads() -> usize {
     // Batch-invariant mode forces a single worker so every reduction has a
     // fixed order regardless of concurrent batch composition.
@@ -146,7 +147,12 @@ fn matvec_threads() -> usize {
         .ok()
         .and_then(|s| s.trim().parse::<usize>().ok())
         .filter(|&n| n >= 1)
-        .unwrap_or(3)
+        .unwrap_or_else(|| {
+            std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(3)
+                .min(6)
+        })
 }
 
 /// Worker count for batched GEMMs (prefill / decode_batch). Defaults to 6 on
