@@ -1018,12 +1018,31 @@ impl<'a> GpuInferenceEngine<'a> {
         let timing = std::env::var_os("NVE_GPU_TIMING").is_some();
         let t0 = std::time::Instant::now();
         // Batched prefill: one GEMM per projection instead of one GEMV per token.
-        let mut next = argmax(&self.prefill(prompt, 0)?);
+        let trace = std::env::var_os("NVE_LOGIT_TRACE").is_some();
+        let mut logits = self.prefill(prompt, 0)?;
+        if trace {
+            let mut idx: Vec<usize> = (0..logits.len()).collect();
+            idx.sort_by(|a, b| logits[*b].total_cmp(&logits[*a]));
+            eprintln!(
+                "STEP prefill top5 {:?}",
+                idx[..5].iter().map(|&i| (i, logits[i])).collect::<Vec<_>>()
+            );
+        }
+        let mut next = argmax(&logits);
         let t1 = std::time::Instant::now();
         let mut out = Vec::with_capacity(max_new);
         out.push(next);
         for i in 1..max_new {
-            next = argmax(&self.forward(next, prompt.len() + i - 1)?);
+            logits = self.forward(next, prompt.len() + i - 1)?;
+            if trace {
+                let mut idx: Vec<usize> = (0..logits.len()).collect();
+                idx.sort_by(|a, b| logits[*b].total_cmp(&logits[*a]));
+                eprintln!(
+                    "STEP {i} top5 {:?}",
+                    idx[..5].iter().map(|&k| (k, logits[k])).collect::<Vec<_>>()
+                );
+            }
+            next = argmax(&logits);
             out.push(next);
         }
         if timing {

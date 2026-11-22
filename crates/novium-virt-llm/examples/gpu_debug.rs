@@ -27,6 +27,11 @@ fn main() -> Result<()> {
     let tokens = tok.encode(&prompt);
     println!("prompt tokens: {:?}", tokens);
     let mut gpu = GpuInferenceEngine::new(&model)?;
+    if std::env::var_os("NVE_GEN_TOKENS").is_some() {
+        let toks = gpu.generate_greedy(&tokens, 10)?;
+        println!("GEN_TOKENS {:?}", toks);
+        return Ok(());
+    }
     let logits = gpu.prefill(&tokens, 0)?;
     println!("PREFILL top5:");
     {
