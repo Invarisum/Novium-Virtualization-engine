@@ -73,6 +73,12 @@ POST /v1/engine/control
 Environment: `NVE_MAX_TOKENS` (cap 2,097,152), `NVE_ATTN_WINDOW` (bounded
 window), `NVE_COMPACT_DEBUG=1` (log compaction events).
 
+**Always pair compaction with an attention window.** With 52K retained slots, a
+full gather costs `52K × 1024 × 2 × 4 B × 28 layers ≈ 12 GB per token` — far
+more than the ~600 MB of weights. `NVE_ATTN_WINDOW=4096` bounds that to
+~940 MB/token, comparable to weight traffic. The 3 GB KV is still retained for
+the filter's history, but only the recent window is attended each step.
+
 ## Honest limitations
 
 - A 2M-token *logical* history with only ~52K retained KV slots is a lossy
