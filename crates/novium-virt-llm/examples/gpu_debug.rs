@@ -27,6 +27,15 @@ fn main() -> Result<()> {
     let tokens = tok.encode(&prompt);
     println!("prompt tokens: {:?}", tokens);
     let mut gpu = GpuInferenceEngine::new(&model)?;
+    let logits = gpu.prefill(&tokens, 0)?;
+    println!("PREFILL top5:");
+    {
+        let mut idx: Vec<usize> = (0..logits.len()).collect();
+        idx.sort_by(|a, b| logits[*b].total_cmp(&logits[*a]));
+        for &i in idx.iter().take(5) {
+            println!("  {} {:.4} {:?}", i, logits[i], tok.decode(&[i as u32]));
+        }
+    }
     let mut logits = Vec::new();
     for (pos, &t) in tokens.iter().enumerate() {
         logits = gpu.forward(t, pos)?;

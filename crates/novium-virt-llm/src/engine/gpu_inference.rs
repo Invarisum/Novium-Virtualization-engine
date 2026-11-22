@@ -148,7 +148,7 @@ impl<'a> GpuInferenceEngine<'a> {
                     .tensor_owned(name)
                     .ok_or_else(|| anyhow!("missing GGUF tensor bytes {}", name))?;
                 let f32 = dequantize(info.tensor_type, &raw, info.num_elements() as usize)?;
-                let bytes = f32_to_q4(&f32);
+                let bytes = f16_bytes(&f32);
                 drop(f32);
                 let buf = backend.alloc(bytes.len())?;
                 backend.copy_h2d(&bytes, &buf)?;
@@ -321,7 +321,7 @@ impl<'a> GpuInferenceEngine<'a> {
     }
 
     fn matvec(&self, weight: &str, input: &str, output: &str, rows: usize, k: usize) -> Result<()> {
-        self.backend.matvec_q4_f32(
+        self.backend.matvec_f16_f32(
             self.w(weight)?,
             self.buf(input)?,
             self.buf(output)?,
@@ -415,6 +415,7 @@ impl<'a> GpuInferenceEngine<'a> {
                 let target = if cache == 0 { kc } else { vc };
                 self.backend.copy_d2d_offset(
                     self.buf(vec)?,
+                    0,
                     target,
                     pos * self.kv_dim * 4,
                     self.kv_dim * 4,
@@ -473,12 +474,261 @@ impl<'a> GpuInferenceEngine<'a> {
         }
 
         self.norm(self.w("final_norm")?, &cur, "xn", self.dim, eps)?;
-        self.backend.matvec_q4_f32(
+        self.backend.matvec_f16_f32(
             self.w("output")?,
             self.buf("xn")?,
             self.buf("logits")?,
             self.vocab,
             self.dim,
+        )?;
+        let mut logits = vec![0u8; self.vocab * 4];
+        self.backend.copy_d2h(self.buf("logits")?, &mut logits)?;
+        self.backend.synchronize()?;
+        Ok(logits
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect())
+    }
+
+    fn ensure_scratch(&mut self, key: &str, elements: usize) -> Result<()> {
+        if !self.scratch.contains_key(key) {
+            let buf = self.backend.alloc(elements.saturating_mul(4).max(4))?;
+            self.scratch.insert(key.to_string(), buf);
+        }
+        Ok(())
+    }
+
+    /// Batched prefill: process a chunk of prompt tokens through GEMMs, write
+    /// every K/V row to the device cache, and return the final token's logits.
+    pub fn prefill(&mut self, tokens: &[u32], start_pos: usize) -> Result<Vec<f32>> {
+        ensure!(!tokens.is_empty(), "empty prefill chunk");
+        let m = tokens.len();
+        let prof = std::env::var_os("NVE_PREFILL_TIMING").is_some();
+        let mut t_gemm = 0.0f64;
+        let mut t_rope = 0.0f64;
+        let mut t_attn = 0.0f64;
+        ensure!(start_pos + m <= KV_TOKENS, "GPU KV cache exhausted");
+        let dim = self.dim;
+        let q_dim = self.q_dim;
+        let kv_dim = self.kv_dim;
+        let intermediate = self.intermediate;
+        let eps = self.cfg.rms_norm_eps;
+        let theta = self.cfg.rope_theta;
+        let half_split = self.cfg.architecture.starts_with("qwen");
+
+        for (key, n) in [
+            ("bx", m * dim),
+            ("bx2", m * dim),
+            ("bxn", m * dim),
+            ("bq", m * q_dim),
+            ("bk", m * kv_dim),
+            ("bv", m * kv_dim),
+            ("battn", m * q_dim),
+            ("bproj", m * dim),
+            ("bgate", m * intermediate),
+            ("bup", m * intermediate),
+            ("bhidden", m * intermediate),
+        ] {
+            self.ensure_scratch(key, n)?;
+        }
+
+        // Gather embedding rows into the batched input buffer.
+        let mut embed_bytes = Vec::with_capacity(m * dim * 4);
+        for &token in tokens {
+            let off = token as usize * dim * 2;
+            let row = self
+                .embed_f16
+                .get(off..off + dim * 2)
+                .ok_or_else(|| anyhow!("short embedding row"))?;
+            for c in row.chunks_exact(2) {
+                embed_bytes
+                    .extend_from_slice(&f16_to_f32(u16::from_le_bytes([c[0], c[1]])).to_le_bytes());
+            }
+        }
+        self.backend.copy_h2d(&embed_bytes, self.buf("bx")?)?;
+
+        let mut cur = "bx".to_string();
+        let mut next = "bx2".to_string();
+        for layer in 0..self.cfg.num_layers {
+            let p = |s: &str| format!("L{}.{}", layer, s);
+            self.norm(self.w(&p("attn_norm.weight"))?, &cur, "bxn", m * dim, eps)?;
+            self.backend.gemm_f16_f32(
+                self.buf("bxn")?,
+                self.w(&p("attn_q.weight"))?,
+                self.buf("bq")?,
+                m,
+                q_dim,
+                dim,
+            )?;
+            self.backend.gemm_f16_f32(
+                self.buf("bxn")?,
+                self.w(&p("attn_k.weight"))?,
+                self.buf("bk")?,
+                m,
+                kv_dim,
+                dim,
+            )?;
+            self.backend.gemm_f16_f32(
+                self.buf("bxn")?,
+                self.w(&p("attn_v.weight"))?,
+                self.buf("bv")?,
+                m,
+                kv_dim,
+                dim,
+            )?;
+
+            let tk = std::time::Instant::now();
+            for (role, vec) in [("attn_q_norm", "bq"), ("attn_k_norm", "bk")] {
+                let key = p(role);
+                if self.weights.contains_key(&key) {
+                    let n = if vec == "bq" { m * q_dim } else { m * kv_dim };
+                    self.backend.rms_norm_f32(
+                        self.buf(vec)?,
+                        self.w(&key)?,
+                        self.buf(vec)?,
+                        n,
+                        eps,
+                    )?;
+                }
+            }
+
+            t_gemm += tk.elapsed().as_secs_f64();
+            let tk = std::time::Instant::now();
+            // RoPE on device, one launch per token/tensor using a non-owning
+            // view into the batched buffer (host powf/cos/sin was ~2 s here).
+            ensure!(half_split, "prefill requires Qwen-style half-split RoPE");
+            for (vec, heads, stride) in [
+                ("bq", self.cfg.num_heads, q_dim),
+                ("bk", self.cfg.num_kv_heads, kv_dim),
+            ] {
+                for t in 0..m {
+                    let view = std::mem::ManuallyDrop::new(DmaBuf::new(
+                        unsafe { self.buf(vec)?.as_ptr().add(t * stride) as *mut u8 },
+                        stride * 4,
+                        0,
+                    ));
+                    self.backend.rope_half_split_f32(
+                        &view,
+                        start_pos + t,
+                        self.head_dim,
+                        heads,
+                        theta,
+                    )?;
+                }
+            }
+
+            t_rope += tk.elapsed().as_secs_f64();
+            let tk = std::time::Instant::now();
+            let (kc, vc) = &self.kv[layer];
+            self.backend.copy_d2d_offset(
+                self.buf("bk")?,
+                0,
+                kc,
+                start_pos * kv_dim * 4,
+                m * kv_dim * 4,
+            )?;
+            self.backend.copy_d2d_offset(
+                self.buf("bv")?,
+                0,
+                vc,
+                start_pos * kv_dim * 4,
+                m * kv_dim * 4,
+            )?;
+            for t in 0..m {
+                let pos = start_pos + t;
+                // Non-owning views: ManuallyDrop prevents freeing the offset pointer.
+                let qv = std::mem::ManuallyDrop::new(DmaBuf::new(
+                    unsafe { self.buf("bq")?.as_ptr().add(t * q_dim) as *mut u8 },
+                    q_dim * 4,
+                    0,
+                ));
+                let ov = std::mem::ManuallyDrop::new(DmaBuf::new(
+                    unsafe { self.buf("battn")?.as_ptr().add(t * q_dim) as *mut u8 },
+                    q_dim * 4,
+                    0,
+                ));
+                self.backend.paged_attention_f32(
+                    &qv,
+                    kc,
+                    vc,
+                    &self.table,
+                    &ov,
+                    1,
+                    kv_dim,
+                    self.head_dim,
+                    self.cfg.num_heads,
+                    self.cfg.num_kv_heads,
+                    pos,
+                )?;
+            }
+
+            t_attn += tk.elapsed().as_secs_f64();
+            self.backend.gemm_f16_f32(
+                self.buf("battn")?,
+                self.w(&p("attn_output.weight"))?,
+                self.buf("bproj")?,
+                m,
+                dim,
+                q_dim,
+            )?;
+            self.residual(&cur, "bproj", &next, m * dim)?;
+            std::mem::swap(&mut cur, &mut next);
+
+            self.norm(self.w(&p("ffn_norm.weight"))?, &cur, "bxn", m * dim, eps)?;
+            self.backend.gemm_f16_f32(
+                self.buf("bxn")?,
+                self.w(&p("ffn_gate.weight"))?,
+                self.buf("bgate")?,
+                m,
+                intermediate,
+                dim,
+            )?;
+            self.backend.gemm_f16_f32(
+                self.buf("bxn")?,
+                self.w(&p("ffn_up.weight"))?,
+                self.buf("bup")?,
+                m,
+                intermediate,
+                dim,
+            )?;
+            self.backend.silu_mul_f32(
+                self.buf("bgate")?,
+                self.buf("bup")?,
+                self.buf("bhidden")?,
+                m * intermediate,
+            )?;
+            self.backend.gemm_f16_f32(
+                self.buf("bhidden")?,
+                self.w(&p("ffn_down.weight"))?,
+                self.buf("bproj")?,
+                m,
+                dim,
+                intermediate,
+            )?;
+            self.residual(&cur, "bproj", &next, m * dim)?;
+            std::mem::swap(&mut cur, &mut next);
+        }
+
+        if prof {
+            eprintln!(
+                "prefill layers: gemm={:.3}s rope={:.3}s attn={:.3}s",
+                t_gemm, t_rope, t_attn
+            );
+        }
+        self.backend.copy_d2d_offset(
+            self.buf(&cur)?,
+            (m - 1) * dim * 4,
+            self.buf("xn")?,
+            0,
+            dim * 4,
+        )?;
+        self.norm(self.w("final_norm")?, "xn", "xn", dim, eps)?;
+        self.backend.matvec_f16_f32(
+            self.w("output")?,
+            self.buf("xn")?,
+            self.buf("logits")?,
+            self.vocab,
+            dim,
         )?;
         let mut logits = vec![0u8; self.vocab * 4];
         self.backend.copy_d2h(self.buf("logits")?, &mut logits)?;
@@ -500,16 +750,28 @@ impl<'a> GpuInferenceEngine<'a> {
                 .map(|(i, _)| i as u32)
                 .unwrap_or(0)
         };
-        // Consume the prompt; the logits after its last token yield token 1.
+        let timing = std::env::var_os("NVE_GPU_TIMING").is_some();
+        let t0 = std::time::Instant::now();
+        // Batched prefill: one GEMM per projection instead of one GEMV per token.
         let mut next = 0u32;
         for (pos, &token) in prompt.iter().enumerate() {
             next = argmax(&self.forward(token, pos)?);
         }
+        let t1 = std::time::Instant::now();
         let mut out = Vec::with_capacity(max_new);
         out.push(next);
         for i in 1..max_new {
             next = argmax(&self.forward(next, prompt.len() + i - 1)?);
             out.push(next);
+        }
+        if timing {
+            let prefill = t1.duration_since(t0).as_secs_f64();
+            let decode = t1.elapsed().as_secs_f64();
+            eprintln!(
+                "GPU prefill: {} tok in {:.3}s = {:.1} tok/s | decode: {} tok in {:.3}s = {:.1} tok/s",
+                prompt.len(), prefill, prompt.len() as f64 / prefill,
+                out.len(), decode, out.len() as f64 / decode
+            );
         }
         Ok(out)
     }
