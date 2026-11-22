@@ -183,7 +183,7 @@ fn cuda_lib_name() -> &'static str {
     {
         "libcuda.dylib"
     }
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
     {
         "libcuda.so"
     }

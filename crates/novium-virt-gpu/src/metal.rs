@@ -260,13 +260,13 @@ impl NativeMetal {
         let s_utf8_string = unsafe { register_sel(sel_register, "UTF8String")? };
 
         let ns_class_name = CString::new("NSString").ok()?;
-        let nsstring_class = get_class(ns_class_name.as_ptr());
+        let nsstring_class = unsafe { get_class(ns_class_name.as_ptr()) };
         if nsstring_class.is_null() {
             return None;
         }
 
         // `MTLCreateSystemDefaultDevice` returns an autoreleased id; retain it.
-        let device = retain(create_device());
+        let device = unsafe { retain(create_device()) };
         if device.is_null() {
             tracing::warn!("MTLCreateSystemDefaultDevice returned nil");
             return None;
