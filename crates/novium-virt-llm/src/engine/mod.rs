@@ -220,6 +220,9 @@ pub struct InferenceEngine {
     pub compactor: compact::KvCompactor,
     /// Use native GGUF quantized matvec in decode (opt-in, A/B measured).
     pub native_quant: bool,
+    /// Precomputed tensor names per layer (avoids rebuilding a 9-entry HashMap
+    /// 28× per decoded token).
+    layer_names: Vec<HashMap<String, String>>,
     /// Flat KV decode cache: contiguous K/V per (req, layer), mirroring the
     /// paged store at physical positions. Eliminates per-token hash lookups
     /// and Vec allocations in the attention gather.
@@ -476,6 +479,9 @@ impl InferenceEngine {
         } else {
             Vec::new()
         };
+        let layer_names: Vec<HashMap<String, String>> = (0..model.config().num_layers)
+            .map(|l| layer_tensor_names(&model, l))
+            .collect();
         Self {
             model,
             tokenizer,
@@ -518,6 +524,7 @@ impl InferenceEngine {
             native_quant: !std::env::var("NVE_NATIVE_QUANT")
                 .map(|v| matches!(v.trim(), "0" | "false" | "off" | "no"))
                 .unwrap_or(false),
+            layer_names,
             flat_kv: HashMap::new(),
             i16_cache: HashMap::new(),
             f16_padded: HashMap::new(),
@@ -1058,8 +1065,9 @@ impl InferenceEngine {
         let schedule = self.effective_layers(start_layer, end_layer);
         for layer in schedule {
             self.layer_boundary(layer);
-            // Resolve names once, before mutably borrowing `self`.
-            let names = layer_tensor_names(&self.model, layer);
+            // Names precomputed at engine init — clone the small map to avoid
+            // holding an immutable self borrow across mutable layer work.
+            let names = self.layer_names[layer].clone();
             let layer_name = |s: &str| {
                 names
                     .get(s)
@@ -1782,8 +1790,8 @@ impl InferenceEngine {
         let schedule = self.effective_layers(0, cfg.num_layers);
         for layer in schedule {
             self.layer_boundary(layer);
-            // Resolve names once, before mutably borrowing `self`.
-            let names = layer_tensor_names(&self.model, layer);
+            // Names precomputed at engine init.
+            let names = self.layer_names[layer].clone();
             let lname = |s: &str| {
                 names
                     .get(s)
@@ -1961,8 +1969,8 @@ impl InferenceEngine {
         let schedule = self.effective_layers(0, cfg.num_layers);
         for layer in schedule {
             self.layer_boundary(layer);
-            // Resolve names once, before mutably borrowing `self`.
-            let names = layer_tensor_names(&self.model, layer);
+            // Names precomputed at engine init.
+            let names = self.layer_names[layer].clone();
             let lname = |s: &str| {
                 names
                     .get(s)
