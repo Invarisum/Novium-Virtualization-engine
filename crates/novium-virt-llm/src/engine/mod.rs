@@ -4,6 +4,7 @@
 pub mod batch;
 pub mod batching;
 pub mod beam;
+pub mod compact;
 pub mod decode_opt;
 pub mod disaggregated;
 pub mod expert_parallel;
@@ -149,6 +150,8 @@ pub struct InferenceEngine {
     pub cpu_priority: i32,
     /// Long-context / 2M-token addressing and bounded attention window.
     pub long_ctx: LongContextConfig,
+    /// Attention-guided KV filter / compactor.
+    pub compactor: compact::KvCompactor,
 }
 
 /// One decode slot in a continuous batch.
@@ -408,6 +411,7 @@ impl InferenceEngine {
             expert_parallel: None,
             cpu_priority: 1,
             long_ctx: LongContextConfig::default(),
+            compactor: compact::KvCompactor::new(compact::CompactConfig::default()),
         }
     }
 
@@ -465,7 +469,8 @@ impl InferenceEngine {
 
     fn ensure_blocks(&mut self, req_id: u64, pos: usize) -> Result<()> {
         let layers = self.model.config().num_layers;
-        let needed = pos / KV_TOKENS_PER_BLOCK + 1;
+        let phys = self.compactor.physical_pos(req_id, pos);
+        let needed = phys / KV_TOKENS_PER_BLOCK + 1;
         for layer in 0..layers {
             let have = self
                 .kv_store
@@ -775,6 +780,7 @@ impl InferenceEngine {
         priority: i32,
     ) -> Result<Vec<f32>> {
         self.cpu_priority = priority;
+        self.maybe_compact(req_id)?;
         self.ensure_blocks(req_id, pos)?;
         let dim = self.model.config().embedding_dim;
         let mut x = self.embed(token);
@@ -1057,19 +1063,25 @@ impl InferenceEngine {
         self.apply_qk_norm(layer, &mut q, &mut k, self.attn_cfg.head_dim)?;
         rope_for(&mut q, &self.attn_cfg, pos);
         rope_for(&mut k, &self.attn_cfg, pos);
+        // KV is stored in *physical* slots; compaction decouples these from
+        // logical token positions. RoPE above still uses the logical `pos`.
+        let phys = self.compactor.physical_pos(req_id, pos);
         write_kv(
             &mut self.kv_store,
             req_id,
             layer,
-            pos,
+            phys,
             &self.attn_cfg,
             &k,
             v,
         )?;
+        let phys_end = phys + 1;
+        self.compactor.note(req_id, phys_end);
         // Gather the KV cache once; both the GPU bridge and the CPU fallback
         // consume the same pages, so a failed GPU attempt never re-gathers.
         let kv_dim = self.attn_cfg.kv_dim();
-        let (start, end) = self.long_ctx.visible(pos);
+        // `visible()` takes the last *position*, not the exclusive count.
+        let (start, end) = self.long_ctx.visible(phys);
         let tokens = end.saturating_sub(start);
         let rel_pos = tokens.saturating_sub(1);
         let tpb = self.attn_cfg.kv_tokens_per_block.max(1);
@@ -1098,6 +1110,26 @@ impl InferenceEngine {
                 return Ok(out);
             }
             tracing::warn!("GPU paged attention failed; using CPU fallback");
+        }
+        // Scored path feeds the attention-guided KV filter. Only used when
+        // compaction is enabled and no sparse/GPU path needs the fast kernel.
+        if self.compactor.enabled() && self.attn_cfg.sparse_top_k == 0 {
+            let scale = 1.0 / (self.attn_cfg.head_dim as f32).sqrt();
+            let (out, scores) = novium_virt_kernels::paged_attention_decode_with_scores(
+                &q,
+                &kmat,
+                &vmat,
+                &table,
+                tpb,
+                kv_dim,
+                self.attn_cfg.head_dim,
+                self.attn_cfg.num_heads,
+                self.attn_cfg.num_kv_heads,
+                rel_pos,
+                scale,
+            );
+            self.compactor.record(req_id, start, &scores);
+            return Ok(out);
         }
         attention_from_pages(&q, &kmat, &vmat, &table, &self.attn_cfg, rel_pos)
     }
@@ -1149,6 +1181,53 @@ impl InferenceEngine {
         Ok(())
     }
 
+    /// Run auto-compaction if the configured trigger is met. Call only between
+    /// forward passes — never in the middle of a layer loop.
+    pub fn maybe_compact(&mut self, req_id: u64) -> Result<Option<compact::CompactStats>> {
+        if !self.compactor.should_compact(req_id) {
+            return Ok(None);
+        }
+        let kv_dim = self.attn_cfg.kv_dim();
+        let result = self.compactor.compact(&mut self.kv_store, req_id, kv_dim);
+        if std::env::var_os("NVE_COMPACT_DEBUG").is_some() {
+            eprintln!("compact auto req={req_id} {:?}", result);
+        }
+        result
+    }
+
+    /// Force-compact a session (e.g. at the end of a conversation turn),
+    /// independent of the auto trigger.
+    pub fn compact_session(&mut self, req_id: u64) -> Result<Option<compact::CompactStats>> {
+        let kv_dim = self.attn_cfg.kv_dim();
+        self.compactor.compact(&mut self.kv_store, req_id, kv_dim)
+    }
+
+    /// Archive a session's compacted KV to a portable warm snapshot. Uses the
+    /// exact retained length so stale trailing slots are not serialized.
+    pub fn save_session(&self, req_id: u64, path: &std::path::Path) -> Result<()> {
+        use novium_virt_kvcache::warm::WarmCodec;
+        let kv_dim = self.attn_cfg.kv_dim();
+        let len = self.compactor.physical_len(req_id);
+        let snap = novium_virt_kvcache::warm::archive(
+            &self.kv_store,
+            req_id,
+            kv_dim,
+            novium_virt_kvcache::warm::WarmFilter::FirstN(len),
+            WarmCodec::Q8_0,
+        )?;
+        std::fs::write(path, snap.to_bytes()?)?;
+        Ok(())
+    }
+
+    /// Load a warm session snapshot into a request at physical slot 0. The
+    /// caller should use a fresh request id so logical positions start at 0.
+    pub fn load_session(&mut self, path: &std::path::Path, req_id: u64) -> Result<usize> {
+        let snap = novium_virt_kvcache::warm::load_from_path(path)?;
+        let n = snap.inject(&mut self.kv_store, req_id, 0)?;
+        self.compactor.note(req_id, n);
+        Ok(n)
+    }
+
     /// Apply a unified runtime control update (from CLI or HTTP). Fields that
     /// are `None` are left unchanged.
     pub fn apply_control(&mut self, control: &novium_virt_serve::EngineControl) -> Result<()> {
@@ -1163,6 +1242,11 @@ impl InferenceEngine {
             cpu_priority,
             max_tokens,
             attention_window,
+            compact_budget_tokens,
+            compact_keep_first,
+            compact_keep_recent,
+            compact_trigger_ratio,
+            compact_score_decay,
             speculative: _,
         } = control;
         if let Some(t) = temperature {
@@ -1191,6 +1275,30 @@ impl InferenceEngine {
         }
         if let Some(v) = attention_window {
             self.long_ctx.window = *v;
+        }
+        if compact_budget_tokens.is_some()
+            || compact_keep_first.is_some()
+            || compact_keep_recent.is_some()
+            || compact_trigger_ratio.is_some()
+            || compact_score_decay.is_some()
+        {
+            let mut c = self.compactor.config().clone();
+            if let Some(v) = compact_budget_tokens {
+                c.budget_tokens = *v;
+            }
+            if let Some(v) = compact_keep_first {
+                c.keep_first = *v;
+            }
+            if let Some(v) = compact_keep_recent {
+                c.keep_recent = *v;
+            }
+            if let Some(v) = compact_trigger_ratio {
+                c.trigger_ratio = *v;
+            }
+            if let Some(v) = compact_score_decay {
+                c.score_decay = *v;
+            }
+            self.compactor.set_config(c);
         }
         Ok(())
     }
@@ -1270,6 +1378,7 @@ impl InferenceEngine {
             return Ok(vec![0.0; self.model.config().embedding_dim]);
         }
         self.cpu_priority = 0; // multi-token prefill uses the normal lane
+        self.maybe_compact(req_id)?;
         let cfg: crate::model::ModelConfig = self.model.config().clone();
         let (dim, kv_dim, head_dim, q_dim) = (
             cfg.embedding_dim,
@@ -1439,6 +1548,13 @@ impl InferenceEngine {
             return Ok(Vec::new());
         }
         self.cpu_priority = 1; // batched decode uses the urgent lane
+        let mut compacted: Vec<u64> = Vec::new();
+        for item in items.iter() {
+            if !compacted.contains(&item.req_id) {
+                compacted.push(item.req_id);
+                self.maybe_compact(item.req_id)?;
+            }
+        }
         let batch = items.len();
         let cfg: crate::model::ModelConfig = self.model.config().clone();
         let dim = cfg.embedding_dim;

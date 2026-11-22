@@ -1881,6 +1881,122 @@ pub fn paged_attention_decode(
     out
 }
 
+/// Paged-attention decode that also returns per-token attention mass.
+///
+/// `scores[t]` is the mean (across heads) softmax probability assigned to
+/// gathered token `t` (`0..=pos`). This is the signal used by NVE's
+/// attention-guided KV filter: tokens with persistently high mass are pinned,
+/// low-mass tokens are candidates for compaction. The output is identical to
+/// [`paged_attention_decode`] (two-pass softmax instead of online softmax).
+pub fn paged_attention_decode_with_scores(
+    q: &[f32],
+    k_blocks: &[f32],
+    v_blocks: &[f32],
+    block_table: &[usize],
+    tokens_per_block: usize,
+    kv_dim: usize,
+    head_dim: usize,
+    num_heads: usize,
+    num_kv_heads: usize,
+    pos: usize,
+    scale: f32,
+) -> (Vec<f32>, Vec<f32>) {
+    let n = pos.saturating_add(1);
+    let empty = (Vec::new(), vec![0.0f32; n]);
+    if tokens_per_block == 0
+        || head_dim == 0
+        || kv_dim == 0
+        || num_heads == 0
+        || num_kv_heads == 0
+        || kv_dim < num_kv_heads * head_dim
+        || q.len() < num_heads * head_dim
+    {
+        return empty;
+    }
+
+    let mut out = vec![0.0f32; num_heads * head_dim];
+    let mut mass = vec![0.0f32; n];
+    let h_off_step = head_dim;
+
+    for h in 0..num_heads {
+        let q_row = &q[h * head_dim..(h + 1) * head_dim];
+        let kv_head = kv_head_for_query(h, num_heads, num_kv_heads);
+        let h_off = kv_head * h_off_step;
+
+        // One pass to gather scores and K/V base offsets.
+        let mut raw = Vec::with_capacity(n);
+        let mut bases: Vec<Option<usize>> = Vec::with_capacity(n);
+        for t in 0..n {
+            let block_idx = t / tokens_per_block;
+            let phys = match block_table.get(block_idx) {
+                Some(p) => *p,
+                None => {
+                    raw.push(f32::NEG_INFINITY);
+                    bases.push(None);
+                    continue;
+                }
+            };
+            let tok = t - block_idx * tokens_per_block;
+            let kbase = match phys
+                .checked_mul(tokens_per_block)
+                .and_then(|v| v.checked_add(tok))
+                .and_then(|v| v.checked_mul(kv_dim))
+                .and_then(|v| v.checked_add(h_off))
+            {
+                Some(b) => b,
+                None => {
+                    raw.push(f32::NEG_INFINITY);
+                    bases.push(None);
+                    continue;
+                }
+            };
+            if kbase
+                .checked_add(head_dim)
+                .map_or(true, |e| e > k_blocks.len() || e > v_blocks.len())
+            {
+                raw.push(f32::NEG_INFINITY);
+                bases.push(None);
+                continue;
+            }
+            let score = dot_f32(q_row, &k_blocks[kbase..kbase + head_dim]) * scale;
+            raw.push(if score.is_finite() {
+                score
+            } else {
+                f32::NEG_INFINITY
+            });
+            bases.push(Some(kbase));
+        }
+
+        let max = raw.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        if !max.is_finite() {
+            continue;
+        }
+        let exps: Vec<f32> = raw
+            .iter()
+            .map(|&s| if s.is_finite() { (s - max).exp() } else { 0.0 })
+            .collect();
+        let sum: f32 = exps.iter().sum();
+        if sum <= 0.0 {
+            continue;
+        }
+        for (t, (&e, base)) in exps.iter().zip(&bases).enumerate() {
+            let p = e / sum;
+            mass[t] += p;
+            if let Some(vbase) = base {
+                let v = &v_blocks[*vbase..*vbase + head_dim];
+                let o = &mut out[h * head_dim..(h + 1) * head_dim];
+                for d in 0..head_dim {
+                    o[d] += p * v[d];
+                }
+            }
+        }
+    }
+    for m in mass.iter_mut() {
+        *m /= num_heads as f32;
+    }
+    (out, mass)
+}
+
 /// Paged-attention prefill (multiple query tokens, causal).
 ///
 /// `q` is `[q_len, num_heads, head_dim]` and the result has the same shape.
@@ -1960,6 +2076,27 @@ pub fn paged_attention_prefill(
 #[cfg(test)]
 mod paged_attention_tests {
     use super::*;
+
+    #[test]
+    fn attention_with_scores_matches_decode_and_sums_to_one() {
+        let tpb = 4usize;
+        let kv_dim = 8usize;
+        let head_dim = 8usize;
+        let n_blocks = 3usize;
+        let k = pseudo(tpb * kv_dim * n_blocks, 7);
+        let v = pseudo(tpb * kv_dim * n_blocks, 11);
+        let q = pseudo(head_dim, 13);
+        let table = vec![0usize, 1, 2];
+        let a = paged_attention_decode(&q, &k, &v, &table, tpb, kv_dim, head_dim, 1, 1, 9, 1.0);
+        let (b, scores) = paged_attention_decode_with_scores(
+            &q, &k, &v, &table, tpb, kv_dim, head_dim, 1, 1, 9, 1.0,
+        );
+        assert_close(&a, &b, 1e-4);
+        assert_eq!(scores.len(), 10);
+        let sum: f32 = scores.iter().sum();
+        assert!((sum - 1.0).abs() < 1e-4, "mass sum = {sum}");
+        assert!(scores.iter().all(|&s| s >= 0.0 && s <= 1.0));
+    }
 
     fn pseudo(n: usize, seed: u32) -> Vec<f32> {
         let mut s = seed;

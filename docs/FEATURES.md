@@ -174,7 +174,7 @@ honest limitations.
 | Model layer looping | shipped | GGUF `nve.layer_loop="from:to:repeats"`; looped layers reuse weights and KV |
 | System RAM caching | shipped | `Model::open_tiered` + CLI `--tiered --ram-cache-mb` (RAM/SSD weight tiering) |
 | Integer MAC kernel | shipped | `dot_i16` AVX2 `_mm256_madd_epi16`; exact i32 accumulation |
-| KV up to 2M tokens | shipped | `NVE_MAX_TOKENS` (cap 2,097,152) + `NVE_ATTN_WINDOW` bounded attention |
+| KV up to 2M tokens in ~3 GB | shipped | attention-guided compaction keeps ~52K Q8_0 slots; `NVE_MAX_TOKENS` cap 2,097,152. See [KV_COMPACTION.md](KV_COMPACTION.md) |
 | Custom KV compressor | shipped | `KvCompressor` trait + `compressor_by_name` (none/fp16/fp8/int8/int4/nvfp4) |
 | Warm KV cacher | shipped | portable Q8_0 snapshots, token filters, disk save/load/inject |
 | Unified engine control | shipped | `nve control` + `POST /v1/engine/control` (temp, speculation, KV, threads…) |

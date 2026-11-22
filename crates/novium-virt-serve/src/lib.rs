@@ -144,6 +144,12 @@ pub struct EngineControl {
     pub cpu_priority: Option<i32>,
     pub max_tokens: Option<usize>,
     pub attention_window: Option<usize>,
+    /// Attention-guided KV compaction budget (0 disables compaction).
+    pub compact_budget_tokens: Option<usize>,
+    pub compact_keep_first: Option<usize>,
+    pub compact_keep_recent: Option<usize>,
+    pub compact_trigger_ratio: Option<f32>,
+    pub compact_score_decay: Option<f32>,
     pub speculative: Option<SpeculativeControl>,
 }
 

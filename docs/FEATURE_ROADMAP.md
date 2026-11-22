@@ -7,7 +7,7 @@ aggregate passes, 36/36 real-model feature audit passes.
 |---|---|---|---|
 | 1 | Custom KV cache compressor | done | `novium-virt-compress`: `KvCompressor` trait + `compressor_by_name` registry; built-ins None/FP16/FP8/Int8/Int4/NVFP4. Warm snapshots use Q8_0 via `WarmCodec`. |
 | 2 | Warm KV cacher | done | `novium-virt-kvcache/src/warm.rs`: portable `NVEWARM1` snapshots, `WarmFilter` (All/FirstN/LastN/FirstLast), `WarmCodec` (RawF32/Q8_0), `archive`/`inject`/`save_to_path`/`load_from_path`. |
-| 3 | KV cache up to 2M tokens | done | `LongContextConfig` (max 2,097,152 via `NVE_MAX_TOKENS`), bounded attention window via `NVE_ATTN_WINDOW`, `bounded_kv_bytes()` budget helper, SlidingWindow helpers in `engine/sliding.rs`. |
+| 3 | KV cache up to 2M tokens | done | `LongContextConfig` (max 2,097,152 via `NVE_MAX_TOKENS`), bounded attention window, **attention-guided compaction** (`engine/compact.rs`) with Q8_0 repacking → ~52K retained tokens in 3 GB, session save/load. See [KV_COMPACTION.md](KV_COMPACTION.md). |
 | 4 | RAG dataset injection | done | `novium-virt-llm/src/rag.rs`: `RagStore` prefills documents once, archives Q8_0 KV, lexical retrieval, injects KV directly into live requests. |
 | 5 | Model layer looping | done | `ModelConfig.layer_loop` from GGUF `nve.layer_loop = "from:to:repeats"`; `LayerLoop::schedule` wired into `run_layers`, `prefill_chunk`, `decode_batch`. |
 | 6 | System RAM caching | done | `Model::open_tiered(ram_budget, prefetch_depth)` + CLI `--tiered --ram-cache-mb` (AirLLM-style weight tiering: header in RAM, tensor data on SSD, LRU RAM cache). |
@@ -17,12 +17,11 @@ aggregate passes, 36/36 real-model feature audit passes.
 
 ## Notes / honest limitations
 
-- **2M tokens**: the engine can address 2,097,152 positions and bounds per-step
-  attention work with the window. Full *dense* attention over 2M tokens on this
-  host would need ~450 GB of KV even at f32, or ~225 GB at Q8_0. The practical
-  path is `NVE_ATTN_WINDOW` (bounded window) plus warm KV snapshots on disk.
-  The window uses relative positions for attention masking; RoPE still uses
-  absolute positions, so it is correctness-preserving.
+- **2M tokens in 3 GB**: achieved by keeping only ~2.6% of KV slots (52K tokens
+  at Q8_0) chosen by accumulated attention mass, then repacking them to
+  contiguous slots. Logical positions keep advancing on the RoPE clock. This is
+  lossy for distant low-attention tokens by design — see
+  [KV_COMPACTION.md](KV_COMPACTION.md) for the exact math and limitations.
 - **Looped layers reuse the same KV slots** (last pass wins), matching the
   weight-reuse semantics of recurrent layers. Per-pass KV would need virtual
   layer indices.

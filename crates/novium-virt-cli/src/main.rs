@@ -313,6 +313,21 @@ async fn main() -> Result<()> {
                 attention_window: optional(&args, "--attn-window")
                     .map(|s| s.parse())
                     .transpose()?,
+                compact_budget_tokens: optional(&args, "--compact-budget")
+                    .map(|s| s.parse())
+                    .transpose()?,
+                compact_keep_first: optional(&args, "--compact-keep-first")
+                    .map(|s| s.parse())
+                    .transpose()?,
+                compact_keep_recent: optional(&args, "--compact-keep-recent")
+                    .map(|s| s.parse())
+                    .transpose()?,
+                compact_trigger_ratio: optional(&args, "--compact-trigger-ratio")
+                    .map(|s| s.parse())
+                    .transpose()?,
+                compact_score_decay: optional(&args, "--compact-score-decay")
+                    .map(|s| s.parse())
+                    .transpose()?,
                 speculative: None,
             };
             engine.apply_control(&control)?;
@@ -637,6 +652,19 @@ async fn main() -> Result<()> {
                 edge,
             )?;
             engine.params.temperature = temperature;
+            if let Some(budget) = optional(&args, "--compact-budget") {
+                let control = novium_virt_serve::EngineControl {
+                    compact_budget_tokens: Some(budget.parse()?),
+                    compact_keep_first: optional(&args, "--compact-keep-first")
+                        .map(|s| s.parse())
+                        .transpose()?,
+                    compact_keep_recent: optional(&args, "--compact-keep-recent")
+                        .map(|s| s.parse())
+                        .transpose()?,
+                    ..Default::default()
+                };
+                engine.apply_control(&control)?;
+            }
             // Extended samplers (KoboldCpp / Aphrodite-style).
             let dry = arg(&args, "--dry-multiplier", "0")
                 .parse::<f32>()
@@ -707,6 +735,10 @@ async fn main() -> Result<()> {
                 };
                 let out = engine.speculative_decode(&mut draft, &tokens, &cfg)?;
                 println!("{}", engine.tokenizer.decode(&out));
+            }
+            if engine.compactor.enabled() {
+                let (len, removed) = engine.compactor.stats(engine.req_id);
+                eprintln!("compact: retained={len} removed_logical={removed}");
             }
         }
         "serve" => {
