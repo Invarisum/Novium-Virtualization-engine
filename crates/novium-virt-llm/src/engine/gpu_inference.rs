@@ -11,7 +11,7 @@ use novium_virt_gpu::{ComputeBackend, CudaBackend, DmaBuf};
 use std::collections::HashMap;
 
 use super::layer_tensor_names;
-use crate::model::quant::f32_to_f16;
+use crate::model::quant::{dequantize, f32_to_f16};
 use crate::model::{Model, ModelConfig};
 
 /// Bound the device KV cache so a 2 GB Maxwell card has room for weights.
@@ -46,6 +46,10 @@ fn f16_bytes(values: &[f32]) -> Vec<u8> {
         .iter()
         .flat_map(|&v| f32_to_f16(v).to_le_bytes())
         .collect()
+}
+
+fn f32_bytes(values: &[f32]) -> Vec<u8> {
+    values.iter().flat_map(|&v| v.to_le_bytes()).collect()
 }
 
 /// A dense transformer executing entirely on a CUDA device.
@@ -100,10 +104,37 @@ impl<'a> GpuInferenceEngine<'a> {
         let mut weights = HashMap::new();
         let mut upload =
             |key: String, name: &str, weights: &mut HashMap<String, DmaBuf>| -> Result<()> {
-                let f32 = model
-                    .tensor_f32_owned(name)
+                // Dequantize one tensor at a time and drop the f32 vector
+                // immediately: caching every f32 tensor would need ~2.4 GB of
+                // host RAM for a 0.6B model and OOM on modest Linux boxes.
+                let info = model
+                    .reader()
+                    .find_tensor(name)
                     .ok_or_else(|| anyhow!("missing GGUF tensor {}", name))?;
+                let raw = model
+                    .tensor_owned(name)
+                    .ok_or_else(|| anyhow!("missing GGUF tensor bytes {}", name))?;
+                let f32 = dequantize(info.tensor_type, &raw, info.num_elements() as usize)?;
                 let bytes = f16_bytes(&f32);
+                drop(f32);
+                let buf = backend.alloc(bytes.len())?;
+                backend.copy_h2d(&bytes, &buf)?;
+                weights.insert(key, buf);
+                Ok(())
+            };
+
+        // RMSNorm PTX reads f32 weights; matvec PTX reads f16 weights.
+        let mut upload_f32 =
+            |key: String, name: &str, weights: &mut HashMap<String, DmaBuf>| -> Result<()> {
+                let info = model
+                    .reader()
+                    .find_tensor(name)
+                    .ok_or_else(|| anyhow!("missing GGUF tensor {}", name))?;
+                let raw = model
+                    .tensor_owned(name)
+                    .ok_or_else(|| anyhow!("missing GGUF tensor bytes {}", name))?;
+                let values = dequantize(info.tensor_type, &raw, info.num_elements() as usize)?;
+                let bytes = f32_bytes(&values);
                 let buf = backend.alloc(bytes.len())?;
                 backend.copy_h2d(&bytes, &buf)?;
                 weights.insert(key, buf);
@@ -128,18 +159,25 @@ impl<'a> GpuInferenceEngine<'a> {
                     .cloned()
                     .unwrap_or_else(|| format!("blk.{}.{}", layer, suffix));
                 let _ = role;
-                upload(format!("L{}.{}", layer, suffix), &name, &mut weights)?;
+                if suffix.contains("norm") {
+                    upload_f32(format!("L{}.{}", layer, suffix), &name, &mut weights)?;
+                } else {
+                    upload(format!("L{}.{}", layer, suffix), &name, &mut weights)?;
+                }
             }
+            // Qwen per-head norms use the literal postfix `.weight` (the same
+            // names `InferenceEngine::apply_qk_norm` uses), not the registry
+            // role resolver.
             for role in ["attn_q_norm", "attn_k_norm"] {
-                let name = model.tensor_name(layer, role);
+                let name = format!("blk.{}.{}.weight", layer, role);
                 if model.reader().find_tensor(&name).is_some() {
-                    upload(format!("L{}.{}", layer, role), &name, &mut weights)?;
+                    upload_f32(format!("L{}.{}", layer, role), &name, &mut weights)?;
                 }
             }
         }
 
         let final_norm_name = model.tensor_name(0, "final_norm");
-        upload("final_norm".into(), &final_norm_name, &mut weights)?;
+        upload_f32("final_norm".into(), &final_norm_name, &mut weights)?;
         let output_name = {
             let candidate = model.tensor_name(0, "output");
             if model.reader().find_tensor(&candidate).is_some() {
@@ -151,11 +189,21 @@ impl<'a> GpuInferenceEngine<'a> {
         upload("output".into(), &output_name, &mut weights)?;
 
         let embed_name = model.tensor_name(0, "embed");
-        let embed_f32 = model
-            .tensor_f32_owned(&embed_name)
+        let embed_info = model
+            .reader()
+            .find_tensor(&embed_name)
             .ok_or_else(|| anyhow!("missing embedding tensor {}", embed_name))?;
+        let embed_raw = model
+            .tensor_owned(&embed_name)
+            .ok_or_else(|| anyhow!("missing embedding tensor bytes {}", embed_name))?;
+        let embed_f32 = dequantize(
+            embed_info.tensor_type,
+            &embed_raw,
+            embed_info.num_elements() as usize,
+        )?;
         ensure!(embed_f32.len() >= vocab * dim, "short embedding table");
         let embed_f16 = f16_bytes(&embed_f32);
+        drop(embed_f32);
         let embed_buf = backend.alloc(embed_f16.len())?;
         backend.copy_h2d(&embed_f16, &embed_buf)?;
         weights.insert("embed".into(), embed_buf);
@@ -227,31 +275,36 @@ impl<'a> GpuInferenceEngine<'a> {
         &self.cfg
     }
 
-    fn buf(&self, key: &str) -> &DmaBuf {
+    fn buf(&self, key: &str) -> Result<&DmaBuf> {
         self.scratch
             .get(key)
-            .unwrap_or_else(|| panic!("missing scratch {}", key))
+            .ok_or_else(|| anyhow!("missing scratch buffer {}", key))
     }
 
-    fn w(&self, key: &str) -> &DmaBuf {
+    fn w(&self, key: &str) -> Result<&DmaBuf> {
         self.weights
             .get(key)
-            .unwrap_or_else(|| panic!("missing weight {}", key))
+            .ok_or_else(|| anyhow!("missing device weight {}", key))
     }
 
     fn matvec(&self, weight: &str, input: &str, output: &str, rows: usize, k: usize) -> Result<()> {
-        self.backend
-            .matvec_f16_f32(self.w(weight), self.buf(input), self.buf(output), rows, k)
+        self.backend.matvec_f16_f32(
+            self.w(weight)?,
+            self.buf(input)?,
+            self.buf(output)?,
+            rows,
+            k,
+        )
     }
 
     fn norm(&self, weight: &DmaBuf, input: &str, output: &str, len: usize, eps: f32) -> Result<()> {
         self.backend
-            .rms_norm_f32(self.buf(input), weight, self.buf(output), len, eps)
+            .rms_norm_f32(self.buf(input)?, weight, self.buf(output)?, len, eps)
     }
 
     fn residual(&self, a: &str, b: &str, out: &str, n: usize) -> Result<()> {
         self.backend
-            .add_f32(self.buf(a), self.buf(b), self.buf(out), n)
+            .add_f32(self.buf(a)?, self.buf(b)?, self.buf(out)?, n)
     }
 
     /// Run the whole transformer for one token at `pos` and return logits.
@@ -274,7 +327,9 @@ impl<'a> GpuInferenceEngine<'a> {
             .chunks_exact(2)
             .map(|c| f16_to_f32(u16::from_le_bytes([c[0], c[1]])))
             .collect();
-        self.backend.copy_h2d(&f16_bytes(&row), self.buf("x"))?;
+        // The matvec reads x as f32, so upload f32 bytes (4 * dim), not the
+        // f16 bytes we used for the resident weight table.
+        self.backend.copy_h2d(&f32_bytes(&row), self.buf("x")?)?;
 
         let eps = self.cfg.rms_norm_eps;
         let theta = self.cfg.rope_theta;
@@ -285,7 +340,7 @@ impl<'a> GpuInferenceEngine<'a> {
         for layer in 0..self.cfg.num_layers {
             let p = |s: &str| format!("L{}.{}", layer, s);
 
-            self.norm(self.w(&p("attn_norm.weight")), &cur, "xn", self.dim, eps)?;
+            self.norm(self.w(&p("attn_norm.weight"))?, &cur, "xn", self.dim, eps)?;
             self.matvec(&p("attn_q.weight"), "xn", "q", self.q_dim, self.dim)?;
             self.matvec(&p("attn_k.weight"), "xn", "k", self.kv_dim, self.dim)?;
             self.matvec(&p("attn_v.weight"), "xn", "v", self.kv_dim, self.dim)?;
@@ -294,23 +349,23 @@ impl<'a> GpuInferenceEngine<'a> {
             for (weight, vec) in [("attn_q_norm", "q"), ("attn_k_norm", "k")] {
                 let key = p(weight);
                 if self.weights.contains_key(&key) {
-                    let w = self.w(&key);
+                    let w = self.w(&key)?;
                     let n = if vec == "q" { self.q_dim } else { self.kv_dim };
                     self.backend
-                        .rms_norm_f32(self.buf(vec), w, self.buf(vec), n, eps)?;
+                        .rms_norm_f32(self.buf(vec)?, w, self.buf(vec)?, n, eps)?;
                 }
             }
 
             if half_split {
                 self.backend.rope_half_split_f32(
-                    self.buf("q"),
+                    self.buf("q")?,
                     pos,
                     self.head_dim,
                     self.cfg.num_heads,
                     theta,
                 )?;
                 self.backend.rope_half_split_f32(
-                    self.buf("k"),
+                    self.buf("k")?,
                     pos,
                     self.head_dim,
                     self.cfg.num_kv_heads,
@@ -323,7 +378,7 @@ impl<'a> GpuInferenceEngine<'a> {
             // Append K/V to the device KV cache at this token's slot.
             for (vec, cache) in [("k", 0usize), ("v", 1usize)] {
                 let mut bytes = vec![0u8; self.kv_dim * 4];
-                self.backend.copy_d2h(self.buf(vec), &mut bytes)?;
+                self.backend.copy_d2h(self.buf(vec)?, &mut bytes)?;
                 let (kc, vc) = &self.kv[layer];
                 let target = if cache == 0 { kc } else { vc };
                 self.backend
@@ -332,11 +387,11 @@ impl<'a> GpuInferenceEngine<'a> {
 
             let (kc, vc) = &self.kv[layer];
             self.backend.paged_attention_f32(
-                self.buf("q"),
+                self.buf("q")?,
                 kc,
                 vc,
                 &self.table,
-                self.buf("attn"),
+                self.buf("attn")?,
                 1,
                 self.kv_dim,
                 self.head_dim,
@@ -355,7 +410,7 @@ impl<'a> GpuInferenceEngine<'a> {
             self.residual(&cur, "proj", &next, self.dim)?;
             std::mem::swap(&mut cur, &mut next);
 
-            self.norm(self.w(&p("ffn_norm.weight")), &cur, "xn", self.dim, eps)?;
+            self.norm(self.w(&p("ffn_norm.weight"))?, &cur, "xn", self.dim, eps)?;
             self.matvec(
                 &p("ffn_gate.weight"),
                 "xn",
@@ -365,9 +420,9 @@ impl<'a> GpuInferenceEngine<'a> {
             )?;
             self.matvec(&p("ffn_up.weight"), "xn", "up", self.intermediate, self.dim)?;
             self.backend.silu_mul_f32(
-                self.buf("gate"),
-                self.buf("up"),
-                self.buf("hidden"),
+                self.buf("gate")?,
+                self.buf("up")?,
+                self.buf("hidden")?,
                 self.intermediate,
             )?;
             self.matvec(
@@ -381,16 +436,16 @@ impl<'a> GpuInferenceEngine<'a> {
             std::mem::swap(&mut cur, &mut next);
         }
 
-        self.norm(self.w("final_norm"), &cur, "xn", self.dim, eps)?;
+        self.norm(self.w("final_norm")?, &cur, "xn", self.dim, eps)?;
         self.backend.matvec_f16_f32(
-            self.w("output"),
-            self.buf("xn"),
-            self.buf("logits"),
+            self.w("output")?,
+            self.buf("xn")?,
+            self.buf("logits")?,
             self.vocab,
             self.dim,
         )?;
         let mut logits = vec![0u8; self.vocab * 4];
-        self.backend.copy_d2h(self.buf("logits"), &mut logits)?;
+        self.backend.copy_d2h(self.buf("logits")?, &mut logits)?;
         Ok(logits
             .chunks_exact(4)
             .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
@@ -404,7 +459,7 @@ impl<'a> GpuInferenceEngine<'a> {
             logits
                 .iter()
                 .enumerate()
-                .max_by(|a, b| a.1.partial_cmp(b.1).unwrap())
+                .max_by(|a, b| a.1.total_cmp(b.1))
                 .map(|(i, _)| i as u32)
                 .unwrap_or(0)
         };

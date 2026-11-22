@@ -56,6 +56,44 @@ $env:PATH = "C:\msys64\ucrt64\bin;$env:PATH"
 cargo test --workspace
 ```
 
+### Linux / NVIDIA setup
+
+Linux is a first-class target. On Ubuntu/Debian:
+
+```bash
+sudo apt install build-essential cmake pkg-config libssl-dev
+curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
+
+# The NVIDIA driver must be installed and the UVM module loaded. CUDA init
+# fails with error 999 when /dev/nvidia-uvm exists but has no backing driver.
+sudo modprobe nvidia-uvm
+test -c /dev/nvidia-uvm
+
+cargo build --workspace
+cargo test --workspace
+nvidia-smi --query-gpu=name,compute_cap --format=csv,noheader
+
+# Full-device inference on the GPU (CPU path is the default without the flag):
+cargo run -p novium-virt-cli -- generate --model Qwen3-0.6B-IQ4_NL.gguf \
+  --prompt "The capital of France is" --max-tokens 8 --temperature 0 --gpu-inference
+```
+
+Optional native cubins (needs the CUDA 12.9 toolkit):
+
+```bash
+make -C cxx/cuda NVCC=/usr/local/cuda-12.9/bin/nvcc
+cargo build -p novium-virt-gpu --features cuda-fatbin
+```
+
+Without a CUDA toolkit the embedded `sm_50` PTX is JIT-ed by the driver at
+runtime, so no build-time GPU dependency exists.
+
+Validated on Linux with a GTX 960M (CC 5.0, driver 580): all seven embedded PTX
+kernels pass on-device checks, and the Qwen3-0.6B IQ4_NL, Q5_K_S and BF16 GGUFs
+all generate the same greedy prefix on the GPU (`Paris. The capital of ...`).
+`crates/novium-virt-llm/examples/gpu_debug.rs` prints GPU top-5 logits for a
+prompt if you need to compare against the CPU path.
+
 ## LLM inference and HTTP serving
 
 The `novium-virt-llm` crate is a working GGUF inference engine; `novium-virt-serve`

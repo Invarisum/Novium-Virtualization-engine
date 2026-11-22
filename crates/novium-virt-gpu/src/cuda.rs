@@ -263,7 +263,7 @@ const PTX_SILU_MUL: &str = r#"
     ld.global.f32 %f2, [%rd6];           // up
 
     neg.f32 %f3, %f1;
-    mul.f32 %f4, %f3, 0f3f317218;        // -gate * log2(e)
+    mul.f32 %f4, %f3, 0f3FB8AA3B;        // -gate * log2(e)
     ex2.approx.f32 %f5, %f4;             // exp(-gate)
     add.f32 %f6, %f5, 0f3f800000;
     rcp.approx.f32 %f7, %f6;             // sigmoid(gate)
@@ -587,8 +587,8 @@ const PTX_MATVEC_F16: &str = r#"
     mov.f32 %f1, 0f00000000;
     mov.u32 %r8, 0;
 L_loop:
-    setp.ge.u32 %p1, %r8, %r2;
-    @%p1 bra L_done;
+    setp.lt.u32 %p1, %r8, %r2;
+    @!%p1 bra L_done;
     cvt.u64.u32 %rd6, %r8;
     mul.lo.u64 %rd6, %rd6, 4;
     add.u64 %rd7, %rd2, %rd6;
