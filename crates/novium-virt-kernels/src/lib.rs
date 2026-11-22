@@ -362,6 +362,57 @@ pub fn gemm_scalar(a: &[u8], b: &[u8], c: &mut [f32], params: &GemmParams) {
     }
 }
 
+/// Exact integer dot product of two i16 vectors into i32. Integer addition is
+/// associative, so the result is bit-identical regardless of reduction order —
+/// the foundation for batch-invariant matvecs (no single-thread fallback).
+#[inline]
+pub fn dot_i16(x: &[i16], y: &[i16]) -> i32 {
+    debug_assert_eq!(x.len(), y.len());
+    #[cfg(target_arch = "x86_64")]
+    {
+        if is_x86_feature_detected!("avx2") && x.len() >= 16 {
+            return unsafe { dot_i16_avx2(x, y) };
+        }
+    }
+    x.iter().zip(y).map(|(&a, &b)| a as i32 * b as i32).sum()
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn dot_i16_avx2(x: &[i16], y: &[i16]) -> i32 {
+    use std::arch::x86_64::*;
+    let n = x.len().min(y.len());
+    let mut acc = _mm256_setzero_si256();
+    let mut i = 0usize;
+    while i + 16 <= n {
+        let vx = _mm256_loadu_si256(x.as_ptr().add(i) as *const __m256i);
+        let vy = _mm256_loadu_si256(y.as_ptr().add(i) as *const __m256i);
+        // 16-bit pairs -> four 32-bit products, accumulated exactly.
+        acc = _mm256_add_epi32(acc, _mm256_madd_epi16(vx, vy));
+        i += 16;
+    }
+    let mut buf = [0i32; 8];
+    _mm256_storeu_si256(buf.as_mut_ptr() as *mut __m256i, acc);
+    let mut total: i32 = buf.iter().sum();
+    while i < n {
+        total += x[i] as i32 * y[i] as i32;
+        i += 1;
+    }
+    total
+}
+
+/// Quantize f32 activations to signed i16 with a fixed scale (saturating).
+/// `scale` maps integer back to f32: `value ≈ quantized as f32 * scale`.
+pub fn quantize_i16(values: &[f32], scale: f32) -> Vec<i16> {
+    if !scale.is_finite() || scale <= 0.0 {
+        return vec![0; values.len()];
+    }
+    values
+        .iter()
+        .map(|&v| (v / scale).round().clamp(i16::MIN as f32, i16::MAX as f32) as i16)
+        .collect()
+}
+
 /// SIMD f32 dot product used by attention and same-network fast paths.
 #[inline]
 pub fn dot_f32(x: &[f32], y: &[f32]) -> f32 {
