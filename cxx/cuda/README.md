@@ -1,5 +1,22 @@
 # CUDA kernels for all NVIDIA GPUs
 
+## Gate/up GEMV microbenchmark (IQ4_NL, GTX 960M)
+
+`gate_up_kernels.cu` + `gate_up_bench.cu` compare three GEMV formats for the
+real `blk.0.ffn_gate.weight` / `ffn_up.weight` shape (`[1024,3072]`, IQ4_NL):
+
+| variant | ms | GB/s | regs (spills) | max err |
+|---|---:|---:|---:|---:|
+| f16 warp (engine baseline) | 0.133 | 47.3 | 24 (0) | 7.4e-3 |
+| repacked IQ4_NL, codebook | 0.312 | 6.3 | 32 (0) | 7.0e-3 |
+| expanded INT8 codebook + f16 scale | 0.382 | 9.3 | 32 (0) | 7.0e-3 |
+
+Maxwell has no integer dot product; nibble unpack and codebook lookup cost more
+than the saved bytes, so the f16 baseline wins. Do not add a second resident
+weight copy for these variants: 1.2 GB f16 + 0.7 GB int8 would not fit in 2 GB.
+
+`crates/novium-virt-llm/examples/check_types.rs` prints the GGUF tensor types.
+
 `fused_kernels.cu` implements the fused ops (RMSNorm, RoPE, SiLU-mul, paged
 attention) once in CUDA C. `novium-virt-gpu/src/cuda.rs` additionally embeds
 seven PTX kernels JIT-ed by the driver (no toolkit needed), including the
