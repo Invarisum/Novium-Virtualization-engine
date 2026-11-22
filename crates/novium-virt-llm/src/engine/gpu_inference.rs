@@ -48,6 +48,36 @@ fn f16_bytes(values: &[f32]) -> Vec<u8> {
         .collect()
 }
 
+/// Pack weights as 32-value blocks: one f16 scale followed by 16 bytes of
+/// signed 4-bit values (two per byte, low nibble first). The GEMV kernel
+/// dequantizes in registers, so decode reads ~0.56 B/weight instead of 2 B.
+fn f32_to_q4(values: &[f32]) -> Vec<u8> {
+    let blocks = values.len().div_ceil(32);
+    let mut out = Vec::with_capacity(blocks * 20);
+    let mut chunk = [0f32; 32];
+    for b in 0..blocks {
+        let n = (values.len() - b * 32).min(32);
+        chunk[..n].copy_from_slice(&values[b * 32..b * 32 + n]);
+        chunk[n..].fill(0.0);
+        let max_abs = chunk.iter().fold(0f32, |m, v| m.max(v.abs()));
+        let scale = (max_abs / 7.0).max(1e-8);
+        out.extend_from_slice(&f32_to_f16(scale).to_le_bytes());
+        out.extend_from_slice(&[0u8; 2]); // pad so nibble data is 4-byte aligned
+        let mut packed = [0u8; 16];
+        for (i, &v) in chunk.iter().enumerate() {
+            let q = (v / scale).round().clamp(-7.0, 7.0) as i8;
+            let nibble = (q & 0x0f) as u8;
+            if i % 2 == 0 {
+                packed[i / 2] = nibble;
+            } else {
+                packed[i / 2] |= nibble << 4;
+            }
+        }
+        out.extend_from_slice(&packed);
+    }
+    out
+}
+
 fn f32_bytes(values: &[f32]) -> Vec<u8> {
     values.iter().flat_map(|&v| v.to_le_bytes()).collect()
 }
@@ -118,7 +148,7 @@ impl<'a> GpuInferenceEngine<'a> {
                     .tensor_owned(name)
                     .ok_or_else(|| anyhow!("missing GGUF tensor bytes {}", name))?;
                 let f32 = dequantize(info.tensor_type, &raw, info.num_elements() as usize)?;
-                let bytes = f16_bytes(&f32);
+                let bytes = f32_to_q4(&f32);
                 drop(f32);
                 let buf = backend.alloc(bytes.len())?;
                 backend.copy_h2d(&bytes, &buf)?;
@@ -291,7 +321,7 @@ impl<'a> GpuInferenceEngine<'a> {
     }
 
     fn matvec(&self, weight: &str, input: &str, output: &str, rows: usize, k: usize) -> Result<()> {
-        self.backend.matvec_f16_f32(
+        self.backend.matvec_q4_f32(
             self.w(weight)?,
             self.buf(input)?,
             self.buf(output)?,
@@ -443,7 +473,7 @@ impl<'a> GpuInferenceEngine<'a> {
         }
 
         self.norm(self.w("final_norm")?, &cur, "xn", self.dim, eps)?;
-        self.backend.matvec_f16_f32(
+        self.backend.matvec_q4_f32(
             self.w("output")?,
             self.buf("xn")?,
             self.buf("logits")?,
