@@ -751,7 +751,7 @@ impl<'a> GpuInferenceEngine<'a> {
             ] {
                 for t in 0..m {
                     let view = std::mem::ManuallyDrop::new(DmaBuf::new(
-                        unsafe { self.buf(vec)?.as_ptr().add(t * stride) as *mut u8 },
+                        unsafe { self.buf(vec)?.as_ptr().add(t * stride * 4) as *mut u8 },
                         stride * 4,
                         0,
                     ));
@@ -796,12 +796,12 @@ impl<'a> GpuInferenceEngine<'a> {
                 let pos = start_pos + t;
                 // Non-owning views: ManuallyDrop prevents freeing the offset pointer.
                 let qv = std::mem::ManuallyDrop::new(DmaBuf::new(
-                    unsafe { self.buf("bq")?.as_ptr().add(t * q_dim) as *mut u8 },
+                    unsafe { self.buf("bq")?.as_ptr().add(t * q_dim * 4) as *mut u8 },
                     q_dim * 4,
                     0,
                 ));
                 let ov = std::mem::ManuallyDrop::new(DmaBuf::new(
-                    unsafe { self.buf("battn")?.as_ptr().add(t * q_dim) as *mut u8 },
+                    unsafe { self.buf("battn")?.as_ptr().add(t * q_dim * 4) as *mut u8 },
                     q_dim * 4,
                     0,
                 ));
@@ -938,10 +938,7 @@ impl<'a> GpuInferenceEngine<'a> {
         let timing = std::env::var_os("NVE_GPU_TIMING").is_some();
         let t0 = std::time::Instant::now();
         // Batched prefill: one GEMM per projection instead of one GEMV per token.
-        let mut next = 0u32;
-        for (pos, &token) in prompt.iter().enumerate() {
-            next = argmax(&self.forward(token, pos)?);
-        }
+        let mut next = argmax(&self.prefill(prompt, 0)?);
         let t1 = std::time::Instant::now();
         let mut out = Vec::with_capacity(max_new);
         out.push(next);

@@ -24,6 +24,34 @@ fn compare(label: &str, a: &[f32], b: &[f32]) {
 fn main() -> anyhow::Result<()> {
     let model = Model::load("Qwen3-0.6B-IQ4_NL.gguf")?;
     let mut gpu = GpuInferenceEngine::new(&model)?;
+    if std::env::var("NVE_LEN").is_ok() {
+        let len: usize = std::env::var("NVE_LEN")?.parse()?;
+        let base = [785u32, 6722, 315, 9625, 374, 12095, 323, 279, 9104, 374];
+        let toks: Vec<u32> = (0..len).map(|i| base[i % base.len()]).collect();
+        let pl = gpu.prefill(&toks, 0)?;
+        let mut sl = Vec::new();
+        for (pos, &t) in toks.iter().enumerate() {
+            sl = gpu.forward(t, pos)?;
+        }
+        let mut e = 0f32;
+        for (a, b) in pl.iter().zip(&sl) {
+            e = e.max((a - b).abs());
+        }
+        let pa = pl
+            .iter()
+            .enumerate()
+            .max_by(|x, y| x.1.total_cmp(y.1))
+            .unwrap()
+            .0;
+        let sa = sl
+            .iter()
+            .enumerate()
+            .max_by(|x, y| x.1.total_cmp(y.1))
+            .unwrap()
+            .0;
+        println!("LEN {len}: prefill_argmax={pa} seq_argmax={sa} max_logit_diff={e:.3e}");
+        return Ok(());
+    }
     let tokens = [785u32, 6722];
     for (pos, &t) in tokens.iter().enumerate() {
         gpu.forward(t, pos)?;
@@ -96,6 +124,33 @@ fn main() -> anyhow::Result<()> {
             (1.0 / (sq / 128.0 + 1e-5)).sqrt(),
             (1.0 / (bq / 128.0 + 1e-5)).sqrt()
         );
+    }
+    if let Ok(len_s) = std::env::var("NVE_LEN") {
+        let len: usize = len_s.parse()?;
+        let base = [785u32, 6722, 315, 9625, 374, 12095, 323, 279, 9104, 374];
+        let toks: Vec<u32> = (0..len).map(|i| base[i % base.len()]).collect();
+        let pl = gpu.prefill(&toks, 0)?;
+        let mut sl = Vec::new();
+        for (pos, &t) in toks.iter().enumerate() {
+            sl = gpu.forward(t, pos)?;
+        }
+        let mut e = 0f32;
+        for (a, b) in pl.iter().zip(&sl) {
+            e = e.max((a - b).abs());
+        }
+        let pa = pl
+            .iter()
+            .enumerate()
+            .max_by(|x, y| x.1.total_cmp(y.1))
+            .unwrap()
+            .0;
+        let sa = sl
+            .iter()
+            .enumerate()
+            .max_by(|x, y| x.1.total_cmp(y.1))
+            .unwrap()
+            .0;
+        println!("LEN {len}: prefill_argmax={pa} seq_argmax={sa} max_logit_diff={e:.3e}");
     }
     Ok(())
 }
