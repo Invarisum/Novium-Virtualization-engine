@@ -160,8 +160,68 @@ fn scalar_matvec(
     out
 }
 
+/// Fused AVX2 IQ4_NL dequant-dot: 18 packed bytes -> 32 f32 values multiplied
+/// and accumulated in one pass, with no intermediate f32 row buffer.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
+unsafe fn iq4_nl_fused_dot(x: &[f32], packed: &[u8], n: usize) -> f32 {
+    use std::arch::x86_64::*;
+    const KV: [i8; 16] = [
+        -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113,
+    ];
+    let mut lut_bytes = [0u8; 32];
+    for i in 0..16 {
+        lut_bytes[i] = KV[i] as u8;
+        lut_bytes[i + 16] = KV[i] as u8;
+    }
+    let lut = _mm256_loadu_si256(lut_bytes.as_ptr() as *const __m256i);
+    let mask0f = _mm_set1_epi8(0x0f);
+    let mut acc = _mm256_setzero_ps();
+    let mut p = 0usize;
+    let mut j = 0usize;
+    while j + 32 <= n && p + 18 <= packed.len() {
+        let scale = crate::model::quant::f16_to_f32(u16::from_le_bytes([packed[p], packed[p + 1]]));
+        let nib = _mm_loadu_si128(packed.as_ptr().add(p + 2) as *const __m128i);
+        let lo = _mm_and_si128(nib, mask0f);
+        let hi = _mm_and_si128(_mm_srli_epi16(nib, 4), mask0f);
+        let idx = _mm256_set_m128i(hi, lo);
+        let vals = _mm256_shuffle_epi8(lut, idx);
+        let lo32 = _mm256_castsi256_si128(vals);
+        let hi32 = _mm256_extracti128_si256(vals, 1);
+        let f_lo = _mm256_castsi256_ps(_mm256_cvtepi8_epi32(lo32));
+        let f_hi = _mm256_castsi256_ps(_mm256_cvtepi8_epi32(hi32));
+        let s = _mm256_set1_ps(scale);
+        acc = _mm256_fmadd_ps(
+            _mm256_mul_ps(f_lo, s),
+            _mm256_loadu_ps(x.as_ptr().add(j)),
+            acc,
+        );
+        acc = _mm256_fmadd_ps(
+            _mm256_mul_ps(f_hi, s),
+            _mm256_loadu_ps(x.as_ptr().add(j + 8)),
+            acc,
+        );
+        p += 18;
+        j += 32;
+    }
+    let mut buf = [0.0f32; 8];
+    _mm256_storeu_ps(buf.as_mut_ptr(), acc);
+    let mut total =
+        ((buf[0] + buf[1]) + (buf[2] + buf[3])) + ((buf[4] + buf[5]) + (buf[6] + buf[7]));
+    // scalar tail (should not trigger for the aligned dims used by GGUF)
+    while j < n {
+        let scale = crate::model::quant::f16_to_f32(u16::from_le_bytes([packed[p], packed[p + 1]]));
+        total += x[j]
+            * scale
+            * KV[(packed[p + 2 + (j % 32) / 2] >> (4 * ((j % 32) % 2))) as usize & 0x0f] as f32;
+        j += 1;
+        if j % 32 == 0 {
+            p += 18;
+        }
+    }
+    total
+}
+
 unsafe fn avx_matvec(
     input: &[f32],
     packed: &[u8],
@@ -174,6 +234,15 @@ unsafe fn avx_matvec(
     let mut out = vec![0.0f32; out_dim];
     let mut row = vec![0.0f32; in_dim];
     let x = &input[..in_dim];
+    // IQ4_NL has a fused dequant-dot path: 18 bytes -> 32 values, no f32 row
+    // buffer. This is the dominant format in the real Qwen3 quants.
+    if typ == GgufTensorType::IQ4Nl && in_dim % 32 == 0 {
+        let row_bytes = in_dim / 32 * 18;
+        for i in 0..out_dim {
+            out[i] = iq4_nl_fused_dot(x, &packed[i * row_bytes..(i + 1) * row_bytes], in_dim);
+        }
+        return out;
+    }
     for i in 0..out_dim {
         match typ {
             GgufTensorType::F32 => {

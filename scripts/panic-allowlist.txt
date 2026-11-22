@@ -35,6 +35,13 @@ let mut done = self.done.lock().unwrap();
 done = self.cv.wait(done).unwrap();
 .expect("spawn nve CPU worker");
 .expect("nve CPU worker disappeared");
+# fast barrier pool (synchronous parallel_run): same invariant categories —
+# worker-spawn failure is fatal; lock poisoning means a worker panicked.
+.expect("spawn nve fast worker");
+pool.lock.lock().unwrap()
+pool.cv.wait(guard).unwrap()
+pool.slots[slot].jobs.lock().unwrap()
+slot.jobs.lock().unwrap()
 
 # guided.rs EBNF translator: pop() after an explicit `len == 1` check; and
 # two test-only construction calls that the naive brace counter mis-scans.

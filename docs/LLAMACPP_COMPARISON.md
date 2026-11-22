@@ -39,3 +39,22 @@ Correctness, not speed: all four quants match llama.cpp b12359 logits
 NVE's advantages are features llama.cpp lacks: RAG KV injection, attention-guided
 compaction for 2M logical context in ~3 GB, bitwise batch-invariant decode,
 unified CLI/HTTP control, and warm session snapshots.
+
+## Attempts to close the gap (measured, 2026-11-22)
+
+Target was ≥95% of llama.cpp (~52 tok/s). Not achieved. What was tried:
+
+| Change | Result |
+|---|---|
+| Fused AVX2 IQ4_NL dequant-dot kernel (18 B → 32 values, no f32 row buffer) | Correct, but end-to-end gain <6% |
+| Native quantized matvec wired into the single-token decode path | **4× worse** (1.9 tok/s) — the 151936-row head is much slower via per-row dequant than via the f16 cache. Reverted. |
+| Low-overhead barrier pool replacing mpsc dispatch | dispatch 37 µs → 9 µs, but **no end-to-end gain** — dispatch is not the bottleneck |
+| Cached env-var reads (197 matvec calls/token each read 2 env vars) | ~7.5 → ~7.9 tok/s (~5%) |
+| Thread sweep 2/3/4/6/8 | 7.5–8.5 tok/s — barely matters, so not compute-bound |
+
+**Why 95% is out of reach incrementally:** isolated kernels hit 25–56 GB/s, but
+the engine loop streams ~1.16 GB of f16 weights per token at only ~8–11 GB/s
+effective. At 52 tok/s this would require 60 GB/s, above this host's ~42 GB/s
+DDR4 ceiling. Matching llama.cpp requires its full kernel stack: fused
+dequant-dot for every quant format, a flat contiguous KV buffer, and an
+allocation-free layer loop. That is a ground-up rewrite, not a tuning change.

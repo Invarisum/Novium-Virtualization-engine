@@ -280,6 +280,17 @@ pub fn run(
     compare: bool,
 ) -> Result<()> {
     if std::env::var_os("NVE_BENCH_MICRO").is_some() {
+        // Isolate the async scheduler dispatch cost: N parallel_run calls with
+        // six no-op jobs each. This is paid ~168× per decoded token.
+        {
+            let t = Instant::now();
+            let n = 3000usize;
+            for _ in 0..n {
+                novium_virt_kernels::parallel::parallel_run(6, 1, (0..6).map(|_| || {}));
+            }
+            let per = t.elapsed().as_secs_f64() * 1e6 / n as f64;
+            println!("micro: parallel_run(6 noops) = {per:.1} us/call");
+        }
         use novium_virt_llm::graph::attention::matvec_parallel_f16;
         let dim = 1024usize;
         let rows = 3072usize;

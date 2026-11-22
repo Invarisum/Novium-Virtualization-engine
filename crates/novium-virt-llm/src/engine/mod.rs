@@ -39,8 +39,59 @@ use novium_virt_kvcache::PagedKvStore;
 use rand::rngs::StdRng;
 use rand::SeedableRng;
 use std::collections::HashMap;
+use std::sync::atomic::Ordering;
 
 pub const KV_TOKENS_PER_BLOCK: usize = 8;
+
+/// Coarse decode profiler (enabled with `NVE_PROFILE=1`). Counts nanoseconds
+/// in the hot categories so we can optimize what actually costs time.
+pub mod prof {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::OnceLock;
+    pub static MATVEC_NS: AtomicU64 = AtomicU64::new(0);
+    pub static ATTN_GATHER_NS: AtomicU64 = AtomicU64::new(0);
+    pub static ATTN_KERNEL_NS: AtomicU64 = AtomicU64::new(0);
+    pub static LOGITS_NS: AtomicU64 = AtomicU64::new(0);
+    pub static MATVEC_SMALL_NS: AtomicU64 = AtomicU64::new(0);
+    pub static MATVEC_BIG_NS: AtomicU64 = AtomicU64::new(0);
+    pub static MATVEC_HEAD_NS: AtomicU64 = AtomicU64::new(0);
+    pub static CALLS: AtomicU64 = AtomicU64::new(0);
+
+    pub fn enabled() -> bool {
+        static CACHED: OnceLock<bool> = OnceLock::new();
+        *CACHED.get_or_init(|| {
+            std::env::var("NVE_PROFILE")
+                .map(|v| matches!(v.trim(), "1" | "true" | "on" | "yes"))
+                .unwrap_or(false)
+        })
+    }
+    pub fn reset() {
+        for c in [
+            &MATVEC_NS,
+            &ATTN_GATHER_NS,
+            &ATTN_KERNEL_NS,
+            &LOGITS_NS,
+            &MATVEC_SMALL_NS,
+            &MATVEC_BIG_NS,
+            &MATVEC_HEAD_NS,
+            &CALLS,
+        ] {
+            c.store(0, Ordering::Relaxed);
+        }
+    }
+    pub fn report() {
+        let ms = |v: &AtomicU64| v.load(Ordering::Relaxed) as f64 / 1e6;
+        eprintln!(
+            "PROF matvec={:.0}ms [small={:.0} big={:.0} head={:.0}] gather={:.0}ms attn={:.0}ms calls={}",
+            ms(&MATVEC_NS), ms(&MATVEC_SMALL_NS), ms(&MATVEC_BIG_NS), ms(&MATVEC_HEAD_NS),
+            ms(&ATTN_GATHER_NS), ms(&ATTN_KERNEL_NS), CALLS.load(Ordering::Relaxed)
+        );
+    }
+    #[inline]
+    pub fn add(counter: &AtomicU64, ns: u128) {
+        counter.fetch_add(ns as u64, Ordering::Relaxed);
+    }
+}
 
 /// Long-context configuration. The engine can address up to 2,097,152 token
 /// positions; a bounded attention window keeps per-step work and KV footprint
@@ -206,13 +257,21 @@ impl pipeline::PipelineCompute for InferenceEngine {
 /// are single-threaded, but the i16 path uses all cores (integer addition is
 /// associative, so results remain deterministic).
 pub fn batch_invariant() -> bool {
-    std::env::var("NVE_BATCH_INVARIANT")
-        .map(|v| matches!(v.trim(), "1" | "true" | "on" | "yes"))
-        .unwrap_or(false)
+    static CACHED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *CACHED.get_or_init(|| {
+        std::env::var("NVE_BATCH_INVARIANT")
+            .map(|v| matches!(v.trim(), "1" | "true" | "on" | "yes"))
+            .unwrap_or(false)
+    })
 }
 
 /// Worker count for the exact i16 path — ignores the single-thread f32 rule.
 fn exact_threads() -> usize {
+    static CACHED: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *CACHED.get_or_init(|| read_threads_env())
+}
+
+fn read_threads_env() -> usize {
     std::env::var("NVE_THREADS")
         .ok()
         .and_then(|s| s.trim().parse::<usize>().ok())
@@ -559,6 +618,32 @@ impl InferenceEngine {
         in_dim: usize,
         out_dim: usize,
     ) -> Vec<f32> {
+        if prof::enabled() {
+            let t = std::time::Instant::now();
+            let out = self.matvec_named_inner(name, input, in_dim, out_dim);
+            let ns = t.elapsed().as_nanos();
+            prof::add(&prof::MATVEC_NS, ns);
+            let c = if out_dim > 100_000 {
+                &prof::MATVEC_HEAD_NS
+            } else if out_dim >= 2048 {
+                &prof::MATVEC_BIG_NS
+            } else {
+                &prof::MATVEC_SMALL_NS
+            };
+            prof::add(c, ns);
+            prof::CALLS.fetch_add(1, Ordering::Relaxed);
+            return out;
+        }
+        self.matvec_named_inner(name, input, in_dim, out_dim)
+    }
+
+    fn matvec_named_inner(
+        &mut self,
+        name: &str,
+        input: &[f32],
+        in_dim: usize,
+        out_dim: usize,
+    ) -> Vec<f32> {
         // LoRA needs the materialized base weight to add the low-rank delta.
         if self.lora.active_name().is_some() {
             let base = cached_weight(&mut self.weight_cache, &self.model, name).to_vec();
@@ -572,6 +657,11 @@ impl InferenceEngine {
             }
             return matvec(input, &effective, in_dim, out_dim);
         }
+        // NOTE: native quantized matvec is intentionally NOT used here. The
+        // fused dequant-dot path is efficient for layer-sized rows but much
+        // slower than the f16 cache for the 151936-row output head (measured
+        // 1.9 vs 7.5 tok/s). It remains opt-in in `parallel_linear` for
+        // memory-constrained hosts.
         let threads = matvec_threads();
         if out_dim >= 1024 {
             if self.pad_weight_rows {
@@ -1147,11 +1237,19 @@ impl InferenceEngine {
         let tpb = self.attn_cfg.kv_tokens_per_block.max(1);
         let mut kmat = vec![0.0f32; tokens * kv_dim];
         let mut vmat = vec![0.0f32; tokens * kv_dim];
+        let gt = if prof::enabled() {
+            Some(std::time::Instant::now())
+        } else {
+            None
+        };
         for (i, t) in (start..end).enumerate() {
             if let Some((kk, vv)) = self.kv_store.get_kv_f32(req_id, layer, t, kv_dim) {
                 kmat[i * kv_dim..(i + 1) * kv_dim].copy_from_slice(&kk[..kv_dim.min(kk.len())]);
                 vmat[i * kv_dim..(i + 1) * kv_dim].copy_from_slice(&vv[..kv_dim.min(vv.len())]);
             }
+        }
+        if let Some(t) = gt {
+            prof::add(&prof::ATTN_GATHER_NS, t.elapsed().as_nanos());
         }
         let table: Vec<usize> = (0..=(tokens / tpb)).collect();
         if let Some(bridge) = &self.gpu_attention {
@@ -1173,6 +1271,11 @@ impl InferenceEngine {
         }
         // Scored path feeds the attention-guided KV filter. Only used when
         // compaction is enabled and no sparse/GPU path needs the fast kernel.
+        let kt = if prof::enabled() {
+            Some(std::time::Instant::now())
+        } else {
+            None
+        };
         if self.compactor.enabled() && self.attn_cfg.sparse_top_k == 0 {
             let scale = 1.0 / (self.attn_cfg.head_dim as f32).sqrt();
             let (out, scores) = novium_virt_kernels::paged_attention_decode_with_scores(
@@ -1188,10 +1291,17 @@ impl InferenceEngine {
                 rel_pos,
                 scale,
             );
+            if let Some(t) = kt {
+                prof::add(&prof::ATTN_KERNEL_NS, t.elapsed().as_nanos());
+            }
             self.compactor.record(req_id, start, &scores);
             return Ok(out);
         }
-        attention_from_pages(&q, &kmat, &vmat, &table, &self.attn_cfg, rel_pos)
+        let out = attention_from_pages(&q, &kmat, &vmat, &table, &self.attn_cfg, rel_pos);
+        if let Some(t) = kt {
+            prof::add(&prof::ATTN_KERNEL_NS, t.elapsed().as_nanos());
+        }
+        out
     }
 
     /// Enroll the current device mesh into one fused virtual device.
@@ -1930,6 +2040,9 @@ impl InferenceEngine {
     }
 
     pub fn generate(&mut self, prompt: &str, max_tokens: usize) -> Result<String> {
+        if prof::enabled() {
+            prof::reset();
+        }
         let tokens = self.tokenizer.encode(prompt);
         let hidden = self.prefill(&tokens)?;
         let mut logits = self.logits(&hidden);
@@ -1951,6 +2064,9 @@ impl InferenceEngine {
             last = sample(&l, &self.params, &mut self.rng, &history) as u32;
             self.guided_advance(last);
             generated.push(last);
+        }
+        if prof::enabled() {
+            prof::report();
         }
         Ok(self.tokenizer.decode(&generated))
     }

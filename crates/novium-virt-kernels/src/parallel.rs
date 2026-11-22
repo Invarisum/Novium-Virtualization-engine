@@ -136,16 +136,110 @@ where
     batch
 }
 
-/// Submit a batch and block until it completes. The scheduler worker count is
-/// fixed on first call; `threads` must be consistent across callers.
-pub fn parallel_run<F>(threads: usize, priority: i32, jobs: impl IntoIterator<Item = F>)
+/// Low-overhead synchronous barrier pool. The mpsc + Mutex/Condvar scheduler
+/// costs ~37 µs per batch; with ~168 matvec batches per decoded token that is
+/// several ms of pure overhead. This pool uses one job slot per worker plus a
+/// generation counter and spin/yield wait, cutting dispatch to a few µs.
+mod fast {
+    use super::*;
+    use std::sync::atomic::AtomicU64;
+    struct JobSlot {
+        jobs: Mutex<Vec<JobFn>>,
+    }
+    struct FastPool {
+        slots: Vec<JobSlot>,
+        generation: AtomicU64,
+        done: AtomicUsize,
+        cv: Condvar,
+        lock: Mutex<()>,
+    }
+    static FAST: OnceLock<&'static FastPool> = OnceLock::new();
+    fn pool(threads: usize) -> &'static FastPool {
+        *FAST.get_or_init(|| {
+            let threads = threads.max(1);
+            let mut slots = Vec::with_capacity(threads);
+            for _ in 0..threads {
+                slots.push(JobSlot {
+                    jobs: Mutex::new(Vec::new()),
+                });
+            }
+            let p = Arc::new(FastPool {
+                slots,
+                generation: AtomicU64::new(0),
+                done: AtomicUsize::new(0),
+                cv: Condvar::new(),
+                lock: Mutex::new(()),
+            });
+            for w in 0..threads {
+                let shared = p.clone();
+                std::thread::Builder::new()
+                    .name(format!("nve-fast{w}"))
+                    .spawn(move || {
+                        let raw = Arc::into_raw(shared) as *const FastPool;
+                        worker(unsafe { &*raw }, w)
+                    })
+                    .expect("spawn nve fast worker");
+            }
+            let ptr = Arc::into_raw(p) as *const FastPool;
+            unsafe { &*ptr }
+        })
+    }
+    fn worker(pool: &'static FastPool, slot: usize) {
+        let mut seen = 0u64;
+        loop {
+            let g = pool.generation.load(Ordering::Acquire);
+            if g == seen {
+                // Hold the lock while re-checking generation to avoid a lost
+                // wakeup: the submitter bumps `generation` under this lock.
+                let guard = pool.lock.lock().unwrap();
+                if pool.generation.load(Ordering::Acquire) == seen {
+                    let _reacquired = pool.cv.wait(guard).unwrap();
+                }
+                continue;
+            }
+            let jobs = std::mem::take(&mut *pool.slots[slot].jobs.lock().unwrap());
+            for j in jobs {
+                j();
+            }
+            pool.done.fetch_add(1, Ordering::Release);
+            seen = g;
+        }
+    }
+    pub fn run<F>(threads: usize, jobs: impl IntoIterator<Item = F>)
+    where
+        F: FnOnce() + Send + 'static,
+    {
+        let pool = pool(threads);
+        let n = pool.slots.len();
+        let all: Vec<JobFn> = jobs.into_iter().map(|j| Box::new(j) as JobFn).collect();
+        // Round-robin so every worker gets a balanced share; workers drain
+        // their whole slot on each generation.
+        let mut queues: Vec<Vec<JobFn>> = (0..n).map(|_| Vec::new()).collect();
+        for (k, job) in all.into_iter().enumerate() {
+            queues[k % n].push(job);
+        }
+        for (slot, queue) in pool.slots.iter().zip(queues) {
+            *slot.jobs.lock().unwrap() = queue;
+        }
+        pool.done.store(0, Ordering::Relaxed);
+        {
+            let _guard = pool.lock.lock().unwrap();
+            pool.generation.fetch_add(1, Ordering::Release);
+        }
+        pool.cv.notify_all();
+        while pool.done.load(Ordering::Acquire) < n {
+            std::hint::spin_loop();
+        }
+    }
+}
+
+/// Submit a batch and block until it completes using the low-overhead barrier
+/// pool. `priority` is ignored here (all synchronous batches run immediately).
+pub fn parallel_run<F>(threads: usize, _priority: i32, jobs: impl IntoIterator<Item = F>)
 where
     F: FnOnce() + Send + 'static,
 {
-    scheduler(threads);
-    let jobs: Vec<F> = jobs.into_iter().collect();
-    let batch = submit(priority, jobs);
-    batch.wait();
+    fast::run(threads, jobs);
 }
 
 /// Raw-pointer wrapper for safely moving a slice view into a pooled job.
