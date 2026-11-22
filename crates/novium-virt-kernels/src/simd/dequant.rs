@@ -9,7 +9,7 @@ pub(crate) fn f16_to_f32_public(h: u16) -> f32 {
     f16_to_f32(h)
 }
 
-#[inline]
+#[inline(never)]
 fn f16_to_f32(h: u16) -> f32 {
     // Exact bit construction — `powi` miscompiles inside target_feature fns.
     let neg = h & 0x8000 != 0;
@@ -57,8 +57,25 @@ fn f32_to_f16(x: f32) -> u16 {
 /// Fused Q8_0 dot: `packed` is a sequence of (f16 scale, 32×i8) blocks (34 B).
 /// Returns the dot product with `x` (length must be a multiple of 32).
 pub fn q8_0_fused_dot(x: &[f32], packed: &[u8]) -> f32 {
-    // The generic dequantize-then-dot path in `quant_matvec` is already
-    // SIMD-accelerated via `dot_f32`; keep this wrapper exact for now.
+    #[cfg(target_arch = "x86_64")]
+    {
+        let f = super::features::features();
+        if f.avx2 && f.fma3 {
+            unsafe {
+                return q8_0_dot_avx2_fma(x, packed);
+            }
+        }
+        if f.avx2 {
+            unsafe {
+                return q8_0_dot_avx2(x, packed);
+            }
+        }
+        if f.sse41 {
+            unsafe {
+                return q8_0_dot_sse2(x, packed);
+            }
+        }
+    }
     q8_0_dot_scalar(x, packed)
 }
 
@@ -90,10 +107,10 @@ unsafe fn q8_0_dot_avx2_fma(x: &[f32], packed: &[u8]) -> f32 {
         let q = _mm256_loadu_si256(packed.as_ptr().add(p + 2) as *const __m256i);
         let lo128 = _mm256_castsi256_si128(q);
         let hi128 = _mm256_extracti128_si256(q, 1);
-        let v0 = _mm256_castsi256_ps(_mm256_cvtepi8_epi32(lo128));
-        let v1 = _mm256_castsi256_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(lo128, 8)));
-        let v2 = _mm256_castsi256_ps(_mm256_cvtepi8_epi32(hi128));
-        let v3 = _mm256_castsi256_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(hi128, 8)));
+        let v0 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(lo128));
+        let v1 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(lo128, 8)));
+        let v2 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(hi128));
+        let v3 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(hi128, 8)));
         acc = _mm256_fmadd_ps(
             _mm256_loadu_ps(x.as_ptr().add(j)),
             _mm256_mul_ps(v0, scale),
@@ -117,7 +134,9 @@ unsafe fn q8_0_dot_avx2_fma(x: &[f32], packed: &[u8]) -> f32 {
         p += 34;
         j += 32;
     }
-    reduce(acc, x, packed, p, j)
+    let mut buf = [0.0f32; 8];
+    _mm256_storeu_ps(buf.as_mut_ptr(), acc);
+    ((buf[0] + buf[1]) + (buf[2] + buf[3])) + ((buf[4] + buf[5]) + (buf[6] + buf[7]))
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -139,7 +158,7 @@ unsafe fn q8_0_dot_avx2(x: &[f32], packed: &[u8]) -> f32 {
             _mm256_cvtepi8_epi32(_mm_srli_si128(hi128, 8)),
         ];
         for k in 0..4 {
-            let v = _mm256_mul_ps(_mm256_castsi256_ps(qv[k]), scale);
+            let v = _mm256_mul_ps(_mm256_cvtepi32_ps(qv[k]), scale);
             acc = _mm256_add_ps(
                 _mm256_mul_ps(_mm256_loadu_ps(x.as_ptr().add(j + k * 8)), v),
                 acc,
@@ -148,7 +167,9 @@ unsafe fn q8_0_dot_avx2(x: &[f32], packed: &[u8]) -> f32 {
         p += 34;
         j += 32;
     }
-    reduce(acc, x, packed, p, j)
+    let mut buf = [0.0f32; 8];
+    _mm256_storeu_ps(buf.as_mut_ptr(), acc);
+    ((buf[0] + buf[1]) + (buf[2] + buf[3])) + ((buf[4] + buf[5]) + (buf[6] + buf[7]))
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -162,7 +183,7 @@ unsafe fn q8_0_dot_sse2(x: &[f32], packed: &[u8]) -> f32 {
         let scale = _mm_set1_ps(f16_to_f32(u16::from_le_bytes([packed[p], packed[p + 1]])));
         for chunk in 0..8 {
             let q = _mm_loadu_si128(packed.as_ptr().add(p + 2 + chunk * 4) as *const __m128i);
-            let v = _mm_mul_ps(_mm_castsi128_ps(_mm_cvtepi8_epi32(q)), scale);
+            let v = _mm_mul_ps(_mm_cvtepi32_ps(_mm_cvtepi8_epi32(q)), scale);
             acc = _mm_add_ps(
                 _mm_mul_ps(_mm_loadu_ps(x.as_ptr().add(j + chunk * 4)), v),
                 acc,
@@ -221,6 +242,7 @@ mod tests {
         }
     }
 
+    #[cfg(target_arch = "x86_64")]
     #[test]
     fn f16_helper_exact() {
         assert_eq!(f16_to_f32(0x3C00), 1.0);

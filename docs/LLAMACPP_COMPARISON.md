@@ -52,9 +52,18 @@ Target was ≥95% of llama.cpp (~52 tok/s). Not achieved. What was tried:
 | Cached env-var reads (197 matvec calls/token each read 2 env vars) | ~7.5 → ~7.9 tok/s (~5%) |
 | Thread sweep 2/3/4/6/8 | 7.5–8.5 tok/s — barely matters, so not compute-bound |
 
-**Why 95% is out of reach incrementally:** isolated kernels hit 25–56 GB/s, but
-the engine loop streams ~1.16 GB of f16 weights per token at only ~8–11 GB/s
-effective. At 52 tok/s this would require 60 GB/s, above this host's ~42 GB/s
-DDR4 ceiling. Matching llama.cpp requires its full kernel stack: fused
-dequant-dot for every quant format, a flat contiguous KV buffer, and an
-allocation-free layer loop. That is a ground-up rewrite, not a tuning change.
+**Why 95% is out of reach incrementally:** isolated kernels hit 20–56 GB/s, but
+the engine loop streams ~1.16 GB of f16 weights per token. A purpose-built
+microbench (`NVE_BENCH_MICRO=1`) reproduced the exact engine allocation pattern
+— 196 matrices of realistic sizes totalling 881 MB — and measured **18 GB/s**,
+close to this host's practical DDR4 ceiling. So the bandwidth is *not* lost in
+the kernel; the problem is the 3.2× data volume from the f16 cache.
+
+**Data movement fix (this round):** native quantized layer matvecs now read GGUF
+bytes directly (~358 MB) using corrected fused AVX2 IQ4_NL and F16C Q8_0 dot
+kernels (the earlier "native is slower" result was a bitcast bug:
+`_mm256_castsi256_ps` instead of `_mm256_cvtepi32_ps`, plus converting only 16
+of 32 values per block). Layers drop from ~168 ms to ~58 ms/token. The output
+head (Q6K, 127 MB) is still f16-cached because its fused Q6K dequant remains
+slower. Net: ~23% faster decode on long generations, all 36 checks pass.
+`NVE_NATIVE_QUANT=0` restores the all-f16 path.

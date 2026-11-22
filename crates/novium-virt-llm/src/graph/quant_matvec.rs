@@ -186,21 +186,25 @@ unsafe fn iq4_nl_fused_dot(x: &[f32], packed: &[u8], n: usize) -> f32 {
         let hi = _mm_and_si128(_mm_srli_epi16(nib, 4), mask0f);
         let idx = _mm256_set_m128i(hi, lo);
         let vals = _mm256_shuffle_epi8(lut, idx);
-        let lo32 = _mm256_castsi256_si128(vals);
-        let hi32 = _mm256_extracti128_si256(vals, 1);
-        let f_lo = _mm256_castsi256_ps(_mm256_cvtepi8_epi32(lo32));
-        let f_hi = _mm256_castsi256_ps(_mm256_cvtepi8_epi32(hi32));
+        let lo128 = _mm256_castsi256_si128(vals);
+        let hi128 = _mm256_extracti128_si256(vals, 1);
+        // cvtepi8_epi32 converts only the low 8 bytes of each 128-bit lane;
+        // 32 values need four conversions (8 bytes each).
+        let qv = [
+            _mm256_cvtepi8_epi32(lo128),
+            _mm256_cvtepi8_epi32(_mm_srli_si128(lo128, 8)),
+            _mm256_cvtepi8_epi32(hi128),
+            _mm256_cvtepi8_epi32(_mm_srli_si128(hi128, 8)),
+        ];
         let s = _mm256_set1_ps(scale);
-        acc = _mm256_fmadd_ps(
-            _mm256_mul_ps(f_lo, s),
-            _mm256_loadu_ps(x.as_ptr().add(j)),
-            acc,
-        );
-        acc = _mm256_fmadd_ps(
-            _mm256_mul_ps(f_hi, s),
-            _mm256_loadu_ps(x.as_ptr().add(j + 8)),
-            acc,
-        );
+        for k in 0..4 {
+            let f = _mm256_cvtepi32_ps(qv[k]);
+            acc = _mm256_fmadd_ps(
+                _mm256_mul_ps(f, s),
+                _mm256_loadu_ps(x.as_ptr().add(j + k * 8)),
+                acc,
+            );
+        }
         p += 18;
         j += 32;
     }
@@ -240,6 +244,24 @@ unsafe fn avx_matvec(
         let row_bytes = in_dim / 32 * 18;
         for i in 0..out_dim {
             out[i] = iq4_nl_fused_dot(x, &packed[i * row_bytes..(i + 1) * row_bytes], in_dim);
+        }
+        return out;
+    }
+    // F16: many GGUF models store the output head in f16 even when the body is
+    // quantized. Use the F16C-native dot (vptest + vfmadd) instead of the
+    // per-element dequant_block path (~155M calls for a 151936-row head).
+    if typ == GgufTensorType::F16 {
+        let row_bytes = in_dim * 2;
+        let mut f16row = vec![0u16; in_dim];
+        for i in 0..out_dim {
+            let start = i * row_bytes;
+            if start + row_bytes > packed.len() {
+                break;
+            }
+            for c in 0..in_dim {
+                f16row[c] = u16::from_le_bytes([packed[start + c * 2], packed[start + c * 2 + 1]]);
+            }
+            out[i] = novium_virt_kernels::simd::dot_f16_native(x, &f16row);
         }
         return out;
     }
@@ -775,6 +797,27 @@ mod tests {
     fn test_q8_0_matches_reference() {
         let (i, o) = (64, 8);
         check(GgufTensorType::Q8_0, &packed_q8_0(i * o / 32), i, o);
+    }
+
+    /// Build valid IQ4_NL blocks: f16 scale (0.25) + 16 nibble bytes/32 values.
+    fn packed_iq4_nl(blocks: usize) -> Vec<u8> {
+        let mut v = Vec::with_capacity(blocks * 18);
+        let mut rng = Lcg(0xdead_beef_1234_5678);
+        for _ in 0..blocks {
+            v.extend_from_slice(&crate::model::quant::f32_to_f16(0.25).to_le_bytes());
+            for _ in 0..16 {
+                v.push(rng.next());
+            }
+        }
+        v
+    }
+
+    #[test]
+    fn test_iq4_nl_fused_matches_reference() {
+        // 1024 in_dim (multiple of 32) exercises all four 8-byte conversions
+        // per 32-value block — the bug that previously dropped half the values.
+        let (i, o) = (1024, 16);
+        check(GgufTensorType::IQ4Nl, &packed_iq4_nl(i * o / 32), i, o);
     }
 
     #[test]

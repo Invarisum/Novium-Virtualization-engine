@@ -280,6 +280,97 @@ pub fn run(
     compare: bool,
 ) -> Result<()> {
     if std::env::var_os("NVE_BENCH_MICRO").is_some() {
+        // Streaming vs cached bandwidth: the engine touches ~1.16 GB of distinct
+        // weights per token, while the microbench reuses one buffer. Allocate
+        // 840 MB of distinct matrices (28 layers × 6 MB) and stream through them.
+        {
+            use novium_virt_llm::graph::attention::matvec_parallel_f16;
+            const LAYERS: usize = 28;
+            const ROWS: usize = 1536; // 1024×1536×2 = 3 MB per matrix
+            const DIM: usize = 1024;
+            let x: Vec<f32> = (0..DIM).map(|i| (i % 17) as f32 * 0.01).collect();
+            let mut banks: Vec<Vec<u16>> = Vec::with_capacity(LAYERS);
+            for b in 0..LAYERS {
+                banks.push(
+                    (0..DIM * ROWS)
+                        .map(|i| {
+                            novium_virt_llm::model::quant::f32_to_f16(
+                                ((i % 13) as f32 - 6.0 + b as f32) * 0.01,
+                            )
+                        })
+                        .collect(),
+                );
+            }
+            let total_bytes = (LAYERS * DIM * ROWS * 2) as f64;
+            let t = Instant::now();
+            for bank in &banks {
+                let y = matvec_parallel_f16(&x, bank, DIM, ROWS, 6, 0);
+                std::hint::black_box(y);
+            }
+            let ms = t.elapsed().as_secs_f64() * 1000.0;
+            println!(
+                "micro: streaming {LAYERS} distinct matrices ({:.0} MB) in {ms:.1}ms = {:.1} GB/s",
+                total_bytes / 1e6,
+                total_bytes / ms / 1e6
+            );
+            // Exact engine pattern: 28 layers × 7 matrices of varying sizes,
+            // 197 distinct allocations totalling ~880 MB, streamed once.
+            {
+                let dims: [(usize, usize); 7] = [
+                    (2048, 1024),
+                    (1024, 1024),
+                    (1024, 1024),
+                    (1024, 2048),
+                    (3072, 1024),
+                    (3072, 1024),
+                    (1024, 3072),
+                ];
+                let mut banks: Vec<(Vec<u16>, usize, usize)> = Vec::with_capacity(28 * 7);
+                for layer in 0..28 {
+                    for (rows, in_dim) in dims {
+                        banks.push((
+                            (0..rows * in_dim)
+                                .map(|i| {
+                                    novium_virt_llm::model::quant::f32_to_f16(
+                                        ((i % 13) as f32 - 6.0 + layer as f32) * 0.01,
+                                    )
+                                })
+                                .collect(),
+                            in_dim,
+                            rows,
+                        ));
+                    }
+                }
+                let bytes: usize = banks.iter().map(|(w, _, _)| w.len() * 2).sum();
+                let t = Instant::now();
+                let x: Vec<f32> = (0..1024).map(|i| (i % 17) as f32 * 0.01).collect();
+                for (w, ind, rows) in &banks {
+                    let y = matvec_parallel_f16(&x, w, *ind, *rows, 6, 0);
+                    std::hint::black_box(y);
+                }
+                let ms = t.elapsed().as_secs_f64() * 1000.0;
+                println!(
+                    "micro: engine-pattern {} matrices ({:.0} MB) in {ms:.1}ms = {:.1} GB/s",
+                    banks.len(),
+                    bytes as f64 / 1e6,
+                    bytes as f64 / ms / 1e6
+                );
+            }
+
+            // Same work, one bank reused (L3-resident) for comparison.
+            let t = Instant::now();
+            for _ in 0..LAYERS {
+                let y = matvec_parallel_f16(&x, &banks[0], DIM, ROWS, 6, 0);
+                std::hint::black_box(y);
+            }
+            let ms2 = t.elapsed().as_secs_f64() * 1000.0;
+            let cached_bytes = (LAYERS * DIM * ROWS * 2) as f64;
+            println!(
+                "micro: cached   {LAYERS} reuses of one matrix in {ms2:.1}ms = {:.1} GB/s",
+                cached_bytes / ms2 / 1e6
+            );
+        }
+
         // Isolate the async scheduler dispatch cost: N parallel_run calls with
         // six no-op jobs each. This is paid ~168× per decoded token.
         {

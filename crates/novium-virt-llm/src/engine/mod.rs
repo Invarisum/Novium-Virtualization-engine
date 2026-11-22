@@ -52,6 +52,7 @@ pub mod prof {
     pub static ATTN_GATHER_NS: AtomicU64 = AtomicU64::new(0);
     pub static ATTN_KERNEL_NS: AtomicU64 = AtomicU64::new(0);
     pub static LOGITS_NS: AtomicU64 = AtomicU64::new(0);
+    pub static LAYERS_NS: AtomicU64 = AtomicU64::new(0);
     pub static MATVEC_SMALL_NS: AtomicU64 = AtomicU64::new(0);
     pub static MATVEC_BIG_NS: AtomicU64 = AtomicU64::new(0);
     pub static MATVEC_HEAD_NS: AtomicU64 = AtomicU64::new(0);
@@ -71,6 +72,7 @@ pub mod prof {
             &ATTN_GATHER_NS,
             &ATTN_KERNEL_NS,
             &LOGITS_NS,
+            &LAYERS_NS,
             &MATVEC_SMALL_NS,
             &MATVEC_BIG_NS,
             &MATVEC_HEAD_NS,
@@ -82,9 +84,11 @@ pub mod prof {
     pub fn report() {
         let ms = |v: &AtomicU64| v.load(Ordering::Relaxed) as f64 / 1e6;
         eprintln!(
-            "PROF matvec={:.0}ms [small={:.0} big={:.0} head={:.0}] gather={:.0}ms attn={:.0}ms calls={}",
-            ms(&MATVEC_NS), ms(&MATVEC_SMALL_NS), ms(&MATVEC_BIG_NS), ms(&MATVEC_HEAD_NS),
-            ms(&ATTN_GATHER_NS), ms(&ATTN_KERNEL_NS), CALLS.load(Ordering::Relaxed)
+            "PROF layers={:.0}ms matvec={:.0}ms [small={:.0} big={:.0} head={:.0}] gather={:.0}ms attn={:.0}ms logits={:.0}ms overhead={:.0}ms calls={}",
+            ms(&LAYERS_NS), ms(&MATVEC_NS), ms(&MATVEC_SMALL_NS), ms(&MATVEC_BIG_NS), ms(&MATVEC_HEAD_NS),
+            ms(&ATTN_GATHER_NS), ms(&ATTN_KERNEL_NS), ms(&LOGITS_NS),
+            ms(&LAYERS_NS) - ms(&MATVEC_NS) - ms(&ATTN_GATHER_NS) - ms(&ATTN_KERNEL_NS),
+            CALLS.load(Ordering::Relaxed)
         );
     }
     #[inline]
@@ -491,8 +495,13 @@ impl InferenceEngine {
             cpu_priority: 1,
             long_ctx: LongContextConfig::default(),
             compactor: compact::KvCompactor::new(compact::CompactConfig::default()),
-            native_quant: std::env::var("NVE_NATIVE_QUANT")
-                .map(|v| matches!(v.trim(), "1" | "true" | "on" | "yes"))
+            // Native quantized layer matvecs read GGUF bytes directly (~358 MB
+            // vs ~1.16 GB f16 cache). The head stays f16-cached because its Q6K
+            // dequant-dot is still slower than the cached f16 matvec. Fully
+            // validated against llama.cpp logits; set NVE_NATIVE_QUANT=0 to
+            // fall back to the all-f16 path.
+            native_quant: !std::env::var("NVE_NATIVE_QUANT")
+                .map(|v| matches!(v.trim(), "0" | "false" | "off" | "no"))
                 .unwrap_or(false),
             i16_cache: HashMap::new(),
             f16_padded: HashMap::new(),
@@ -657,11 +666,42 @@ impl InferenceEngine {
             }
             return matvec(input, &effective, in_dim, out_dim);
         }
-        // NOTE: native quantized matvec is intentionally NOT used here. The
-        // fused dequant-dot path is efficient for layer-sized rows but much
-        // slower than the f16 cache for the 151936-row output head (measured
-        // 1.9 vs 7.5 tok/s). It remains opt-in in `parallel_linear` for
-        // memory-constrained hosts.
+        // Native quantized matvec: fused dequant-dot straight from GGUF bytes.
+        // Now uses correct i32->f32 conversion in the SIMD kernels.
+        if self.native_quant
+            && out_dim >= 1024
+            && out_dim <= 100_000 // head (151936 rows) is Q6K — cache it in f16 instead
+            && self.cluster.is_none()
+            && self.tensor_parallel == 1
+            && self.model.tiered.is_none()
+        {
+            if let (Some(info), Some(packed)) = (
+                self.model.reader().find_tensor(name),
+                self.model.get_tensor(name),
+            ) {
+                let typ = info.tensor_type;
+                if out_dim > 100_000 && std::env::var_os("NVE_DEBUG_QUANT").is_some() {
+                    eprintln!(
+                        "HEAD type={typ:?} bytes={} in={in_dim} out={out_dim}",
+                        packed.len()
+                    );
+                }
+                if crate::graph::quant_matvec::supports_fast_path(typ) {
+                    let y = crate::graph::quant_matvec::quantized_matvec_parallel(
+                        input,
+                        packed,
+                        typ,
+                        in_dim,
+                        out_dim,
+                        matvec_threads(),
+                        self.cpu_priority,
+                    );
+                    if y.len() == out_dim {
+                        return y;
+                    }
+                }
+            }
+        }
         let threads = matvec_threads();
         if out_dim >= 1024 {
             if self.pad_weight_rows {
@@ -985,6 +1025,11 @@ impl InferenceEngine {
         end_layer: usize,
     ) -> Result<Vec<f32>> {
         self.ensure_blocks(req_id, pos)?;
+        let layer_timer = if prof::enabled() {
+            Some(std::time::Instant::now())
+        } else {
+            None
+        };
         let cfg: crate::model::ModelConfig = self.model.config().clone();
         let dim = cfg.embedding_dim;
         let eps = cfg.rms_norm_eps;
@@ -1098,6 +1143,9 @@ impl InferenceEngine {
                     .push(("after_ffn".into(), x[..dim.min(x.len())].to_vec()));
             }
             let _ = (head_dim, theta);
+        }
+        if let Some(t) = layer_timer {
+            prof::add(&prof::LAYERS_NS, t.elapsed().as_nanos());
         }
         Ok(x)
     }
