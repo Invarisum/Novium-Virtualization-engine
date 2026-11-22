@@ -349,6 +349,10 @@ impl<'a> GpuInferenceEngine<'a> {
             KV_TOKENS
         );
         ensure!((token as usize) < self.vocab, "token id out of range");
+        let prof = std::env::var_os("NVE_PROFILE").is_some();
+        let t_wall = std::time::Instant::now();
+        let (mut t_proj, mut t_attn, mut t_other, mut t_host) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
+        let mut tk = std::time::Instant::now();
 
         // Embedding row: f16 host bytes -> f32 -> device (tiny H2D).
         let off = token as usize * self.dim * 2;
@@ -363,6 +367,7 @@ impl<'a> GpuInferenceEngine<'a> {
         // The matvec reads x as f32, so upload f32 bytes (4 * dim), not the
         // f16 bytes we used for the resident weight table.
         self.backend.copy_h2d(&f32_bytes(&row), self.buf("x")?)?;
+        t_host += tk.elapsed().as_secs_f64();
 
         let eps = self.cfg.rms_norm_eps;
         let theta = self.cfg.rope_theta;
@@ -373,10 +378,13 @@ impl<'a> GpuInferenceEngine<'a> {
         for layer in 0..self.cfg.num_layers {
             let p = |s: &str| format!("L{}.{}", layer, s);
 
+            tk = std::time::Instant::now();
             self.norm(self.w(&p("attn_norm.weight"))?, &cur, "xn", self.dim, eps)?;
             self.matvec(&p("attn_q.weight"), "xn", "q", self.q_dim, self.dim)?;
             self.matvec(&p("attn_k.weight"), "xn", "k", self.kv_dim, self.dim)?;
             self.matvec(&p("attn_v.weight"), "xn", "v", self.kv_dim, self.dim)?;
+            t_proj += tk.elapsed().as_secs_f64();
+            tk = std::time::Instant::now();
 
             // Per-head Q/K RMSNorm (Qwen3) directly on the device.
             for (weight, vec) in [("attn_q_norm", "q"), ("attn_k_norm", "k")] {
@@ -389,6 +397,8 @@ impl<'a> GpuInferenceEngine<'a> {
                 }
             }
 
+            t_other += tk.elapsed().as_secs_f64();
+            tk = std::time::Instant::now();
             if half_split {
                 self.backend.rope_half_split_f32(
                     self.buf("q")?,
@@ -437,6 +447,8 @@ impl<'a> GpuInferenceEngine<'a> {
                 pos,
             )?;
 
+            t_attn += tk.elapsed().as_secs_f64();
+            tk = std::time::Instant::now();
             self.matvec(
                 &p("attn_output.weight"),
                 "attn",
@@ -444,9 +456,11 @@ impl<'a> GpuInferenceEngine<'a> {
                 self.dim,
                 self.q_dim,
             )?;
+
+            t_proj += tk.elapsed().as_secs_f64();
+            tk = std::time::Instant::now();
             self.residual(&cur, "proj", &next, self.dim)?;
             std::mem::swap(&mut cur, &mut next);
-
             self.norm(self.w(&p("ffn_norm.weight"))?, &cur, "xn", self.dim, eps)?;
             self.matvec(
                 &p("ffn_gate.weight"),
@@ -469,10 +483,12 @@ impl<'a> GpuInferenceEngine<'a> {
                 self.dim,
                 self.intermediate,
             )?;
+            t_other += tk.elapsed().as_secs_f64();
             self.residual(&cur, "proj", &next, self.dim)?;
             std::mem::swap(&mut cur, &mut next);
         }
 
+        tk = std::time::Instant::now();
         self.norm(self.w("final_norm")?, &cur, "xn", self.dim, eps)?;
         self.backend.matvec_f16_f32(
             self.w("output")?,
@@ -481,9 +497,15 @@ impl<'a> GpuInferenceEngine<'a> {
             self.vocab,
             self.dim,
         )?;
+        t_proj += tk.elapsed().as_secs_f64();
+        tk = std::time::Instant::now();
         let mut logits = vec![0u8; self.vocab * 4];
         self.backend.copy_d2h(self.buf("logits")?, &mut logits)?;
         self.backend.synchronize()?;
+        t_host += tk.elapsed().as_secs_f64();
+        if prof {
+            eprintln!("PROFILE pos={pos} proj={t_proj:.6} attn={t_attn:.6} other={t_other:.6} host={t_host:.6} wall={:.6}", t_wall.elapsed().as_secs_f64());
+        }
         Ok(logits
             .chunks_exact(4)
             .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
