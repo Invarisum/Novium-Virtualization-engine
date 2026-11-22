@@ -1,0 +1,99 @@
+# 7-step plan to close the llama.cpp CPU speed gap
+
+## Measured baseline (i5-8500, 6 cores, Qwen3-0.6B-IQ4_NL)
+
+| Component | NVE now | llama.cpp b12359 | Gap |
+|---|---:|---:|---:|
+| Decode @ ctx128 | 5–8 tok/s | 52.8 tok/s | ~7–10× |
+| Prefill @ 128 | ~60–84 tok/s | 349 tok/s | ~4–6× |
+| Native IQ4_NL dot | 6–9 GB/s | ~25 GB/s (est) | 3× |
+| Native Q6K dot | 1.3 GB/s | ~25 GB/s (est) | 14–20× |
+| f16 dot (streaming) | 18–21 GB/s | — | at DDR4 ceiling |
+| Layers (native quant) | ~58 ms/tok | ~12 ms/tok | 5× |
+| Head (Q6K, f16-cached) | ~12–52 ms/tok | ~7 ms/tok | 2–7× |
+
+Root cause: **quantized dot kernels are compute-bound, not memory-bound.**
+At 1.3–9 GB/s they spend 3–20× more time per byte than f16's 55 GB/s
+cached / 18 GB/s streaming. Fixing them is the critical path.
+
+---
+
+## Step 1 — Lock down a reproducible benchmark harness
+**Target:** ±10% repeatable numbers; apples-to-apples with llama.cpp.
+- Add `nve speed-check` that runs NVE and (if present) llama-bench with
+  identical model/threads/context, reports prefill + decode tok/s.
+- Pin host conditions: warn if host CPU > 20%, use median of ≥5 runs.
+- Keep `NVE_BENCH_MICRO` kernel microbenches (already added).
+**Exit:** a single command produces a trustworthy before/after table.
+**Depends:** none.
+
+## Step 2 — Fix the IQ4_NL fused dot (layers)
+**Target:** 6–9 → ≥20 GB/s on 1024×3072 microbench.
+- Study llama.cpp `vec_dot_IQ4_NL_Q8_K`: quantize `x` to i8 once per call,
+  use `_mm256_maddubs_epi16` / `_mm256_madd_epi16` for 16 int8 pairs at once,
+  avoiding 4× `cvtepi8` + 4× `cvtepi32` + 4× `cvtps` per 32 values.
+- Hoist all LUT + scale setup out of the per-32-value loop.
+- Add exactness test vs the generic dequant path (already present:
+  `test_iq4_nl_fused_matches_reference`).
+**Exit:** microbench ≥20 GB/s; 36/36 audit unchanged.
+**Depends:** 1.
+
+## Step 3 — Write a correct fused Q6K dot (head)
+**Target:** 1.3 → ≥15 GB/s on 1024×151936.
+- Build a 64-entry i8 LUT; select the correct quadrant with a single
+  `_mm256_shuffle_epi8` per lane using a duplicated 256-bit LUT
+  (avoid the failed 4-LUT blend approach — 4 compares + 4 blends were wrong).
+- Validate against `dequant_q6_k` reference on random blocks before wiring in.
+- The earlier attempt failed (`got=-13769 want=37999`) — start from a scalar
+  block-by-block port, prove correctness, then vectorize incrementally.
+**Exit:** fused Q6K dot exact; ≥15 GB/s; head matvec ≤8 ms.
+**Depends:** 1, 2 (reuse the i8→f32 accumulator pattern).
+
+## Step 4 — Remove the f16 head cache
+**Target:** head traffic 311 MB → 127 MB.
+- Route the output head through the fused Q6K kernel from step 3.
+- Delete the Q6K→f16 one-time dequant (~500 ms) and its 311 MB buffer.
+- Measure head cost in `NVE_PROFILE`; must drop to ~7–8 ms/token.
+**Exit:** head no longer in `MATVEC_HEAD_NS` f16 counter; 36/36 passes.
+**Depends:** 3.
+
+## Step 5 — Flat contiguous KV gather
+**Target:** gather 5–9 ms → <1 ms at ctx128.
+- Replace per-token `get_kv_f32` (≈3,600 hash lookups + Vec allocs) with a
+  flat per-layer `Vec<f32>` maintained append-only; attention reads a slice.
+- Keep the paged store for prefix sharing/compaction; the flat buffer is a
+  per-request decode cache.
+- Pair with `NVE_ATTN_WINDOW` so gathers stay bounded at long context.
+**Exit:** `NVE_PROFILE` gather <1 ms at ctx128; 36/36 passes.
+**Depends:** 1.
+
+## Step 6 — Allocation-free layer loop
+**Target:** ~6–10 ms/token overhead → <2 ms.
+- Cache `layer_tensor_names` per layer at engine init (currently rebuilt
+  28×/token as a 9-entry HashMap).
+- Preallocate scratch buffers (q/k/v, norms, gate/up) in the engine, reused
+  across layers/tokens; eliminate ~20 Vec allocations/token.
+- Batch QKV into one parallel dispatch (3 → 1 per layer) using the preallocated
+  buffers.
+**Exit:** `NVE_PROFILE` overhead <2 ms/token; 36/36 passes.
+**Depends:** 2, 5.
+
+## Step 7 — Cutover and verification
+**Target:** ≥95% of llama.cpp decode on a clean host.
+- Enable all paths by default; keep `NVE_LEGACY_PATH` escape hatch.
+- Re-run `nve speed-check` ≥5 times; report median with host load.
+- Re-validate all four GGUFs against llama.cpp logits; run full CI.
+- Update `BENCHMARK.md` / `LLAMACPP_COMPARISON.md` with final numbers.
+**Exit:** ≥50 tok/s decode @ ctx128 (if not reached, report exactly where
+the remaining time goes and stop — no more speculative changes).
+**Depends:** 2–6.
+
+---
+
+## Rules for execution
+1. **One step at a time.** Each step is independently measurable and committed.
+2. **Measure before and after.** No change ships on intuition — every step has
+   a microbench and a 36-check audit gate.
+3. **Never ship a broken kernel.** The Q6K attempt was deleted, not committed.
+4. **Honest reporting.** If a step doesn't hit its exit criterion, say so and
+   reassess the plan rather than moving the goalposts.
