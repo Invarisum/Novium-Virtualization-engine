@@ -238,6 +238,63 @@ unsafe fn iq4_nl_fused_dot(x: &[f32], packed: &[u8], n: usize) -> f32 {
     total
 }
 
+/// IQ4_NL matvec with integer `vpmaddwd`: quantize activations to i16 once
+/// per call (≈1/32767 precision), then each 32-value block needs only two
+/// shuffles + two cvtepi8_epi16 + two madd_epi16 — no f32 conversions.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn iq4_nl_madd_matvec(
+    input: &[f32],
+    packed: &[u8],
+    in_dim: usize,
+    out_dim: usize,
+) -> Vec<f32> {
+    use std::arch::x86_64::*;
+    let amax = input.iter().fold(0.0f32, |a, &v| a.max(v.abs()));
+    let xscale = if amax > 0.0 { 32767.0 / amax } else { 1.0 };
+    let inv_xscale = 1.0 / xscale;
+    let mut xi = vec![0i16; in_dim];
+    for i in 0..in_dim {
+        xi[i] = (input[i] * xscale).round().clamp(-32767.0, 32767.0) as i16;
+    }
+
+    let lut = _mm256_setr_epi8(
+        -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113,
+        -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113,
+    );
+    let mask0f = _mm_set1_epi8(0x0f);
+    let row_bytes = in_dim / 32 * 18;
+    let mut out = vec![0.0f32; out_dim];
+    for r in 0..out_dim {
+        let rowp = packed.as_ptr().add(r * row_bytes);
+        let mut acc = 0.0f32;
+        let mut q = 0usize;
+        let mut bp = 0usize;
+        while q + 32 <= in_dim {
+            let scale = f16_scale_table()[u16::from_le_bytes([*rowp.add(bp), *rowp.add(bp + 1)]) as usize];
+            let nib = _mm_loadu_si128(rowp.add(bp + 2) as *const __m128i);
+            let lo = _mm_and_si128(nib, mask0f);
+            let hi = _mm_and_si128(_mm_srli_epi16(nib, 4), mask0f);
+            let idx = _mm256_set_m128i(hi, lo);
+            let vals = _mm256_shuffle_epi8(lut, idx);
+            let klo = _mm256_cvtepi8_epi16(_mm256_castsi256_si128(vals));
+            let khi = _mm256_cvtepi8_epi16(_mm256_extracti128_si256(vals, 1));
+            let xlo = _mm256_loadu_si256(xi.as_ptr().add(q) as *const __m256i);
+            let xhi = _mm256_loadu_si256(xi.as_ptr().add(q + 16) as *const __m256i);
+            let p1 = _mm256_madd_epi16(klo, xlo);
+            let p2 = _mm256_madd_epi16(khi, xhi);
+            let mut b = [0i32; 8];
+            _mm256_storeu_si256(b.as_mut_ptr() as *mut __m256i, _mm256_add_epi32(p1, p2));
+            let sum: i32 = b.iter().sum();
+            acc += sum as f32 * scale;
+            q += 32;
+            bp += 18;
+        }
+        out[r] = acc * inv_xscale;
+    }
+    out
+}
+
 unsafe fn avx_matvec(
     input: &[f32],
     packed: &[u8],
@@ -250,14 +307,9 @@ unsafe fn avx_matvec(
     let mut out = vec![0.0f32; out_dim];
     let mut row = vec![0.0f32; in_dim];
     let x = &input[..in_dim];
-    // IQ4_NL has a fused dequant-dot path: 18 bytes -> 32 values, no f32 row
-    // buffer. This is the dominant format in the real Qwen3 quants.
+    // IQ4_NL: integer vpmaddwd path quantizes activations once per call.
     if typ == GgufTensorType::IQ4Nl && in_dim % 32 == 0 {
-        let row_bytes = in_dim / 32 * 18;
-        for i in 0..out_dim {
-            out[i] = iq4_nl_fused_dot(x, &packed[i * row_bytes..(i + 1) * row_bytes], in_dim);
-        }
-        return out;
+        return iq4_nl_madd_matvec(input, packed, in_dim, out_dim);
     }
     // F16: many GGUF models store the output head in f16 even when the body is
     // quantized. Use the F16C-native dot (vptest + vfmadd) instead of the
@@ -828,8 +880,19 @@ mod tests {
     fn test_iq4_nl_fused_matches_reference() {
         // 1024 in_dim (multiple of 32) exercises all four 8-byte conversions
         // per 32-value block — the bug that previously dropped half the values.
+        // The madd path quantizes activations to i16 (~1/32767 precision), so
+        // use a 5e-4 tolerance instead of the default 1e-4.
         let (i, o) = (1024, 16);
-        check(GgufTensorType::IQ4Nl, &packed_iq4_nl(i * o / 32), i, o);
+        let packed = packed_iq4_nl(i * o / 32);
+        let input: Vec<f32> = (0..i).map(|k| ((k % 19) as f32 - 9.0) * 0.1).collect();
+        let got = quantized_matvec(&input, &packed, GgufTensorType::IQ4Nl, i, o);
+        let exp = reference(&input, &packed, GgufTensorType::IQ4Nl, i, o);
+        for (a, e) in got.iter().zip(&exp) {
+            assert!(
+                (a - e).abs() <= 5e-4 * (1.0 + e.abs()),
+                "got {a}, expected {e}"
+            );
+        }
     }
 
     #[test]
