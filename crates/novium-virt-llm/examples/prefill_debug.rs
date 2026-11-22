@@ -28,10 +28,15 @@ fn main() -> anyhow::Result<()> {
         let len: usize = std::env::var("NVE_LEN")?.parse()?;
         let base = [785u32, 6722, 315, 9625, 374, 12095, 323, 279, 9104, 374];
         let toks: Vec<u32> = (0..len).map(|i| base[i % base.len()]).collect();
-        let pl = gpu.prefill(&toks, 0)?;
+        let start: usize = std::env::var("NVE_START")
+            .ok()
+            .map(|v| v.parse())
+            .transpose()?
+            .unwrap_or(0);
+        let pl = gpu.prefill(&toks, start)?;
         let mut sl = Vec::new();
-        for (pos, &t) in toks.iter().enumerate() {
-            sl = gpu.forward(t, pos)?;
+        for (i, &t) in toks.iter().enumerate() {
+            sl = gpu.forward(t, start + i)?;
         }
         let mut e = 0f32;
         for (a, b) in pl.iter().zip(&sl) {
@@ -49,7 +54,9 @@ fn main() -> anyhow::Result<()> {
             .max_by(|x, y| x.1.total_cmp(y.1))
             .unwrap()
             .0;
-        println!("LEN {len}: prefill_argmax={pa} seq_argmax={sa} max_logit_diff={e:.3e}");
+        println!(
+            "LEN {len} start {start}: prefill_argmax={pa} seq_argmax={sa} max_logit_diff={e:.3e}"
+        );
         return Ok(());
     }
     let tokens = [785u32, 6722];
@@ -129,10 +136,15 @@ fn main() -> anyhow::Result<()> {
         let len: usize = len_s.parse()?;
         let base = [785u32, 6722, 315, 9625, 374, 12095, 323, 279, 9104, 374];
         let toks: Vec<u32> = (0..len).map(|i| base[i % base.len()]).collect();
-        let pl = gpu.prefill(&toks, 0)?;
+        let start: usize = std::env::var("NVE_START")
+            .ok()
+            .map(|v| v.parse())
+            .transpose()?
+            .unwrap_or(0);
+        let pl = gpu.prefill(&toks, start)?;
         let mut sl = Vec::new();
-        for (pos, &t) in toks.iter().enumerate() {
-            sl = gpu.forward(t, pos)?;
+        for (i, &t) in toks.iter().enumerate() {
+            sl = gpu.forward(t, start + i)?;
         }
         let mut e = 0f32;
         for (a, b) in pl.iter().zip(&sl) {
@@ -150,7 +162,9 @@ fn main() -> anyhow::Result<()> {
             .max_by(|x, y| x.1.total_cmp(y.1))
             .unwrap()
             .0;
-        println!("LEN {len}: prefill_argmax={pa} seq_argmax={sa} max_logit_diff={e:.3e}");
+        println!(
+            "LEN {len} start {start}: prefill_argmax={pa} seq_argmax={sa} max_logit_diff={e:.3e}"
+        );
     }
     Ok(())
 }

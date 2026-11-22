@@ -1,5 +1,23 @@
 # CUDA kernels for all NVIDIA GPUs
 
+## Prefill GEMM benchmark (M=105, GTX 960M)
+
+`gemm_kernel.cu` is the current prefill GEMM: a custom 32x32 tiled CUDA C
+kernel with f32 activations, f16 row-major weights (`B^T`), and f32 output —
+no cuBLAS. At M=105 (ms per call):
+
+| shape (K→N) | custom | cuBLAS SGEMM (f32) | GPU f16→f32 expansion | cuBLAS f16-input |
+|---|---:|---:|---:|---:|
+| 1024→3072 (gate/up) | 8.39 | 0.76 | 0.29 | status 15 (unsupported on sm_50) |
+| 3072→1024 (down) | 8.31 | 1.20 | 0.30 | unsupported |
+| 1024→2048 (Q) | 5.55 | 0.54 | 0.20 | unsupported |
+| 2048→1024 (O) | 5.54 | 0.83 | 0.20 | unsupported |
+
+Custom and cuBLAS SGEMM outputs match (0–1.6e-4) when both use the expanded
+f32 weights. Expansion uses a small GPU kernel; a bounded per-GEMM f32 scratch
+keeps VRAM within the 2 GB card. This is the measured opportunity for the
+remaining ~165 ms of prefill time.
+
 ## Gate/up GEMV microbenchmark (IQ4_NL, GTX 960M)
 
 `gate_up_kernels.cu` + `gate_up_bench.cu` compare three GEMV formats for the

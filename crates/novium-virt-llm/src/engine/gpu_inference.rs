@@ -607,6 +607,12 @@ impl<'a> GpuInferenceEngine<'a> {
         Ok(())
     }
 
+    /// Byte offset of a token row in a token-major device buffer.
+    /// `as_ptr()` returns `*const u8`, so element strides must be scaled by 4.
+    fn view_byte_offset(token: usize, stride_elements: usize) -> usize {
+        token * stride_elements * std::mem::size_of::<f32>()
+    }
+
     fn ensure_scratch(&mut self, key: &str, elements: usize) -> Result<()> {
         if !self.scratch.contains_key(key) {
             let buf = self.backend.alloc(elements.saturating_mul(4).max(4))?;
@@ -751,7 +757,12 @@ impl<'a> GpuInferenceEngine<'a> {
             ] {
                 for t in 0..m {
                     let view = std::mem::ManuallyDrop::new(DmaBuf::new(
-                        unsafe { self.buf(vec)?.as_ptr().add(t * stride * 4) as *mut u8 },
+                        unsafe {
+                            self.buf(vec)?
+                                .as_ptr()
+                                .add(Self::view_byte_offset(t, stride))
+                                as *mut u8
+                        },
                         stride * 4,
                         0,
                     ));
@@ -796,12 +807,22 @@ impl<'a> GpuInferenceEngine<'a> {
                 let pos = start_pos + t;
                 // Non-owning views: ManuallyDrop prevents freeing the offset pointer.
                 let qv = std::mem::ManuallyDrop::new(DmaBuf::new(
-                    unsafe { self.buf("bq")?.as_ptr().add(t * q_dim * 4) as *mut u8 },
+                    unsafe {
+                        self.buf("bq")?
+                            .as_ptr()
+                            .add(Self::view_byte_offset(t, q_dim))
+                            as *mut u8
+                    },
                     q_dim * 4,
                     0,
                 ));
                 let ov = std::mem::ManuallyDrop::new(DmaBuf::new(
-                    unsafe { self.buf("battn")?.as_ptr().add(t * q_dim * 4) as *mut u8 },
+                    unsafe {
+                        self.buf("battn")?
+                            .as_ptr()
+                            .add(Self::view_byte_offset(t, q_dim))
+                            as *mut u8
+                    },
                     q_dim * 4,
                     0,
                 ));
@@ -967,6 +988,18 @@ impl<'a> GpuInferenceEngine<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn view_byte_offsets_are_in_bytes_not_elements() {
+        // Qwen3-0.6B: q_dim=2048 elements -> 8192 B/token; kv_dim=1024 -> 4096 B.
+        assert_eq!(GpuInferenceEngine::view_byte_offset(1, 2048), 8192);
+        assert_eq!(GpuInferenceEngine::view_byte_offset(1, 1024), 4096);
+        assert_eq!(GpuInferenceEngine::view_byte_offset(0, 2048), 0);
+        assert_eq!(GpuInferenceEngine::view_byte_offset(2, 2048), 16384);
+        // The old bug produced these element-count offsets; they must differ.
+        assert_ne!(GpuInferenceEngine::view_byte_offset(1, 2048), 2048);
+        assert_ne!(GpuInferenceEngine::view_byte_offset(1, 1024), 1024);
+    }
 
     #[test]
     fn f16_roundtrip_preserves_typical_weights() {
