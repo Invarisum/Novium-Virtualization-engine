@@ -745,6 +745,23 @@ impl InferenceEngine {
         self.run_layers(x, pos, req_id, start_layer, end_layer)
     }
 
+    /// Effective layer schedule for a forward pass, honouring a configured
+    /// recurrent layer loop (`nve.layer_loop`). Without a loop this is just
+    /// `start..end`; with one, layers in the looped range are visited multiple
+    /// times. Note: looped passes reuse the same KV slots (last pass wins),
+    /// which matches the weight-reuse semantics of recurrent layers.
+    fn effective_layers(&self, start: usize, end: usize) -> Vec<usize> {
+        let cfg = self.model.config();
+        match &cfg.layer_loop {
+            None => (start..end.min(cfg.num_layers)).collect(),
+            Some(lp) => lp
+                .schedule(cfg.num_layers)
+                .into_iter()
+                .filter(|&l| l >= start && l < end)
+                .collect(),
+        }
+    }
+
     fn run_layers(
         &mut self,
         mut x: Vec<f32>,
@@ -763,7 +780,8 @@ impl InferenceEngine {
         let q_dim = cfg.num_heads * cfg.head_dim;
         let intermediate = cfg.intermediate_size;
 
-        for layer in start_layer..end_layer.min(cfg.num_layers) {
+        let schedule = self.effective_layers(start_layer, end_layer);
+        for layer in schedule {
             self.layer_boundary(layer);
             // Resolve names once, before mutably borrowing `self`.
             let names = layer_tensor_names(&self.model, layer);
@@ -1071,14 +1089,54 @@ impl InferenceEngine {
         Ok(())
     }
 
-    /// Draft/target speculative decoding against another loaded model.
+    /// Apply a unified runtime control update (from CLI or HTTP). Fields that
+    /// are `None` are left unchanged.
+    pub fn apply_control(&mut self, control: &novium_virt_serve::EngineControl) -> Result<()> {
+        use novium_virt_serve::EngineControl;
+        let EngineControl {
+            temperature,
+            kv_quantized,
+            fused_qkv,
+            fusion_enabled,
+            gpu_attention,
+            tensor_parallel,
+            cpu_priority,
+            speculative: _,
+        } = control;
+        if let Some(t) = temperature {
+            self.params.temperature = *t;
+        }
+        if let Some(q) = kv_quantized {
+            self.set_kv_quantized(*q)?;
+        }
+        if let Some(v) = fused_qkv {
+            self.set_fused_qkv(*v);
+        }
+        if let Some(v) = fusion_enabled {
+            self.set_fusion_enabled(*v);
+        }
+        if let Some(true) = gpu_attention {
+            self.enable_gpu_attention();
+        }
+        if let Some(v) = tensor_parallel {
+            self.tensor_parallel = (*v).max(1);
+        }
+        if let Some(v) = cpu_priority {
+            self.cpu_priority = *v;
+        }
+        Ok(())
+    }
+
+    /// Speculative decoding. When `config.use_ngram` is set the built-in
+    /// n-gram drafter is used (no draft model required); otherwise `draft`
+    /// is used as the proposal model.
     pub fn speculative_decode(
         &mut self,
         draft: &mut InferenceEngine,
         prompt: &[u32],
         config: &speculative::SpeculativeConfig,
     ) -> Result<Vec<u32>> {
-        speculative::speculative_decode(self, draft, prompt, config)
+        speculative::speculative_decode_auto(self, draft, prompt, config).map(|(tokens, _)| tokens)
     }
 
     /// Batched linear projection with optional CPU tensor-parallel shards.
@@ -1163,7 +1221,8 @@ impl InferenceEngine {
             x[i * dim..i * dim + len].copy_from_slice(&e[..len]);
         }
 
-        for layer in 0..cfg.num_layers {
+        let schedule = self.effective_layers(0, cfg.num_layers);
+        for layer in schedule {
             self.layer_boundary(layer);
             // Resolve names once, before mutably borrowing `self`.
             let names = layer_tensor_names(&self.model, layer);
@@ -1327,7 +1386,8 @@ impl InferenceEngine {
             x[i * dim..i * dim + n].copy_from_slice(&emb[..n]);
         }
 
-        for layer in 0..cfg.num_layers {
+        let schedule = self.effective_layers(0, cfg.num_layers);
+        for layer in schedule {
             self.layer_boundary(layer);
             // Resolve names once, before mutably borrowing `self`.
             let names = layer_tensor_names(&self.model, layer);

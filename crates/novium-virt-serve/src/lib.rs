@@ -131,6 +131,29 @@ pub struct StreamEvent {
 }
 
 /// Implemented by an inference engine to feed the HTTP layer.
+/// Runtime engine controls, shared by the HTTP `/v1/engine/control` route and
+/// the CLI `nve control` command. `None` fields are left unchanged.
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct EngineControl {
+    pub temperature: Option<f32>,
+    pub kv_quantized: Option<bool>,
+    pub fused_qkv: Option<bool>,
+    pub fusion_enabled: Option<bool>,
+    pub gpu_attention: Option<bool>,
+    pub tensor_parallel: Option<usize>,
+    pub cpu_priority: Option<i32>,
+    pub speculative: Option<SpeculativeControl>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct SpeculativeControl {
+    pub enabled: Option<bool>,
+    pub use_ngram: Option<bool>,
+    pub ngram_size: Option<usize>,
+    pub gamma: Option<usize>,
+    pub max_tokens: Option<usize>,
+}
+
 pub trait TextGenerator: Send + Sync + 'static {
     fn model_name(&self) -> &str;
     fn generate_stream(
@@ -151,6 +174,12 @@ pub trait TextGenerator: Send + Sync + 'static {
     /// compiling unchanged; implementors that support embeddings can override it.
     fn embed(&self, _texts: Vec<String>) -> anyhow::Result<Vec<Vec<f32>>> {
         Err(anyhow::anyhow!("embeddings not supported"))
+    }
+
+    /// Apply runtime controls. Default: unsupported (generators that wrap an
+    /// `InferenceEngine` override this).
+    fn apply_control(&self, _control: EngineControl) -> anyhow::Result<()> {
+        Err(anyhow::anyhow!("engine control not supported"))
     }
 }
 

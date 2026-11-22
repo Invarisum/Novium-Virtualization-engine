@@ -953,6 +953,11 @@ impl TextGenerator for BatchEngine {
             })
             .collect()
     }
+
+    fn apply_control(&self, control: novium_virt_serve::EngineControl) -> Result<()> {
+        let mut inner = self.inner.lock().unwrap();
+        inner.engine.apply_control(&control)
+    }
 }
 
 #[cfg(test)]

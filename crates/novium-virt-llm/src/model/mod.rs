@@ -174,6 +174,33 @@ pub struct ModelConfig {
     pub sparse_top_k: usize,
     /// Comma-separated per-layer attention kinds (full/sliding/sparse/mla).
     pub hybrid_pattern: String,
+    /// Optional recurrent layer loop: repeat layers `[from, to)` `repeats`
+    /// times. Encoded in GGUF metadata as `nve.layer_loop = "from:to:repeats"`.
+    pub layer_loop: Option<LayerLoop>,
+}
+
+/// Configuration for recurrent layer reuse.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct LayerLoop {
+    pub from: usize,
+    pub to: usize,
+    pub repeats: usize,
+}
+
+impl LayerLoop {
+    /// Build the effective per-forward layer schedule: a normal prefix, then
+    /// the looped range repeated `repeats` times, then the normal suffix.
+    pub fn schedule(&self, num_layers: usize) -> Vec<usize> {
+        let from = self.from.min(num_layers);
+        let to = self.to.min(num_layers).max(from);
+        let repeats = self.repeats.max(1);
+        let mut out: Vec<usize> = (0..from).collect();
+        for _ in 0..repeats {
+            out.extend(from..to);
+        }
+        out.extend(to..num_layers);
+        out
+    }
 }
 
 impl Default for ModelConfig {
@@ -206,6 +233,7 @@ impl Default for ModelConfig {
             qk_nope_head_dim: 0,
             sparse_top_k: 0,
             hybrid_pattern: String::from("full"),
+            layer_loop: None,
         }
     }
 }
@@ -289,6 +317,15 @@ impl ModelConfig {
         let sparse_top_k = count("attention.sparse_top_k", 0.0);
         let hybrid_pattern =
             meta_str(metadata, &["nve.attention_pattern".into()]).unwrap_or_else(|| "full".into());
+        let layer_loop = meta_str(metadata, &["nve.layer_loop".into()]).and_then(|s| {
+            let parts: Vec<&str> = s.split(':').collect();
+            if parts.len() != 3 { return None; }
+            Some(LayerLoop {
+                from: parts[0].trim().parse().ok()?,
+                to: parts[1].trim().parse().ok()?,
+                repeats: parts[2].trim().parse().ok()?,
+            })
+        });
 
         Ok(Self {
             name,
@@ -318,6 +355,7 @@ impl ModelConfig {
             qk_nope_head_dim,
             sparse_top_k,
             hybrid_pattern,
+            layer_loop,
         })
     }
 }
@@ -504,6 +542,25 @@ impl Model {
 mod tests {
     use super::*;
     use gguf::GgufMetadataValue as V;
+
+    #[test]
+    fn layer_loop_schedule() {
+        let lp = LayerLoop { from: 2, to: 5, repeats: 3 };
+        assert_eq!(lp.schedule(8), vec![0, 1, 2, 3, 4, 2, 3, 4, 2, 3, 4, 5, 6, 7]);
+        let all = LayerLoop { from: 0, to: 4, repeats: 2 };
+        assert_eq!(all.schedule(4), vec![0, 1, 2, 3, 0, 1, 2, 3]);
+        let none = LayerLoop { from: 0, to: 0, repeats: 1 };
+        assert_eq!(none.schedule(4), vec![0, 1, 2, 3]);
+    }
+
+    #[test]
+    fn layer_loop_from_metadata() {
+        let mut m = HashMap::new();
+        m.insert("general.architecture".into(), V::String("llama".into()));
+        m.insert("nve.layer_loop".into(), V::String("1:3:2".into()));
+        let cfg = ModelConfig::from_metadata(&m).unwrap();
+        assert_eq!(cfg.layer_loop, Some(LayerLoop { from: 1, to: 3, repeats: 2 }));
+    }
 
     fn sample_metadata() -> HashMap<String, V> {
         let mut m = HashMap::new();

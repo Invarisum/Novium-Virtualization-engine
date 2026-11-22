@@ -99,6 +99,23 @@ fn arg(args: &[String], flag: &str, default: &str) -> String {
         .unwrap_or_else(|| default.to_string())
 }
 
+fn optional(args: &[String], flag: &str) -> Option<String> {
+    args.iter()
+        .position(|a| a == flag)
+        .and_then(|i| args.get(i + 1))
+        .cloned()
+}
+
+fn flag_bool(args: &[String], on: &str, off: &str) -> Option<bool> {
+    if args.iter().any(|a| a == on) {
+        Some(true)
+    } else if args.iter().any(|a| a == off) {
+        Some(false)
+    } else {
+        None
+    }
+}
+
 fn load_engine(
     path: &str,
     tiered: bool,
@@ -266,6 +283,37 @@ async fn main() -> Result<()> {
             let runs: usize = arg(&args, "--runs", "3").parse()?;
             let compare = args.iter().any(|a| a == "--compare");
             bench::run(&model_path, &prompt, prefill, decode, runs, compare)?;
+        }
+        "control" => {
+            let model_path = arg(&args, "--model", "");
+            if model_path.is_empty() {
+                return Err(anyhow!("--model <file.gguf> required"));
+            }
+            let mut engine = load_engine(&model_path, false, 2048, None)?;
+            let control = novium_virt_serve::EngineControl {
+                temperature: optional(&args, "--temperature").map(|s| s.parse()).transpose()?,
+                kv_quantized: flag_bool(&args, "--kv-quant", "--no-kv-quant"),
+                fused_qkv: flag_bool(&args, "--fused-qkv", "--no-fused-qkv"),
+                fusion_enabled: flag_bool(&args, "--fusion", "--no-fusion"),
+                gpu_attention: flag_bool(&args, "--gpu-attention", ""),
+                tensor_parallel: optional(&args, "--tensor-parallel")
+                    .map(|s| s.parse())
+                    .transpose()?,
+                cpu_priority: optional(&args, "--cpu-priority")
+                    .map(|s| s.parse())
+                    .transpose()?,
+                speculative: None,
+            };
+            engine.apply_control(&control)?;
+            println!(
+                "control: temperature={} kv_quantized={} fused_qkv={} fusion={} tensor_parallel={} cpu_priority={}",
+                engine.params.temperature,
+                engine.kv_quantized,
+                engine.fused_qkv,
+                engine.fusion_enabled,
+                engine.tensor_parallel,
+                engine.cpu_priority,
+            );
         }
         "feature-check" => {
             let model_path = arg(&args, "--model", "");
