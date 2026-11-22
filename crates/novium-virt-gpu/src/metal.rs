@@ -80,7 +80,8 @@ kernel void rope_f32(
 {
     if (gid >= pairs) return;
     uint i = gid * 2u;
-    float freq = pow(theta, -float(i) / float(head_dim));
+    uint freq_i = i % head_dim;
+    float freq = pow(theta, -float(freq_i) / float(head_dim));
     float angle = float(pos) * freq;
     float c = cos(angle);
     float s = sin(angle);
@@ -671,7 +672,8 @@ impl NativeMetal {
     ) -> Result<()> {
         ensure!(!self.pipe_rope.is_null(), "rope pipeline not compiled");
         let x_len = input.len() / 4;
-        let pairs = head_dim.min(x_len) / 2;
+        // x is [num_heads, head_dim]: rotate every head, not only head 0.
+        let pairs = x_len / 2;
         if head_dim == 0 || pairs == 0 {
             return Ok(());
         }
@@ -1066,6 +1068,11 @@ fn metal_lib_name() -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rope_source_rotates_every_head() {
+        assert!(MSL_ROPE.contains("uint freq_i = i % head_dim"));
+    }
 
     #[test]
     fn test_metal_backend_creation() {

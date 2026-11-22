@@ -95,7 +95,8 @@ extern "C" __global__ void rope_kernel(
     if (pair >= pairs) return;
 
     unsigned int i = pair * 2u;
-    float freq = powf(theta, -(float)i / (float)head_dim);
+    unsigned int freq_i = i % head_dim;
+    float freq = powf(theta, -(float)freq_i / (float)head_dim);
     float angle = (float)pos * freq;
     float c = cosf(angle);
     float s = sinf(angle);
@@ -326,6 +327,8 @@ impl RocmBackend {
             .as_ref()
             .and_then(|f| f.rms_norm.as_ref())
             .context("rms_norm HIP kernel not compiled/loaded")?;
+        // Never trust the caller's len past the backing allocations.
+        let len = len.min(input.len() / 4).min(output.len() / 4);
         if len == 0 {
             return Ok(());
         }
@@ -381,7 +384,8 @@ impl RocmBackend {
             return Ok(());
         }
         let x_len = input.len() / 4;
-        let pairs = head_dim.min(x_len) / 2;
+        // x is [num_heads, head_dim]: rotate every head, not only head 0.
+        let pairs = x_len / 2;
         if pairs == 0 {
             return Ok(());
         }
@@ -1060,6 +1064,11 @@ fn rocmblas_lib_name() -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rope_source_rotates_every_head() {
+        assert!(HIP_ROPE.contains("unsigned int freq_i = i % head_dim"));
+    }
 
     #[test]
     fn test_rocm_backend_creation() {

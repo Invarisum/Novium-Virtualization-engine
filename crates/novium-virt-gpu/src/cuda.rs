@@ -189,10 +189,11 @@ const PTX_ROPE: &str = r#"
     setp.ge.u32 %p0, %r7, %r3;
     @%p0 bra L_exit;
 
-    shl.b32 %r8, %r7, 1;                 // i = 2 * pair
-    cvt.rn.f32.u32 %f2, %r8;
+    shl.b32 %r8, %r7, 1;                 // global i = 2 * pair
+    rem.u32 %r15, %r8, %r1;              // frequency index within this head
+    cvt.rn.f32.u32 %f2, %r15;
     cvt.rn.f32.u32 %f3, %r1;
-    div.rn.f32 %f4, %f2, %f3;            // i / head_dim
+    div.rn.f32 %f4, %f2, %f3;            // (i % head_dim) / head_dim
     neg.f32 %f4, %f4;
     lg2.approx.f32 %f5, %f1;             // log2(theta)
     mul.f32 %f6, %f5, %f4;
@@ -889,6 +890,8 @@ impl CudaBackend {
         len: usize,
         eps: f32,
     ) -> Result<()> {
+        // Never trust the caller's len past the backing allocations.
+        let len = len.min(input.len() / 4).min(output.len() / 4);
         if len == 0 {
             return Ok(());
         }
@@ -949,7 +952,8 @@ impl CudaBackend {
             return Ok(());
         }
         let x_len = input.len() / 4;
-        let pairs = head_dim.min(x_len) / 2;
+        // x is [num_heads, head_dim]: rotate every head, not only head 0.
+        let pairs = x_len / 2;
         if pairs == 0 {
             return Ok(());
         }
@@ -1354,7 +1358,8 @@ impl CudaBackend {
     /// - `block_table`: device `u32` physical block indices, one per logical
     ///   block.
     /// - Physical K/V layout:
-    ///   `((block * tokens_per_block + t) * kv_dim + h * head_dim + d)` f32.
+    ///   `((block * tokens_per_block + t) * kv_dim + kv_head * head_dim + d)` f32,
+    ///   where `kv_head = h / (num_heads / num_kv_heads)` (contiguous GQA groups).
     /// - One thread per head; online-softmax over `t in 0..=pos`, scale
     ///   `1/sqrt(head_dim)`, GQA `kv_head = h / kv_mul` (contiguous groups).
     /// - Result written to `out[h * head_dim + d]`.
@@ -1612,6 +1617,57 @@ impl ComputeBackend for CudaBackend {
         }
     }
 
+    fn rope_half_split_f32(
+        &self,
+        input: &DmaBuf,
+        pos: usize,
+        head_dim: usize,
+        heads: usize,
+        theta: f32,
+    ) -> Result<()> {
+        match CudaBackend::rope_half_split_f32(self, input, pos, head_dim, heads, theta) {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                tracing::warn!(
+                    "CUDA half-split RoPE PTX kernel failed ({}); using host fallback",
+                    e
+                );
+                ComputeBackend::rope_half_split_f32(self, input, pos, head_dim, heads, theta)
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn paged_attention_f32(
+        &self,
+        q: &DmaBuf,
+        k_blocks: &DmaBuf,
+        v_blocks: &DmaBuf,
+        block_table: &DmaBuf,
+        out: &DmaBuf,
+        tokens_per_block: usize,
+        kv_dim: usize,
+        head_dim: usize,
+        num_heads: usize,
+        num_kv_heads: usize,
+        pos: usize,
+    ) -> Result<()> {
+        CudaBackend::paged_attention_f32(
+            self,
+            q,
+            k_blocks,
+            v_blocks,
+            block_table,
+            out,
+            tokens_per_block,
+            kv_dim,
+            head_dim,
+            num_heads,
+            num_kv_heads,
+            pos,
+        )
+    }
+
     fn silu_mul_f32(&self, gate: &DmaBuf, up: &DmaBuf, output: &DmaBuf, len: usize) -> Result<()> {
         match unsafe { self.try_silu_mul_f32_device(gate, up, output, len) } {
             Ok(()) => Ok(()),
@@ -1771,6 +1827,9 @@ mod tests {
         }
         assert!(PTX_RMS_NORM.contains("rms_norm_f32"));
         assert!(PTX_ROPE.contains("rope_f32"));
+        // Multi-head RoPE: frequency index wraps within each head while the
+        // data index stays global (the first-head-only bug).
+        assert!(PTX_ROPE.contains("rem.u32 %r15, %r8, %r1"));
         assert!(PTX_SILU_MUL.contains("silu_mul_f32"));
         assert!(PTX_PAGED_ATTENTION.contains("paged_attention_f32"));
         assert!(PTX_MATVEC_F16.contains("matvec_f16_f32"));

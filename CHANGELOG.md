@@ -29,6 +29,12 @@ and this project adheres to [Semantic Versioning](docs/SEMVER.md).
 
 ### Fixed
 
+- Device RoPE rotated only head 0 on CUDA/HIP/Metal/oneAPI: pair count now
+  covers all heads and the frequency index wraps within each head. Added
+  Qwen3 half-split RoPE to `ComputeBackend` with a verified host fallback.
+- Clamped `len` in CUDA/ROCm `rms_norm_f32` device paths to the buffer sizes.
+- `paged_attention_f32` is now part of `ComputeBackend` and `GpuAttentionBridge`
+  selects backends via the registry instead of hardcoding CUDA device 0.
 - Qwen3 real-model inference: GQA head mapping (`h / kv_mul`, not `h % n_kv`),
   per-head Q/K RMSNorm, half-split RoPE applied to every head, GGUF batched
   weight layout, byte-level tokenizer, tied-embedding fallback.

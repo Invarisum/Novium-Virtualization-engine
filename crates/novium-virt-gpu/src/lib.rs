@@ -15,7 +15,7 @@ pub mod metal;
 pub mod rocm;
 pub mod virtual_memory;
 
-pub use backend::ComputeBackend;
+pub use backend::{BackendType, ComputeBackend};
 pub use buffer::DmaBuf;
 pub use cpu_backend::CpuBackend;
 pub use cuda::CudaBackend;
