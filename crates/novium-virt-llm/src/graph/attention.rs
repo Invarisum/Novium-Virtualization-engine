@@ -425,7 +425,6 @@ pub fn matvec_parallel_f16_strided(
     let out_ptr = out.as_mut_ptr();
     let w_ptr = weight.as_ptr();
     let x_ptr = input.as_ptr();
-    let simd = is_x86_f16c();
     let mut jobs = Vec::with_capacity(threads.max(1));
     for t in 0..threads.max(1) {
         let start = t * chunk;
@@ -442,16 +441,10 @@ pub fn matvec_parallel_f16_strided(
             let dst = unsafe { std::slice::from_raw_parts_mut(out_p.get(), rows) };
             let x = unsafe { std::slice::from_raw_parts(x_p.get(), in_dim) };
             for (i, row_out) in dst.iter_mut().enumerate() {
-                let row = unsafe { std::slice::from_raw_parts(w_p.get().add(i * stride), in_dim) };
-                *row_out = if simd {
-                    unsafe { dot_f16_avx(x, row) }
-                } else {
-                    let mut acc = 0.0f32;
-                    for (j, &w) in row.iter().enumerate() {
-                        acc += x[j] * crate::model::quant::f16_to_f32(w);
-                    }
-                    acc
+                let row: &[u16] = unsafe {
+                    std::slice::from_raw_parts(w_p.get().add(i * stride) as *const u16, in_dim)
                 };
+                *row_out = novium_virt_kernels::simd::dot_f16_native(x, row);
             }
         });
     }

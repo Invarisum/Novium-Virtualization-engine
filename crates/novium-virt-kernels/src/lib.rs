@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 
 pub mod gemm_deep;
 pub mod parallel;
+pub mod simd;
 pub mod sparse;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -504,18 +505,9 @@ pub fn matvec_i16_parallel(
 /// SIMD f32 dot product used by attention and same-network fast paths.
 #[inline]
 pub fn dot_f32(x: &[f32], y: &[f32]) -> f32 {
-    debug_assert_eq!(x.len(), y.len());
-    #[cfg(target_arch = "x86_64")]
-    {
-        if is_x86_feature_detected!("avx2") && x.len() >= 8 {
-            return unsafe { dot_f32_avx2(x, y) };
-        }
-    }
-    let mut acc = 0.0f32;
-    for i in 0..x.len() {
-        acc += x[i] * y[i];
-    }
-    acc
+    // Runtime-dispatched across scalar/SSE2/SSE4.1/AVX/AVX2/FMA3 by the native
+    // SIMD layer. Falls back safely on non-x86 targets.
+    simd::dispatch::dot_f32(x, y)
 }
 
 /// Dequantize one ternary weight (`-1`, `0` or `+1`) as `scale * value`.
