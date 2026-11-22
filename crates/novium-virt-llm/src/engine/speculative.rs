@@ -126,6 +126,7 @@ pub fn stats(ema: f32, accepted: u64, proposed: u64, rounds: u64) -> Speculative
 fn prefill_prompt(engine: &mut InferenceEngine, tokens: &[u32]) -> Result<Vec<f32>> {
     let req_id = engine.req_id;
     engine.kv_store.reset_request(req_id)?;
+    engine.reset_decode_caches(req_id);
     let dim = engine.model.config().embedding_dim;
     let mut hidden = vec![0.0f32; dim];
     for (pos, &tok) in tokens.iter().enumerate() {
@@ -307,6 +308,7 @@ pub fn ngram_speculative_decode_with_stats(
                 Ok(v) => v,
                 Err(_) => {
                     let _ = target.kv_store.truncate_request(req, base_pos);
+                    target.reset_decode_caches(req);
                     verify_sequential(target, &target_hidden, &drafted, base_pos, req, &prefix)?
                 }
             }
@@ -334,6 +336,7 @@ pub fn ngram_speculative_decode_with_stats(
         }
         let committed_len = prefix.len();
         target.kv_store.truncate_request(req, committed_len)?;
+        target.reset_decode_caches(req);
 
         let mut th = hidden;
         for pos in (base_pos + accepted)..committed_len {
@@ -568,6 +571,7 @@ pub fn speculative_decode_with_stats(
                     // A failed decode_batch may have left speculative K/V behind;
                     // drop it before falling back to the sequential verifier.
                     let _ = target.kv_store.truncate_request(target_req, base_pos);
+                    target.reset_decode_caches(target_req);
                     verify_sequential(
                         target,
                         &target_hidden,
@@ -627,7 +631,9 @@ pub fn speculative_decode_with_stats(
         target
             .kv_store
             .truncate_request(target_req, committed_len)?;
+        target.reset_decode_caches(target_req);
         draft.kv_store.truncate_request(draft_req, committed_len)?;
+        draft.reset_decode_caches(draft_req);
         target_pos = committed_len;
         draft_pos = committed_len;
 

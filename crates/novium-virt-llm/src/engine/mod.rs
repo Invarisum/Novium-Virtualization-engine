@@ -43,6 +43,17 @@ use std::sync::atomic::Ordering;
 
 pub const KV_TOKENS_PER_BLOCK: usize = 8;
 
+/// Contiguous K/V rows for one (request, layer), indexed by physical token slot.
+#[derive(Debug, Default)]
+struct FlatKv {
+    k: Vec<f32>,
+    v: Vec<f32>,
+    /// Number of valid tokens (len/kv_dim); buffers may have trailing capacity.
+    tokens: usize,
+    /// Set when the paged store was truncated/reset — rebuild on next access.
+    needs_rebuild: bool,
+}
+
 /// Coarse decode profiler (enabled with `NVE_PROFILE=1`). Counts nanoseconds
 /// in the hot categories so we can optimize what actually costs time.
 pub mod prof {
@@ -209,6 +220,10 @@ pub struct InferenceEngine {
     pub compactor: compact::KvCompactor,
     /// Use native GGUF quantized matvec in decode (opt-in, A/B measured).
     pub native_quant: bool,
+    /// Flat KV decode cache: contiguous K/V per (req, layer), mirroring the
+    /// paged store at physical positions. Eliminates per-token hash lookups
+    /// and Vec allocations in the attention gather.
+    flat_kv: HashMap<(u64, usize), FlatKv>,
     /// i16 weight cache for exact batch-invariant matvecs.
     i16_cache: HashMap<String, (Vec<i16>, f32)>,
     /// Cache-set-aliasing-avoiding padded f16 weights: (data, row stride).
@@ -503,6 +518,7 @@ impl InferenceEngine {
             native_quant: !std::env::var("NVE_NATIVE_QUANT")
                 .map(|v| matches!(v.trim(), "0" | "false" | "off" | "no"))
                 .unwrap_or(false),
+            flat_kv: HashMap::new(),
             i16_cache: HashMap::new(),
             f16_padded: HashMap::new(),
             pad_weight_rows: std::env::var("NVE_WEIGHT_PAD")
@@ -1246,6 +1262,61 @@ impl InferenceEngine {
         Ok(())
     }
 
+    /// Return a contiguous view of K/V for physical slots `[start, end)`.
+    /// Maintains a flat per-(req, layer) buffer; rebuilds from the paged store
+    /// if compaction/truncation changed the physical layout.
+    fn flat_kv_view(
+        &mut self,
+        req_id: u64,
+        layer: usize,
+        kv_dim: usize,
+    ) -> (&[f32], &[f32]) {
+        let entry = self.flat_kv.entry((req_id, layer)).or_default();
+        // Rebuild if the paged store has fewer physical tokens than our buffer
+        // (compaction or speculative truncation repacked/dropped slots).
+        let store_len = self.compactor.physical_len(req_id);
+        if entry.needs_rebuild || store_len < entry.tokens {
+            entry.k.clear();
+            entry.v.clear();
+            entry.tokens = 0;
+            for t in 0..store_len {
+                if let Some((k, v)) = self.kv_store.get_kv_f32(req_id, layer, t, kv_dim) {
+                    entry.k.extend_from_slice(&k[..kv_dim.min(k.len())]);
+                    entry.v.extend_from_slice(&v[..kv_dim.min(v.len())]);
+                } else {
+                    entry.k.resize(entry.k.len() + kv_dim, 0.0);
+                    entry.v.resize(entry.v.len() + kv_dim, 0.0);
+                }
+                entry.tokens += 1;
+            }
+            entry.needs_rebuild = false;
+        }
+        (&entry.k, &entry.v)
+    }
+
+    /// Reset decode caches after a KV layout change (truncate/reset/free).
+    /// Callers that manipulate `kv_store` directly must invoke this so the
+    /// flat gather buffer and compactor length stay in sync.
+    pub fn reset_decode_caches(&mut self, req_id: u64) {
+        // Mark for rebuild from the paged store rather than dropping outright —
+        // speculative truncation keeps the committed prefix in the store, and
+        // only the re-forwarded tail is appended afterward.
+        for ((r, _), entry) in self.flat_kv.iter_mut() {
+            if *r == req_id {
+                entry.needs_rebuild = true;
+            }
+        }
+        self.compactor.reset_request(req_id);
+    }
+
+    /// Append one token's K/V to the flat cache (called after paged write).
+    fn flat_kv_append(&mut self, req_id: u64, layer: usize, k: &[f32], v: &[f32]) {
+        let entry = self.flat_kv.entry((req_id, layer)).or_default();
+        entry.k.extend_from_slice(k);
+        entry.v.extend_from_slice(v);
+        entry.tokens += 1;
+    }
+
     /// RoPE + KV write + attention (GPU kernel when enabled, CPU otherwise).
     fn attention_step(
         &mut self,
@@ -1275,26 +1346,29 @@ impl InferenceEngine {
         )?;
         let phys_end = phys + 1;
         self.compactor.note(req_id, phys_end);
-        // Gather the KV cache once; both the GPU bridge and the CPU fallback
-        // consume the same pages, so a failed GPU attempt never re-gathers.
         let kv_dim = self.attn_cfg.kv_dim();
+        // Append the just-written token to the flat cache. If the paged store
+        // was repacked (compaction/truncation), flat_kv_view rebuilds first.
+        self.flat_kv_append(req_id, layer, &k[..kv_dim.min(k.len())], &v[..kv_dim.min(v.len())]);
         // `visible()` takes the last *position*, not the exclusive count.
         let (start, end) = self.long_ctx.visible(phys);
         let tokens = end.saturating_sub(start);
         let rel_pos = tokens.saturating_sub(1);
         let tpb = self.attn_cfg.kv_tokens_per_block.max(1);
-        let mut kmat = vec![0.0f32; tokens * kv_dim];
-        let mut vmat = vec![0.0f32; tokens * kv_dim];
         let gt = if prof::enabled() {
             Some(std::time::Instant::now())
         } else {
             None
         };
-        for (i, t) in (start..end).enumerate() {
-            if let Some((kk, vv)) = self.kv_store.get_kv_f32(req_id, layer, t, kv_dim) {
-                kmat[i * kv_dim..(i + 1) * kv_dim].copy_from_slice(&kk[..kv_dim.min(kk.len())]);
-                vmat[i * kv_dim..(i + 1) * kv_dim].copy_from_slice(&vv[..kv_dim.min(vv.len())]);
-            }
+        let (fk, fv) = self.flat_kv_view(req_id, layer, kv_dim);
+        let mut kmat = vec![0.0f32; tokens * kv_dim];
+        let mut vmat = vec![0.0f32; tokens * kv_dim];
+        if start < fk.len() / kv_dim {
+            let src_start = start * kv_dim;
+            let src_end = (end * kv_dim).min(fk.len());
+            let n = (src_end - src_start).min(kmat.len());
+            kmat[..n].copy_from_slice(&fk[src_start..src_start + n]);
+            vmat[..n].copy_from_slice(&fv[src_start..src_start + n]);
         }
         if let Some(t) = gt {
             prof::add(&prof::ATTN_GATHER_NS, t.elapsed().as_nanos());
@@ -1749,7 +1823,14 @@ impl InferenceEngine {
                     &kb[i * kv_dim..(i + 1) * kv_dim],
                     &vb[i * kv_dim..(i + 1) * kv_dim],
                 )?;
+                self.flat_kv_append(
+                    req_id,
+                    layer,
+                    &kb[i * kv_dim..(i + 1) * kv_dim],
+                    &vb[i * kv_dim..(i + 1) * kv_dim],
+                );
             }
+            self.compactor.note(req_id, start_pos + n);
 
             // Gather K/V for all cached positions, then run tiled flash attention per head.
             let kv_len = start_pos + n;

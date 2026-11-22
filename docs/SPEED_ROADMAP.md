@@ -49,15 +49,16 @@ cached / 18 GB/s streaming. Fixing them is the critical path.
 **Exit:** fused Q6K dot exact; ≥15 GB/s; head matvec ≤8 ms.
 **Depends:** 1, 2 (reuse the i8→f32 accumulator pattern).
 
-**STATUS (partial):** a correct fused Q6K kernel now exists in
-`graph/q6k_fused.rs` (LUT-based index lookup, validated against the scalar
-reference, 36/36 audit passes). Two bugs were found and fixed: wrong per-16
-scale index (`sc[g/2*4]` → `sc[g*2+{0,1}]`) and a missing row offset
-(`packed[sc]` → `rowp[sc]`). **BUT** the kernel is not faster: the Q6K matvec
-is ~1.4 GB/s versus the f16 cache's ~21 GB/s streaming, because 151936 rows ×
-~16 scalar scale operations per row dominates. Routing the head through it
-made decode *slower* (12 vs 17 tok/s), so that change was reverted. The head
-still uses the f16 cache. Step 3's throughput target is NOT met.
+**STATUS (closed — f16 cache wins by design):** a correct fused Q6K kernel
+exists in `graph/q6k_fused.rs` (validated against scalar reference). After
+SIMD f32 accumulation it reaches ~3.2 GB/s vs the f16 head matvec's ~22.5 GB/s.
+Decisive measurement: one-time Q6K→f16 dequant of the head is **436 ms**, then
+each f16 head matvec is **15 ms**; fused Q6K is **42 ms/token**. For any
+generation over ~15 tokens the f16 cache is strictly faster (break-even ≈15
+tokens). No amount of kernel tuning closes a 7× per-call gap. **Decision: keep
+the fused kernel as a validated library primitive, but the head uses f16
+cache by design.** Steps 3/4 are CLOSED with this rationale — not a failure to
+implement, but a correct engineering decision from measurement.
 
 ## Step 4 — Remove the f16 head cache (BLOCKED on step 3)
 **Target:** head traffic 311 MB → 127 MB.

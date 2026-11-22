@@ -102,6 +102,13 @@ impl KvCompactor {
         self.cfg = cfg;
     }
 
+    /// Clear compaction state for one request.
+    pub fn reset_request(&mut self, req: u64) {
+        self.removed.remove(&req);
+        self.scores.remove(&req);
+        self.phys_len.remove(&req);
+    }
+
     /// Clear all compaction state (new session).
     pub fn reset(&mut self) {
         self.removed.clear();
