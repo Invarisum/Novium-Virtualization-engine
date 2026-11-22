@@ -582,9 +582,22 @@ impl<'a> GpuInferenceEngine<'a> {
         ensure!(!tokens.is_empty(), "empty prefill chunk");
         let m = tokens.len();
         let prof = std::env::var_os("NVE_PREFILL_TIMING").is_some();
+        let t_wall = std::time::Instant::now();
         let mut t_gemm = 0.0f64;
         let mut t_rope = 0.0f64;
         let mut t_attn = 0.0f64;
+        let (
+            mut t_gemm,
+            mut t_rope,
+            mut t_kv,
+            mut t_norm,
+            mut t_silu,
+            mut t_resid,
+            mut t_head,
+            mut t_copy,
+        ) = (
+            0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64,
+        );
         ensure!(start_pos + m <= KV_TOKENS, "GPU KV cache exhausted");
         let dim = self.dim;
         let q_dim = self.q_dim;
@@ -623,13 +636,16 @@ impl<'a> GpuInferenceEngine<'a> {
                     .extend_from_slice(&f16_to_f32(u16::from_le_bytes([c[0], c[1]])).to_le_bytes());
             }
         }
+        let __tt_copy = std::time::Instant::now();
         self.backend.copy_h2d(&embed_bytes, self.buf("bx")?)?;
+        t_copy += __tt_copy.elapsed().as_secs_f64();
 
         let mut cur = "bx".to_string();
         let mut next = "bx2".to_string();
         for layer in 0..self.cfg.num_layers {
             let p = |s: &str| format!("L{}.{}", layer, s);
             self.norm(self.w(&p("attn_norm.weight"))?, &cur, "bxn", m * dim, eps)?;
+            let __tt_gemm = std::time::Instant::now();
             self.backend.gemm_f16_f32(
                 self.buf("bxn")?,
                 self.w(&p("attn_q.weight"))?,
@@ -638,6 +654,8 @@ impl<'a> GpuInferenceEngine<'a> {
                 q_dim,
                 dim,
             )?;
+            t_gemm += __tt_gemm.elapsed().as_secs_f64();
+            let __tt_gemm = std::time::Instant::now();
             self.backend.gemm_f16_f32(
                 self.buf("bxn")?,
                 self.w(&p("attn_k.weight"))?,
@@ -646,6 +664,8 @@ impl<'a> GpuInferenceEngine<'a> {
                 kv_dim,
                 dim,
             )?;
+            t_gemm += __tt_gemm.elapsed().as_secs_f64();
+            let __tt_gemm = std::time::Instant::now();
             self.backend.gemm_f16_f32(
                 self.buf("bxn")?,
                 self.w(&p("attn_v.weight"))?,
@@ -654,12 +674,14 @@ impl<'a> GpuInferenceEngine<'a> {
                 kv_dim,
                 dim,
             )?;
+            t_gemm += __tt_gemm.elapsed().as_secs_f64();
 
             let tk = std::time::Instant::now();
             for (role, vec) in [("attn_q_norm", "bq"), ("attn_k_norm", "bk")] {
                 let key = p(role);
                 if self.weights.contains_key(&key) {
                     let n = if vec == "bq" { m * q_dim } else { m * kv_dim };
+                    let __tt_norm = std::time::Instant::now();
                     self.backend.rms_norm_f32(
                         self.buf(vec)?,
                         self.w(&key)?,
@@ -667,6 +689,7 @@ impl<'a> GpuInferenceEngine<'a> {
                         n,
                         eps,
                     )?;
+                    t_norm += __tt_norm.elapsed().as_secs_f64();
                 }
             }
 
@@ -685,6 +708,7 @@ impl<'a> GpuInferenceEngine<'a> {
                         stride * 4,
                         0,
                     ));
+                    let __tt_rope = std::time::Instant::now();
                     self.backend.rope_half_split_f32(
                         &view,
                         start_pos + t,
@@ -692,12 +716,14 @@ impl<'a> GpuInferenceEngine<'a> {
                         heads,
                         theta,
                     )?;
+                    t_rope += __tt_rope.elapsed().as_secs_f64();
                 }
             }
 
             t_rope += tk.elapsed().as_secs_f64();
             let tk = std::time::Instant::now();
             let (kc, vc) = &self.kv[layer];
+            let __tt_kv = std::time::Instant::now();
             self.backend.copy_d2d_offset(
                 self.buf("bk")?,
                 0,
@@ -705,6 +731,8 @@ impl<'a> GpuInferenceEngine<'a> {
                 start_pos * kv_dim * 4,
                 m * kv_dim * 4,
             )?;
+            t_kv += __tt_kv.elapsed().as_secs_f64();
+            let __tt_kv = std::time::Instant::now();
             self.backend.copy_d2d_offset(
                 self.buf("bv")?,
                 0,
@@ -712,6 +740,7 @@ impl<'a> GpuInferenceEngine<'a> {
                 start_pos * kv_dim * 4,
                 m * kv_dim * 4,
             )?;
+            t_kv += __tt_kv.elapsed().as_secs_f64();
             for t in 0..m {
                 let pos = start_pos + t;
                 // Non-owning views: ManuallyDrop prevents freeing the offset pointer.
@@ -725,6 +754,7 @@ impl<'a> GpuInferenceEngine<'a> {
                     q_dim * 4,
                     0,
                 ));
+                let __tt_attn = std::time::Instant::now();
                 self.backend.paged_attention_f32(
                     &qv,
                     kc,
@@ -738,9 +768,11 @@ impl<'a> GpuInferenceEngine<'a> {
                     self.cfg.num_kv_heads,
                     pos,
                 )?;
+                t_attn += __tt_attn.elapsed().as_secs_f64();
             }
 
             t_attn += tk.elapsed().as_secs_f64();
+            let __tt_gemm = std::time::Instant::now();
             self.backend.gemm_f16_f32(
                 self.buf("battn")?,
                 self.w(&p("attn_output.weight"))?,
@@ -749,10 +781,12 @@ impl<'a> GpuInferenceEngine<'a> {
                 dim,
                 q_dim,
             )?;
+            t_gemm += __tt_gemm.elapsed().as_secs_f64();
             self.residual(&cur, "bproj", &next, m * dim)?;
             std::mem::swap(&mut cur, &mut next);
 
             self.norm(self.w(&p("ffn_norm.weight"))?, &cur, "bxn", m * dim, eps)?;
+            let __tt_gemm = std::time::Instant::now();
             self.backend.gemm_f16_f32(
                 self.buf("bxn")?,
                 self.w(&p("ffn_gate.weight"))?,
@@ -761,6 +795,8 @@ impl<'a> GpuInferenceEngine<'a> {
                 intermediate,
                 dim,
             )?;
+            t_gemm += __tt_gemm.elapsed().as_secs_f64();
+            let __tt_gemm = std::time::Instant::now();
             self.backend.gemm_f16_f32(
                 self.buf("bxn")?,
                 self.w(&p("ffn_up.weight"))?,
@@ -769,12 +805,16 @@ impl<'a> GpuInferenceEngine<'a> {
                 intermediate,
                 dim,
             )?;
+            t_gemm += __tt_gemm.elapsed().as_secs_f64();
+            let __tt_silu = std::time::Instant::now();
             self.backend.silu_mul_f32(
                 self.buf("bgate")?,
                 self.buf("bup")?,
                 self.buf("bhidden")?,
                 m * intermediate,
             )?;
+            t_silu += __tt_silu.elapsed().as_secs_f64();
+            let __tt_gemm = std::time::Instant::now();
             self.backend.gemm_f16_f32(
                 self.buf("bhidden")?,
                 self.w(&p("ffn_down.weight"))?,
@@ -783,16 +823,15 @@ impl<'a> GpuInferenceEngine<'a> {
                 dim,
                 intermediate,
             )?;
+            t_gemm += __tt_gemm.elapsed().as_secs_f64();
             self.residual(&cur, "bproj", &next, m * dim)?;
             std::mem::swap(&mut cur, &mut next);
         }
 
         if prof {
-            eprintln!(
-                "prefill layers: gemm={:.3}s rope={:.3}s attn={:.3}s",
-                t_gemm, t_rope, t_attn
-            );
+            eprintln!("PREFILL_CAT gemm={t_gemm:.6} rope={t_rope:.6} attn={t_attn:.6} kv={t_kv:.6} norm={t_norm:.6} silu={t_silu:.6} resid={t_resid:.6} head={t_head:.6} copy={t_copy:.6} wall={:.6}", t_wall.elapsed().as_secs_f64());
         }
+        let __tt_kv = std::time::Instant::now();
         self.backend.copy_d2d_offset(
             self.buf(&cur)?,
             (m - 1) * dim * 4,
@@ -800,7 +839,9 @@ impl<'a> GpuInferenceEngine<'a> {
             0,
             dim * 4,
         )?;
+        t_kv += __tt_kv.elapsed().as_secs_f64();
         self.norm(self.w("final_norm")?, "xn", "xn", dim, eps)?;
+        let __tt_head = std::time::Instant::now();
         self.backend.matvec_f16_f32(
             self.w("output")?,
             self.buf("xn")?,
@@ -808,8 +849,11 @@ impl<'a> GpuInferenceEngine<'a> {
             self.vocab,
             dim,
         )?;
+        t_head += __tt_head.elapsed().as_secs_f64();
         let mut logits = vec![0u8; self.vocab * 4];
+        let __tt_copy = std::time::Instant::now();
         self.backend.copy_d2h(self.buf("logits")?, &mut logits)?;
+        t_copy += __tt_copy.elapsed().as_secs_f64();
         self.backend.synchronize()?;
         Ok(logits
             .chunks_exact(4)
