@@ -43,26 +43,56 @@ unsafe fn lut16(idx: __m128i, luta: __m256i, lutb: __m256i) -> __m128i {
 unsafe fn q6k_madd_matvec(x: &[f32], packed: &[u8], in_dim: usize, out_dim: usize) -> Vec<f32> {
     let luta = _mm256_loadu_si256(KV6[0..16].as_ptr() as *const __m256i);
     // Build 256-bit LUTs with each 16-entry quadrant duplicated across lanes.
-    let mk16 = |a: usize| _mm256_setr_epi8(
-        KV6[a],KV6[a+1],KV6[a+2],KV6[a+3],KV6[a+4],KV6[a+5],KV6[a+6],KV6[a+7],
-        KV6[a+8],KV6[a+9],KV6[a+10],KV6[a+11],KV6[a+12],KV6[a+13],KV6[a+14],KV6[a+15],
-        KV6[a],KV6[a+1],KV6[a+2],KV6[a+3],KV6[a+4],KV6[a+5],KV6[a+6],KV6[a+7],
-        KV6[a+8],KV6[a+9],KV6[a+10],KV6[a+11],KV6[a+12],KV6[a+13],KV6[a+14],KV6[a+15],
-    );
+    let mk16 = |a: usize| {
+        _mm256_setr_epi8(
+            KV6[a],
+            KV6[a + 1],
+            KV6[a + 2],
+            KV6[a + 3],
+            KV6[a + 4],
+            KV6[a + 5],
+            KV6[a + 6],
+            KV6[a + 7],
+            KV6[a + 8],
+            KV6[a + 9],
+            KV6[a + 10],
+            KV6[a + 11],
+            KV6[a + 12],
+            KV6[a + 13],
+            KV6[a + 14],
+            KV6[a + 15],
+            KV6[a],
+            KV6[a + 1],
+            KV6[a + 2],
+            KV6[a + 3],
+            KV6[a + 4],
+            KV6[a + 5],
+            KV6[a + 6],
+            KV6[a + 7],
+            KV6[a + 8],
+            KV6[a + 9],
+            KV6[a + 10],
+            KV6[a + 11],
+            KV6[a + 12],
+            KV6[a + 13],
+            KV6[a + 14],
+            KV6[a + 15],
+        )
+    };
     let luta = mk16(0);
     let lutb = mk16(16);
     // lut16 needs quadrants 0..3. Pack q0,q1 into luta; q2,q3 into lutb.
     let luta = _mm256_setr_epi8(
-        KV6[0],KV6[1],KV6[2],KV6[3],KV6[4],KV6[5],KV6[6],KV6[7],
-        KV6[8],KV6[9],KV6[10],KV6[11],KV6[12],KV6[13],KV6[14],KV6[15],
-        KV6[16],KV6[17],KV6[18],KV6[19],KV6[20],KV6[21],KV6[22],KV6[23],
-        KV6[24],KV6[25],KV6[26],KV6[27],KV6[28],KV6[29],KV6[30],KV6[31],
+        KV6[0], KV6[1], KV6[2], KV6[3], KV6[4], KV6[5], KV6[6], KV6[7], KV6[8], KV6[9], KV6[10],
+        KV6[11], KV6[12], KV6[13], KV6[14], KV6[15], KV6[16], KV6[17], KV6[18], KV6[19], KV6[20],
+        KV6[21], KV6[22], KV6[23], KV6[24], KV6[25], KV6[26], KV6[27], KV6[28], KV6[29], KV6[30],
+        KV6[31],
     );
     let lutb = _mm256_setr_epi8(
-        KV6[32],KV6[33],KV6[34],KV6[35],KV6[36],KV6[37],KV6[38],KV6[39],
-        KV6[40],KV6[41],KV6[42],KV6[43],KV6[44],KV6[45],KV6[46],KV6[47],
-        KV6[48],KV6[49],KV6[50],KV6[51],KV6[52],KV6[53],KV6[54],KV6[55],
-        KV6[56],KV6[57],KV6[58],KV6[59],KV6[60],KV6[61],KV6[62],KV6[63],
+        KV6[32], KV6[33], KV6[34], KV6[35], KV6[36], KV6[37], KV6[38], KV6[39], KV6[40], KV6[41],
+        KV6[42], KV6[43], KV6[44], KV6[45], KV6[46], KV6[47], KV6[48], KV6[49], KV6[50], KV6[51],
+        KV6[52], KV6[53], KV6[54], KV6[55], KV6[56], KV6[57], KV6[58], KV6[59], KV6[60], KV6[61],
+        KV6[62], KV6[63],
     );
 
     let amax = x.iter().fold(0.0f32, |a, &v| a.max(v.abs()));
@@ -141,7 +171,9 @@ pub fn q6k_fused_matvec(x: &[f32], packed: &[u8], in_dim: usize, out_dim: usize)
     #[cfg(target_arch = "x86_64")]
     {
         if is_x86_feature_detected!("avx2") {
-            unsafe { return q6k_madd_matvec(x, packed, in_dim, out_dim); }
+            unsafe {
+                return q6k_madd_matvec(x, packed, in_dim, out_dim);
+            }
         }
     }
     let row_bytes = in_dim / 256 * 210;
@@ -171,16 +203,13 @@ fn q6k_scalar(x: &[f32], packed: &[u8], n: usize) -> f32 {
                     as i32
                     - 32;
                 let q2 = (((packed[ql + l + 32] & 0x0f) as u32)
-                    | ((((packed[qh + l] >> 2) & 3) as u32) << 4))
-                    as i32
+                    | ((((packed[qh + l] >> 2) & 3) as u32) << 4)) as i32
                     - 32;
                 let q3 = (((packed[ql + l] >> 4) as u32)
-                    | ((((packed[qh + l] >> 4) & 3) as u32) << 4))
-                    as i32
+                    | ((((packed[qh + l] >> 4) & 3) as u32) << 4)) as i32
                     - 32;
                 let q4 = (((packed[ql + l + 32] >> 4) as u32)
-                    | ((((packed[qh + l] >> 6) & 3) as u32) << 4))
-                    as i32
+                    | ((((packed[qh + l] >> 6) & 3) as u32) << 4)) as i32
                     - 32;
                 total += x[j + l] * scale * (packed[sc + is] as i8) as f32 * q1 as f32;
                 total += x[j + l + 32] * scale * (packed[sc + is + 2] as i8) as f32 * q2 as f32;
@@ -231,7 +260,9 @@ mod tests {
             packed[o] = 0x00;
             packed[o + 1] = 0x3C;
         }
-        let x: Vec<f32> = (0..in_dim).map(|i| ((i % 23) as f32 - 11.0) * 0.1).collect();
+        let x: Vec<f32> = (0..in_dim)
+            .map(|i| ((i % 23) as f32 - 11.0) * 0.1)
+            .collect();
         let got = q6k_fused_matvec(&x, &packed, in_dim, out_dim);
         let exp = reference_row(&x, &packed, in_dim);
         for (a, e) in got.iter().zip(&exp) {

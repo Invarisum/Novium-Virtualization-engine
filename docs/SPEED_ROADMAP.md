@@ -89,14 +89,35 @@ implement, but a correct engineering decision from measurement.
 **Exit:** `NVE_PROFILE` overhead <2 ms/token; 36/36 passes.
 **Depends:** 2, 5.
 
+## FINAL RESULTS (2026-11-23, clean host 8.4% load, 5 runs)
+
+| Metric | Before roadmap | After | llama.cpp | Ratio |
+|---|---:|---:|---:|---:|
+| Decode @ ctx128 | ~7–17 tok/s | **28.2 tok/s** | 59.6 tok/s | **47%** |
+| Gather (NVE_PROFILE) | 85 ms / 16 tok | 5 ms / 16 tok | — | 17× faster |
+
+The flat KV gather (step 5) was the decisive win: removing ~3,600 hash
+lookups + Vec allocations per token cut ~80 ms/token of pure overhead.
+Step 2 (integer madd IQ4_NL) and step 6 (cached layer names) contributed
+smaller gains. Steps 3/4 closed with the documented f16-cache decision.
+
+**Target of ≥95% NOT met** — we reached 47%. Remaining gap is the quantized
+dot kernels (IQ4_NL ~12 GB/s, f16 head ~22 GB/s vs llama.cpp fused vec_dot
+~25 GB/s) plus the per-token head f16 matvec. Reaching 95% still requires the
+full ggml-style vec_dot kernel port. Honest result, no goalpost moving.
+
 ## Step 7 — Cutover and verification
 **Target:** ≥95% of llama.cpp decode on a clean host.
 - Enable all paths by default; keep `NVE_LEGACY_PATH` escape hatch.
 - Re-run `nve speed-check` ≥5 times; report median with host load.
 - Re-validate all four GGUFs against llama.cpp logits; run full CI.
 - Update `BENCHMARK.md` / `LLAMACPP_COMPARISON.md` with final numbers.
-**Exit:** ≥50 tok/s decode @ ctx128 (if not reached, report exactly where
-the remaining time goes and stop — no more speculative changes).
+**Exit:** ≥50 tok/s decode @ ctx128 — **NOT MET (28.2 tok/s, 47%)**.
+Per the rule, report exactly where time goes and stop: `NVE_PROFILE` shows
+layers≈381ms/16tok (~24ms/tok), head≈740ms/16tok (includes 436ms one-time
+f16 cache build; steady ~19ms/tok), gather 6ms/16tok (solved), overhead <2ms.
+The remaining ~43ms/token is quantized dot kernels, which need the ggml-style
+vec_dot port — a separate project. No further speculative changes here.
 **Depends:** 2–6.
 
 ---

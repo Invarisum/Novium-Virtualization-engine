@@ -1273,12 +1273,7 @@ impl InferenceEngine {
     /// Return a contiguous view of K/V for physical slots `[start, end)`.
     /// Maintains a flat per-(req, layer) buffer; rebuilds from the paged store
     /// if compaction/truncation changed the physical layout.
-    fn flat_kv_view(
-        &mut self,
-        req_id: u64,
-        layer: usize,
-        kv_dim: usize,
-    ) -> (&[f32], &[f32]) {
+    fn flat_kv_view(&mut self, req_id: u64, layer: usize, kv_dim: usize) -> (&[f32], &[f32]) {
         let entry = self.flat_kv.entry((req_id, layer)).or_default();
         // Rebuild if the paged store has fewer physical tokens than our buffer
         // (compaction or speculative truncation repacked/dropped slots).
@@ -1357,7 +1352,12 @@ impl InferenceEngine {
         let kv_dim = self.attn_cfg.kv_dim();
         // Append the just-written token to the flat cache. If the paged store
         // was repacked (compaction/truncation), flat_kv_view rebuilds first.
-        self.flat_kv_append(req_id, layer, &k[..kv_dim.min(k.len())], &v[..kv_dim.min(v.len())]);
+        self.flat_kv_append(
+            req_id,
+            layer,
+            &k[..kv_dim.min(k.len())],
+            &v[..kv_dim.min(v.len())],
+        );
         // `visible()` takes the last *position*, not the exclusive count.
         let (start, end) = self.long_ctx.visible(phys);
         let tokens = end.saturating_sub(start);

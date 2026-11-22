@@ -401,12 +401,12 @@ pub fn run(
     if std::env::var_os("NVE_BENCH_MICRO").is_some() {
         // One-time Q6K→f16 dequant cost for the head (amortized over tokens).
         {
-            use novium_virt_llm::model::quant::dequantize;
             use novium_virt_llm::model::gguf::GgufTensorType;
+            use novium_virt_llm::model::quant::dequantize;
             let rows = 151936usize;
             let q6k = vec![0x80u8; rows * 1024 / 256 * 210];
             let t = Instant::now();
-            let f32 = dequantize(GgufTensorType::Q6K, &q6k, rows * 1024).unwrap();
+            let f32 = dequantize(GgufTensorType::Q6K, &q6k, rows * 1024)?;
             let ms = t.elapsed().as_secs_f64() * 1000.0;
             std::hint::black_box(f32);
             println!("micro: one-time Q6K head dequant ({rows} rows) in {ms:.1}ms");
@@ -414,8 +414,8 @@ pub fn run(
 
         // Fused Q6K head kernel vs f16 head matvec.
         {
-            use novium_virt_llm::graph::q6k_fused::q6k_fused_matvec;
             use novium_virt_llm::graph::attention::matvec_parallel_f16;
+            use novium_virt_llm::graph::q6k_fused::q6k_fused_matvec;
             use novium_virt_llm::model::quant::f32_to_f16;
             let dim = 1024usize;
             let rows = 151936usize;
@@ -425,15 +425,21 @@ pub fn run(
             let y = q6k_fused_matvec(&x, &q6k, dim, rows);
             let ms = t.elapsed().as_secs_f64() * 1000.0;
             std::hint::black_box(y);
-            println!("micro: fused Q6K head 1024x151936 in {ms:.1}ms ({:.1} GB/s)",
-                q6k.len() as f64 / ms / 1e6);
-            let f16: Vec<u16> = (0..dim * rows).map(|i| f32_to_f16(((i % 13) as f32 - 6.0) * 0.01)).collect();
+            println!(
+                "micro: fused Q6K head 1024x151936 in {ms:.1}ms ({:.1} GB/s)",
+                q6k.len() as f64 / ms / 1e6
+            );
+            let f16: Vec<u16> = (0..dim * rows)
+                .map(|i| f32_to_f16(((i % 13) as f32 - 6.0) * 0.01))
+                .collect();
             let t = Instant::now();
             let y = matvec_parallel_f16(&x, &f16, dim, rows, 6, 0);
             let ms = t.elapsed().as_secs_f64() * 1000.0;
             std::hint::black_box(y);
-            println!("micro: f16 head 1024x151936 in {ms:.1}ms ({:.1} GB/s)",
-                f16.len() as f64 * 2.0 / ms / 1e6);
+            println!(
+                "micro: f16 head 1024x151936 in {ms:.1}ms ({:.1} GB/s)",
+                f16.len() as f64 * 2.0 / ms / 1e6
+            );
         }
 
         // Native quant kernel throughput: dequant-dot vs f16 dot on real-sized
