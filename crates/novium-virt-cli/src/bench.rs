@@ -280,6 +280,43 @@ pub fn run(
     compare: bool,
 ) -> Result<()> {
     if std::env::var_os("NVE_BENCH_MICRO").is_some() {
+        // Native quant kernel throughput: dequant-dot vs f16 dot on real-sized
+        // layer and head matrices, using the exact engine code path.
+        {
+            use novium_virt_llm::graph::quant_matvec::quantized_matvec_parallel;
+            use novium_virt_llm::model::gguf::GgufTensorType;
+            let x: Vec<f32> = (0..1024).map(|i| (i % 17) as f32 * 0.01).collect();
+            // IQ4_NL layer: 1024x3072, 18 bytes/32 values = 1.125 B/value
+            let iq4_bytes = 3072 * 1024 / 32 * 18;
+            let iq4 = vec![0x33u8; iq4_bytes];
+            let t = Instant::now();
+            for _ in 0..20 {
+                let y =
+                    quantized_matvec_parallel(&x, &iq4, GgufTensorType::IQ4Nl, 1024, 3072, 6, 0);
+                std::hint::black_box(y);
+            }
+            let ms = t.elapsed().as_secs_f64() * 1000.0 / 20.0;
+            println!(
+                "micro: native IQ4_NL 1024x3072 = {ms:.2}ms/call ({:.1} GB/s)",
+                iq4_bytes as f64 / ms / 1e6
+            );
+
+            // Q6K head: 1024x151936, 210 bytes/256 values
+            let q6k_bytes = 151936 * 1024 / 256 * 210;
+            let q6k = vec![0x80u8; q6k_bytes];
+            let t = Instant::now();
+            for _ in 0..3 {
+                let y =
+                    quantized_matvec_parallel(&x, &q6k, GgufTensorType::Q6K, 1024, 151936, 6, 0);
+                std::hint::black_box(y);
+            }
+            let ms = t.elapsed().as_secs_f64() * 1000.0 / 3.0;
+            println!(
+                "micro: native Q6K 1024x151936 = {ms:.2}ms/call ({:.1} GB/s)",
+                q6k_bytes as f64 / ms / 1e6
+            );
+        }
+
         // Streaming vs cached bandwidth: the engine touches ~1.16 GB of distinct
         // weights per token, while the microbench reuses one buffer. Allocate
         // 840 MB of distinct matrices (28 layers × 6 MB) and stream through them.
