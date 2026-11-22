@@ -17,6 +17,7 @@
 //!   instead of γ sequential target forwards. Any failure falls back to the
 //!   original sequential verifier.
 
+use super::ngram::NgramTable;
 use super::{DecodeItem, InferenceEngine};
 use crate::graph::softmax;
 use crate::sampling::sample;
@@ -37,6 +38,16 @@ pub struct SpeculativeConfig {
     pub acceptance_target: f32,
     /// Verify drafted tokens in one `decode_batch` call when γ > 1.
     pub use_batched_verify: bool,
+    /// Grow γ on low-entropy (predictable) spans, shrink on high-entropy ones.
+    pub entropy_gate: bool,
+    /// Entropy below this (nats) grows γ.
+    pub entropy_low: f32,
+    /// Entropy above this (nats) shrinks γ.
+    pub entropy_high: f32,
+    /// Use the suffix n-gram table as a zero-cost draft source when it matches.
+    pub use_ngram: bool,
+    /// Suffix length for the n-gram table.
+    pub ngram_order: usize,
     pub max_tokens: usize,
     pub temperature: f32,
 }
@@ -50,6 +61,11 @@ impl Default for SpeculativeConfig {
             initial_gamma: 4,
             acceptance_target: 0.6,
             use_batched_verify: true,
+            entropy_gate: true,
+            entropy_low: 0.5,
+            entropy_high: 2.0,
+            use_ngram: false,
+            ngram_order: 3,
             max_tokens: 64,
             temperature: 0.0,
         }
@@ -93,6 +109,24 @@ pub fn update_gamma(gamma: usize, ema: f32, cfg: &SpeculativeConfig) -> usize {
     if ema > cfg.acceptance_target {
         (gamma + 1).min(hi)
     } else if ema < cfg.acceptance_target * 0.5 {
+        gamma.saturating_sub(1).max(lo)
+    } else {
+        gamma
+    }
+}
+
+/// Entropy-gated γ adjustment: predictable spans allow longer drafts,
+/// uncertain spans fall back toward the minimum draft length.
+pub fn gamma_for_entropy(gamma: usize, entropy: f32, cfg: &SpeculativeConfig) -> usize {
+    if !cfg.entropy_gate {
+        return gamma;
+    }
+    let lo = cfg.min_gamma.max(1);
+    let hi = cfg.max_gamma.max(lo);
+    let gamma = gamma.clamp(lo, hi);
+    if entropy < cfg.entropy_low {
+        (gamma + 1).min(hi)
+    } else if entropy > cfg.entropy_high {
         gamma.saturating_sub(1).max(lo)
     } else {
         gamma
@@ -312,6 +346,11 @@ pub fn speculative_decode_with_stats(
 
     let mut prefix: Vec<u32> = prompt.to_vec();
     let mut generated: Vec<u32> = Vec::new();
+    let mut ngram = if config.use_ngram {
+        Some(NgramTable::build(prompt, config.ngram_order))
+    } else {
+        None
+    };
 
     // Next KV write position for each engine. At the start of every round both
     // equal `prefix.len()`: each cache holds exactly the committed prefix.
@@ -331,9 +370,21 @@ pub fn speculative_decode_with_stats(
         debug_assert_eq!(base_pos, target_pos);
         debug_assert_eq!(base_pos, draft_pos);
 
+        if config.entropy_gate {
+            let mut logits = target.logits(&target_hidden);
+            softmax(&mut logits);
+            gamma = gamma_for_entropy(gamma, crate::sampling::entropy(&logits), config);
+        }
+
         // The draft writes all γ proposals (including soon-to-be-rejected ones)
         // into its KV table at base_pos..base_pos+γ.
-        let drafted = propose(draft, &draft_hidden, draft_pos, gamma, &prefix)?;
+        let mut drafted = propose(draft, &draft_hidden, draft_pos, gamma, &prefix)?;
+        if let Some(table) = &ngram {
+            let candidate = table.propose(&prefix, gamma);
+            if !candidate.is_empty() {
+                drafted = candidate;
+            }
+        }
         if std::env::var_os("NVE_SPEC_DEBUG").is_some() {
             eprintln!(
                 "SPEC round={} base={} gamma={} drafted={:?}",
@@ -399,6 +450,9 @@ pub fn speculative_decode_with_stats(
                 break;
             }
             generated.push(tok);
+            if let Some(table) = &mut ngram {
+                table.observe(&prefix, tok);
+            }
             prefix.push(tok);
             if target.tokenizer.is_special(tok) || draft.tokenizer.is_special(tok) {
                 stop = true;
@@ -453,6 +507,14 @@ pub fn speculative_decode_with_stats(
             ema_acceptance: ema,
         },
     ))
+}
+
+#[test]
+fn entropy_gate_adapts_gamma() {
+    let cfg = SpeculativeConfig::default();
+    assert_eq!(gamma_for_entropy(2, 0.1, &cfg), 3);
+    assert_eq!(gamma_for_entropy(2, 3.0, &cfg), 1);
+    assert_eq!(gamma_for_entropy(2, 1.0, &cfg), 2);
 }
 
 #[cfg(test)]

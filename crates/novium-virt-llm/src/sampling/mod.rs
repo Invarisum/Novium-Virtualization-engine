@@ -524,10 +524,29 @@ impl StopChecker {
     }
 }
 
+/// Shannon entropy (nats) of a normalized probability vector. Used by
+/// entropy-gated speculative decoding to adapt the draft length.
+pub fn entropy(probabilities: &[f32]) -> f32 {
+    let mut h = 0.0f64;
+    for &p in probabilities {
+        let p = p as f64;
+        if p > 0.0 {
+            h -= p * p.ln();
+        }
+    }
+    h as f32
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use rand::rngs::StdRng;
+
+    #[test]
+    fn entropy_is_zero_for_peaky_and_positive_for_flat() {
+        assert!(entropy(&[1.0, 0.0, 0.0]).abs() < 1e-6);
+        assert!(entropy(&[0.25, 0.25, 0.25, 0.25]) > 1.3);
+    }
     use rand::SeedableRng;
 
     #[test]

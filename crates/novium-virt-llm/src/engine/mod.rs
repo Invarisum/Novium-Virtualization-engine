@@ -12,6 +12,7 @@ pub mod fusion;
 pub mod gpu_attention;
 pub mod gpu_inference;
 pub mod lora;
+pub mod ngram;
 pub mod out_of_order;
 pub mod pipeline;
 pub mod sliding;

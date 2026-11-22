@@ -625,10 +625,15 @@ async fn main() -> Result<()> {
             } else {
                 let mut draft = load_engine(&draft_path, false, 2048, None)?;
                 let tokens = engine.tokenizer.encode(&prompt);
-                let cfg = SpeculativeConfig {
+                let mut cfg = SpeculativeConfig {
                     max_tokens,
                     ..SpeculativeConfig::default()
                 };
+                cfg.entropy_gate = !args.iter().any(|a| a == "--no-entropy-gate");
+                cfg.use_ngram = args.iter().any(|a| a == "--ngram-draft");
+                if let Ok(order) = arg(&args, "--ngram-order", "3").parse() {
+                    cfg.ngram_order = order;
+                }
                 let out = engine.speculative_decode(&mut draft, &tokens, &cfg)?;
                 println!("{}", engine.tokenizer.decode(&out));
             }
