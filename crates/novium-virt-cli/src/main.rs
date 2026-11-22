@@ -287,6 +287,12 @@ async fn main() -> Result<()> {
             let compare = args.iter().any(|a| a == "--compare");
             bench::run(&model_path, &prompt, prefill, decode, runs, compare)?;
         }
+        "speed-check" => {
+            let model_path = arg(&args, "--model", "Qwen3-0.6B-IQ4_NL.gguf");
+            let threads: usize = arg(&args, "--threads", "6").parse()?;
+            let runs: usize = arg(&args, "--runs", "5").parse()?;
+            bench::speed_check(&model_path, threads, runs, &args)?;
+        }
         "control" => {
             let model_path = arg(&args, "--model", "");
             if model_path.is_empty() {

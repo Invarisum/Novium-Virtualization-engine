@@ -271,6 +271,88 @@ fn benchmark_config(
     ))
 }
 
+/// Reproducible before/after comparison harness (SPEED_ROADMAP step 1).
+/// Runs NVE and, if available, llama-bench with identical settings. Warns if
+/// the host is loaded, and reports medians over multiple runs.
+pub fn speed_check(model: &str, threads: usize, runs: usize, args: &[String]) -> Result<()> {
+    use std::process::Command;
+
+    let prefill: usize = crate::arg(args, "--prefill-tokens", "128").parse()?;
+    let decode: usize = crate::arg(args, "--decode-tokens", "32").parse()?;
+    let prompt = crate::arg(args, "--prompt", "The capital of France is");
+
+    // Host load check via PowerShell on Windows, /proc/loadavg elsewhere.
+    #[cfg(windows)]
+    let host_load: Option<f64> = Command::new("powershell")
+        .args(["-NoProfile", "-Command",
+            "(Get-Counter '\\Processor(_Total)\\% Processor Time').CounterSamples[0].CookedValue"])
+        .output().ok().and_then(|o| String::from_utf8_lossy(&o.stdout).trim().parse().ok());
+    #[cfg(not(windows))]
+    let host_load: Option<f64> = std::fs::read_to_string("/proc/loadavg").ok()
+        .and_then(|s| s.split_whitespace().next().and_then(|v| v.parse().ok()));
+
+    if let Some(load) = host_load {
+        println!("speed-check: host_load={load:.1}%");
+        if load > 20.0 {
+            eprintln!("WARN: host load {load:.1}% > 20% — numbers will be noisy; close other apps.");
+        }
+    }
+
+    println!("speed-check: model={model} threads={threads} prefill={prefill} decode={decode} runs={runs}");
+    println!("speed-check: NVE (native quant = {})", std::env::var("NVE_NATIVE_QUANT").unwrap_or_else(|_| "default-on".into()));
+
+    let mut engine = crate::load_engine(model, false, 2048, None)?;
+    engine.warm_weight_cache()?;
+    let mut pf = Vec::new();
+    let mut dec = Vec::new();
+    for i in 0..runs {
+        engine.req_id += 1;
+        engine.params.temperature = 0.0;
+        let ids = engine.tokenizer.encode(&prompt);
+        let m = measure(&mut engine, &ids, decode)?;
+        pf.push(m.prefill_ms);
+        dec.push(m.decode_ms);
+        println!("  nve run {}/{}: prefill={:.0}ms ({:.1} tok/s) decode={:.0}ms ({:.2} tok/s)",
+            i+1, runs, m.prefill_ms, prefill as f64 / m.prefill_ms * 1000.0,
+            m.decode_ms, m.tokens_per_s);
+    }
+    let nve_pf = median(pf.clone());
+    let nve_dec = median(dec.clone());
+    println!("NVE MEDIAN: prefill={:.1} tok/s  decode={:.2} tok/s",
+        prefill as f64 / nve_pf * 1000.0, decode as f64 / nve_dec * 1000.0);
+
+    // llama.cpp reference if a llama-bench binary is discoverable.
+    let llama = args.iter().find(|a| a.starts_with("--llama-bench="))
+        .and_then(|a| a.strip_prefix("--llama-bench="))
+        .map(std::path::PathBuf::from)
+        .or_else(|| {
+            ["llama-bench", "llama-bench.exe"].iter().find_map(|n| {
+                Command::new("where").arg(n).output().ok()
+                    .and_then(|o| String::from_utf8_lossy(&o.stdout).lines().next()
+                        .map(|s| std::path::PathBuf::from(s.trim())))
+            })
+        });
+    if let Some(bin) = llama {
+        if bin.exists() {
+            println!("speed-check: llama-bench = {}", bin.display());
+            let out = Command::new(&bin)
+                .args(["-m", model, "-t", &threads.to_string(),
+                      "-p", &prefill.to_string(), "-n", &decode.to_string(),
+                      "-r", &runs.min(3).to_string()])
+                .output();
+            if let Ok(out) = out {
+                let text = String::from_utf8_lossy(&out.stdout);
+                for line in text.lines().filter(|l| l.contains("pp") || l.contains("tg")) {
+                    println!("  llama: {}", line.trim());
+                }
+            }
+        }
+    } else {
+        println!("speed-check: no llama-bench found; pass --llama-bench=<path> to compare.");
+    }
+    Ok(())
+}
+
 pub fn run(
     model: &str,
     base_prompt: &str,
