@@ -114,9 +114,13 @@ extern "C" __global__ void attn_warp4(
   float M = -INFINITY;
 #pragma unroll
   for (int w = 0; w < 4; ++w) M = fmaxf(M, sm[w][lane]);
+  if (M == -INFINITY) M = 0.f;  // all warps empty (defensive)
   float denom = 0.f, result[4] = {0.f, 0.f, 0.f, 0.f};
 #pragma unroll
   for (int w = 0; w < 4; ++w) {
+    // Empty warps have m=-INF and l=0. Skip them entirely: exp(-INF - M)
+    // is fine when M is finite, but the explicit guard avoids 0*INF below.
+    if (sm[w][lane] == -INFINITY || sl[w][lane] <= 0.f) continue;
     float a = expf(sm[w][lane] - M);
     denom += sl[w][lane] * a;
 #pragma unroll

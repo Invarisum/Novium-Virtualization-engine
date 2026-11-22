@@ -352,6 +352,8 @@ impl<'a> GpuInferenceEngine<'a> {
         let prof = std::env::var_os("NVE_PROFILE").is_some();
         let t_wall = std::time::Instant::now();
         let (mut t_proj, mut t_attn, mut t_other, mut t_host) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
+        let fine = std::env::var_os("NVE_FINE").is_some();
+        let (mut t_qk, mut t_silu, mut t_res, mut t_ffn_norm) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
         let mut tk = std::time::Instant::now();
 
         // Embedding row: f16 host bytes -> f32 -> device (tiny H2D).
@@ -397,6 +399,9 @@ impl<'a> GpuInferenceEngine<'a> {
                 }
             }
 
+            if fine {
+                t_qk += tk.elapsed().as_secs_f64();
+            }
             t_other += tk.elapsed().as_secs_f64();
             tk = std::time::Instant::now();
             if half_split {
@@ -461,7 +466,11 @@ impl<'a> GpuInferenceEngine<'a> {
             tk = std::time::Instant::now();
             self.residual(&cur, "proj", &next, self.dim)?;
             std::mem::swap(&mut cur, &mut next);
+            let tf = std::time::Instant::now();
             self.norm(self.w(&p("ffn_norm.weight"))?, &cur, "xn", self.dim, eps)?;
+            if fine {
+                t_ffn_norm += tf.elapsed().as_secs_f64();
+            }
             self.matvec(
                 &p("ffn_gate.weight"),
                 "xn",
@@ -470,12 +479,16 @@ impl<'a> GpuInferenceEngine<'a> {
                 self.dim,
             )?;
             self.matvec(&p("ffn_up.weight"), "xn", "up", self.intermediate, self.dim)?;
+            let tf = std::time::Instant::now();
             self.backend.silu_mul_f32(
                 self.buf("gate")?,
                 self.buf("up")?,
                 self.buf("hidden")?,
                 self.intermediate,
             )?;
+            if fine {
+                t_silu += tf.elapsed().as_secs_f64();
+            }
             self.matvec(
                 &p("ffn_down.weight"),
                 "hidden",
@@ -484,8 +497,12 @@ impl<'a> GpuInferenceEngine<'a> {
                 self.intermediate,
             )?;
             t_other += tk.elapsed().as_secs_f64();
+            let tf = std::time::Instant::now();
             self.residual(&cur, "proj", &next, self.dim)?;
             std::mem::swap(&mut cur, &mut next);
+            if fine {
+                t_res += tf.elapsed().as_secs_f64();
+            }
         }
 
         tk = std::time::Instant::now();
@@ -504,6 +521,9 @@ impl<'a> GpuInferenceEngine<'a> {
         self.backend.synchronize()?;
         t_host += tk.elapsed().as_secs_f64();
         if prof {
+            if fine {
+                eprintln!("FINE pos={pos} qk={t_qk:.6} silu={t_silu:.6} resid={t_res:.6} ffn_norm={t_ffn_norm:.6}");
+            }
             eprintln!("PROFILE pos={pos} proj={t_proj:.6} attn={t_attn:.6} other={t_other:.6} host={t_host:.6} wall={:.6}", t_wall.elapsed().as_secs_f64());
         }
         Ok(logits
