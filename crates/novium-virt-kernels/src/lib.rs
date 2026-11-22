@@ -370,11 +370,42 @@ pub fn dot_i16(x: &[i16], y: &[i16]) -> i32 {
     debug_assert_eq!(x.len(), y.len());
     #[cfg(target_arch = "x86_64")]
     {
+        // AVX-512 VNNI: dpwssd accumulates 32 signed i16 pairs per instruction
+        // into 16 i32 lanes — 2× the width of the AVX2 madd path.
+        if is_x86_feature_detected!("avx512f")
+            && is_x86_feature_detected!("avx512vnni")
+            && x.len() >= 32
+        {
+            return unsafe { dot_i16_avx512(x, y) };
+        }
         if is_x86_feature_detected!("avx2") && x.len() >= 16 {
             return unsafe { dot_i16_avx2(x, y) };
         }
     }
     x.iter().zip(y).map(|(&a, &b)| a as i32 * b as i32).sum()
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512vnni")]
+unsafe fn dot_i16_avx512(x: &[i16], y: &[i16]) -> i32 {
+    use std::arch::x86_64::*;
+    let n = x.len().min(y.len());
+    let mut acc = _mm512_setzero_si512();
+    let mut i = 0usize;
+    while i + 32 <= n {
+        let vx = _mm512_loadu_si512(x.as_ptr().add(i) as *const __m512i);
+        let vy = _mm512_loadu_si512(y.as_ptr().add(i) as *const __m512i);
+        acc = _mm512_dpwssd_epi32(acc, vx, vy);
+        i += 32;
+    }
+    let mut buf = [0i32; 16];
+    _mm512_storeu_si512(buf.as_mut_ptr() as *mut __m512i, acc);
+    let mut total: i32 = buf.iter().sum();
+    while i < n {
+        total += x[i] as i32 * y[i] as i32;
+        i += 1;
+    }
+    total
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -411,6 +442,63 @@ pub fn quantize_i16(values: &[f32], scale: f32) -> Vec<i16> {
         .iter()
         .map(|&v| (v / scale).round().clamp(i16::MIN as f32, i16::MAX as f32) as i16)
         .collect()
+}
+
+/// Exact integer matvec: each output row is an associative i16×i16→i32 dot.
+/// Because integer addition is associative, row-sharding across threads yields
+/// bit-identical results — the basis for fast batch-invariant inference.
+pub fn matvec_i16(x: &[i16], w: &[i16], in_dim: usize, out_dim: usize) -> Vec<i32> {
+    let mut out = Vec::with_capacity(out_dim);
+    for i in 0..out_dim {
+        let start = i * in_dim;
+        let end = start + in_dim;
+        if end > w.len() {
+            out.resize(out_dim, 0);
+            return out;
+        }
+        out.push(dot_i16(x, &w[start..end]));
+    }
+    out
+}
+
+/// Row-sharded exact integer matvec using the async priority scheduler.
+pub fn matvec_i16_parallel(
+    x: &[i16],
+    w: &[i16],
+    in_dim: usize,
+    out_dim: usize,
+    threads: usize,
+    priority: i32,
+) -> Vec<i32> {
+    if threads <= 1 || out_dim < 64 {
+        return matvec_i16(x, w, in_dim, out_dim);
+    }
+    let mut out = vec![0i32; out_dim];
+    let chunk = (out_dim + threads - 1) / threads;
+    let out_ptr = out.as_mut_ptr();
+    let w_ptr = w.as_ptr();
+    let x_ptr = x.as_ptr();
+    let mut jobs = Vec::with_capacity(threads);
+    for t in 0..threads {
+        let start = t * chunk;
+        let end = (start + chunk).min(out_dim);
+        if start >= end {
+            break;
+        }
+        let rows = end - start;
+        let out_p = crate::parallel::SendPtr::new(unsafe { out_ptr.add(start) });
+        let w_p = crate::parallel::SendConstPtr::new(unsafe { w_ptr.add(start * in_dim) });
+        let x_p = crate::parallel::SendConstPtr::new(x_ptr);
+        jobs.push(move || {
+            let dst = unsafe { std::slice::from_raw_parts_mut(out_p.get(), rows) };
+            let src = unsafe { std::slice::from_raw_parts(w_p.get(), rows * in_dim) };
+            let xv = unsafe { std::slice::from_raw_parts(x_p.get(), in_dim) };
+            let values = matvec_i16(xv, src, in_dim, rows);
+            dst.copy_from_slice(&values);
+        });
+    }
+    crate::parallel::parallel_run(threads, priority, jobs);
+    out
 }
 
 /// SIMD f32 dot product used by attention and same-network fast paths.

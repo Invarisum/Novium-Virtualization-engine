@@ -400,7 +400,24 @@ pub fn matvec_parallel_f16(
     threads: usize,
     priority: i32,
 ) -> Vec<f32> {
-    if in_dim == 0 || out_dim == 0 || weight.len() < in_dim * out_dim {
+    matvec_parallel_f16_strided(input, weight, in_dim, in_dim, out_dim, threads, priority)
+}
+
+/// Same as [`matvec_parallel_f16`] but with a row `stride` (in f16 elements).
+/// A stride slightly larger than `in_dim` breaks L1 cache-set aliasing when
+/// `in_dim * 2` is a power-of-two multiple of the cache set count.
+pub fn matvec_parallel_f16_strided(
+    input: &[f32],
+    weight: &[u16],
+    in_dim: usize,
+    stride: usize,
+    out_dim: usize,
+    threads: usize,
+    priority: i32,
+) -> Vec<f32> {
+    let stride = stride.max(in_dim);
+    let needed = (out_dim - 1) * stride + in_dim;
+    if in_dim == 0 || out_dim == 0 || weight.len() < needed {
         return vec![0.0; out_dim];
     }
     let mut out = vec![0.0f32; out_dim];
@@ -419,14 +436,14 @@ pub fn matvec_parallel_f16(
         let rows = end - start;
         let out_p = novium_virt_kernels::parallel::SendPtr::new(unsafe { out_ptr.add(start) });
         let w_p =
-            novium_virt_kernels::parallel::SendConstPtr::new(unsafe { w_ptr.add(start * in_dim) });
+            novium_virt_kernels::parallel::SendConstPtr::new(unsafe { w_ptr.add(start * stride) });
         let x_p = novium_virt_kernels::parallel::SendConstPtr::new(x_ptr);
         jobs.push(move || {
             let dst = unsafe { std::slice::from_raw_parts_mut(out_p.get(), rows) };
-            let src = unsafe { std::slice::from_raw_parts(w_p.get(), rows * in_dim) };
             let x = unsafe { std::slice::from_raw_parts(x_p.get(), in_dim) };
-            for (i, row) in src.chunks_exact(in_dim).enumerate() {
-                dst[i] = if simd {
+            for (i, row_out) in dst.iter_mut().enumerate() {
+                let row = unsafe { std::slice::from_raw_parts(w_p.get().add(i * stride), in_dim) };
+                *row_out = if simd {
                     unsafe { dot_f16_avx(x, row) }
                 } else {
                     let mut acc = 0.0f32;

@@ -6,6 +6,28 @@ Release build on Intel i5-8500 (6 cores, AVX2/FMA/F16C). Reproduce with:
 nve bench --model Qwen3-0.6B-IQ4_NL.gguf --prefill-tokens 128 --decode-tokens 16 --runs 2 --compare
 ```
 
+## CPU lever A/B ledger (clean host, 64 decode tokens)
+
+Every remaining CPU optimization was implemented behind a flag and A/B tested
+rather than assumed. Timings include model load (~10 s), so differences are
+conservative.
+
+| Lever | Flag | 64-token time | Verdict |
+|---|---|---:|---|
+| f16 weight cache + 6 threads (default) | — | 12.3–12.7 s | **baseline** |
+| Native quantized matvec (Q4_K/IQ4) | `NVE_NATIVE_QUANT=1` | 15.9 s | **slower** — per-token dequant costs more than the 2× bandwidth saving. Kept for memory-constrained hosts. |
+| Cache-set row padding (stride +32 f16) | `NVE_WEIGHT_PAD=1` | 12.9 s | **no win** (~2% slower) |
+| Fused norm+matvec | `--fusion` | 12.6 s | **no win** (~2% slower) |
+| Attention-guided compaction | `--compact-budget` | 23.1 s / 128 tok | **free** (23.4 s uncompacted) |
+| Exact i16 batch-invariant | `NVE_BATCH_INVARIANT=1` | 11.7 s / 48 tok | **win for determinism**: 2-thread and 6-thread outputs byte-identical; only ~7% slower than normal (was ~1.6× with the old 1-thread fallback) |
+
+Also added an AVX-512 VNNI `dot_i16` path (`_mm512_dpwssd_epi32`) — compiles
+but cannot be measured on this Coffee Lake host (no AVX-512).
+
+**Conclusion:** on this CPU the f16 cache + 6 threads is genuinely near the
+floor for the measured workload. The remaining flags are kept as opt-in
+capabilities for other hardware, not claimed as wins here.
+
 ## Current results
 
 128-token prompt, 16 generated tokens, 2 runs (median):

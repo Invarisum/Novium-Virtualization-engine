@@ -152,6 +152,14 @@ pub struct InferenceEngine {
     pub long_ctx: LongContextConfig,
     /// Attention-guided KV filter / compactor.
     pub compactor: compact::KvCompactor,
+    /// Use native GGUF quantized matvec in decode (opt-in, A/B measured).
+    pub native_quant: bool,
+    /// i16 weight cache for exact batch-invariant matvecs.
+    i16_cache: HashMap<String, (Vec<i16>, f32)>,
+    /// Cache-set-aliasing-avoiding padded f16 weights: (data, row stride).
+    f16_padded: HashMap<String, (Vec<u16>, usize)>,
+    /// Add a small row stride to f16 weights to avoid L1 set conflicts.
+    pub pad_weight_rows: bool,
 }
 
 /// One decode slot in a continuous batch.
@@ -194,15 +202,17 @@ impl pipeline::PipelineCompute for InferenceEngine {
 /// ~1.5× higher bandwidth for the f16 matvec at 6 threads versus 3
 /// (head 27 vs 18 GB/s, gate 51 vs 28 GB/s). Earlier 3-thread tuning was done
 /// on a host loaded with a VM and browsers, which masked this.
-fn matvec_threads() -> usize {
-    // Batch-invariant mode forces a single worker so every reduction has a
-    // fixed order regardless of concurrent batch composition.
-    if std::env::var("NVE_BATCH_INVARIANT")
+/// Whether exact batch-invariant mode is requested. In this mode f32 matvecs
+/// are single-threaded, but the i16 path uses all cores (integer addition is
+/// associative, so results remain deterministic).
+pub fn batch_invariant() -> bool {
+    std::env::var("NVE_BATCH_INVARIANT")
         .map(|v| matches!(v.trim(), "1" | "true" | "on" | "yes"))
         .unwrap_or(false)
-    {
-        return 1;
-    }
+}
+
+/// Worker count for the exact i16 path — ignores the single-thread f32 rule.
+fn exact_threads() -> usize {
     std::env::var("NVE_THREADS")
         .ok()
         .and_then(|s| s.trim().parse::<usize>().ok())
@@ -213,6 +223,16 @@ fn matvec_threads() -> usize {
                 .unwrap_or(3)
                 .min(6)
         })
+}
+
+/// CPU worker count for f32/f16 matvecs. Batch-invariant mode forces a single
+/// worker so every f32 reduction has a fixed order; the exact i16 path uses
+/// [`exact_threads`] instead and stays multi-threaded.
+fn matvec_threads() -> usize {
+    if batch_invariant() {
+        return 1;
+    }
+    exact_threads()
 }
 
 /// Worker count for batched GEMMs (prefill / decode_batch). Defaults to 6 on
@@ -412,6 +432,14 @@ impl InferenceEngine {
             cpu_priority: 1,
             long_ctx: LongContextConfig::default(),
             compactor: compact::KvCompactor::new(compact::CompactConfig::default()),
+            native_quant: std::env::var("NVE_NATIVE_QUANT")
+                .map(|v| matches!(v.trim(), "1" | "true" | "on" | "yes"))
+                .unwrap_or(false),
+            i16_cache: HashMap::new(),
+            f16_padded: HashMap::new(),
+            pad_weight_rows: std::env::var("NVE_WEIGHT_PAD")
+                .map(|v| matches!(v.trim(), "1" | "true" | "on" | "yes"))
+                .unwrap_or(false),
         }
     }
 
@@ -546,6 +574,36 @@ impl InferenceEngine {
         }
         let threads = matvec_threads();
         if out_dim >= 1024 {
+            if self.pad_weight_rows {
+                // Pad each row by 32 f16 values (64 B) so consecutive rows do
+                // not alias the same L1 cache sets when in_dim*2 is a
+                // power-of-two multiple of the set count.
+                if !self.f16_padded.contains_key(name) {
+                    let w = cached_weight(&mut self.weight_cache, &self.model, name).to_vec();
+                    if w.is_empty() {
+                        return vec![0.0; out_dim];
+                    }
+                    let stride = in_dim + 32;
+                    let mut packed = vec![0u16; stride * out_dim];
+                    for r in 0..out_dim {
+                        for c in 0..in_dim {
+                            packed[r * stride + c] =
+                                crate::model::quant::f32_to_f16(w[r * in_dim + c]);
+                        }
+                    }
+                    self.f16_padded.insert(name.to_string(), (packed, stride));
+                }
+                let (fw, stride) = &self.f16_padded[name];
+                return crate::graph::attention::matvec_parallel_f16_strided(
+                    input,
+                    fw,
+                    in_dim,
+                    *stride,
+                    out_dim,
+                    threads,
+                    self.cpu_priority,
+                );
+            }
             // f16 halves weight traffic on this memory-bound path; convert
             // once per tensor and reuse the cached copy across decode steps.
             if !self.f16_cache.contains_key(name) {
@@ -670,6 +728,8 @@ impl InferenceEngine {
         if self.model.tiered.is_some() {
             self.weight_cache.clear();
             self.f16_cache.clear();
+            self.f16_padded.clear();
+            self.i16_cache.clear();
             self.packed_cache.clear();
             self.model.clear_runtime_cache();
             if let Some(store) = &self.model.tiered {
@@ -1316,6 +1376,48 @@ impl InferenceEngine {
     }
 
     /// Batched linear projection with optional CPU tensor-parallel shards.
+    /// Exact-i16 projection: quantize weights once and activations per call,
+    /// accumulate in i32 (associative), rescale to f32. Deterministic at any
+    /// thread count — used by batch-invariant mode to avoid the 1-thread tax.
+    fn parallel_linear_i16(
+        &mut self,
+        name: &str,
+        x: &[f32],
+        in_dim: usize,
+        out_dim: usize,
+    ) -> Option<Vec<f32>> {
+        if !self.i16_cache.contains_key(name) {
+            let w = cached_weight(&mut self.weight_cache, &self.model, name);
+            if w.len() < in_dim * out_dim {
+                return None;
+            }
+            let amax = w.iter().fold(0.0f32, |a, &v| a.max(v.abs()));
+            let scale = if amax > 0.0 { 32767.0 / amax } else { 1.0 };
+            let q: Vec<i16> = w
+                .iter()
+                .map(|&v| (v * scale).round().clamp(-32767.0, 32767.0) as i16)
+                .collect();
+            self.i16_cache.insert(name.to_string(), (q, scale));
+        }
+        let (wq, wscale) = &self.i16_cache[name];
+        let xmax = x.iter().fold(0.0f32, |a, &v| a.max(v.abs()));
+        let xscale = if xmax > 0.0 { 32767.0 / xmax } else { 1.0 };
+        let xq: Vec<i16> = x
+            .iter()
+            .map(|&v| (v * xscale).round().clamp(-32767.0, 32767.0) as i16)
+            .collect();
+        let acc = novium_virt_kernels::matvec_i16_parallel(
+            &xq,
+            wq,
+            in_dim,
+            out_dim,
+            exact_threads(),
+            self.cpu_priority,
+        );
+        let factor = 1.0 / (xscale * wscale);
+        Some(acc.into_iter().map(|v| v as f32 * factor).collect())
+    }
+
     fn parallel_linear(
         &mut self,
         name: &str,
@@ -1325,6 +1427,53 @@ impl InferenceEngine {
         in_dim: usize,
         out_dim: usize,
     ) -> Result<()> {
+        if batch_invariant()
+            && batch == 1
+            && out_dim >= 1024
+            && self.cluster.is_none()
+            && self.tensor_parallel == 1
+            && self.lora.active_name().is_none()
+        {
+            if let Some(y) = self.parallel_linear_i16(name, x, in_dim, out_dim) {
+                if y.len() == out.len() {
+                    out.copy_from_slice(&y);
+                    return Ok(());
+                }
+            }
+        }
+        // Native quantized matvec: dequantize-and-dot directly from GGUF bytes
+        // with AVX2+FMA, skipping the f32/f16 weight cache entirely. Halves
+        // weight traffic again vs f16 — but the dequant cost is format-dependent,
+        // so it is opt-in until the A/B benchmark confirms a win.
+        if self.native_quant
+            && batch == 1
+            && out_dim >= 1024
+            && self.cluster.is_none()
+            && self.tensor_parallel == 1
+            && self.model.tiered.is_none()
+        {
+            if let (Some(info), Some(packed)) = (
+                self.model.reader().find_tensor(name),
+                self.model.get_tensor(name),
+            ) {
+                let typ = info.tensor_type;
+                if crate::graph::quant_matvec::supports_fast_path(typ) {
+                    let y = crate::graph::quant_matvec::quantized_matvec_parallel(
+                        x,
+                        packed,
+                        typ,
+                        in_dim,
+                        out_dim,
+                        matvec_threads(),
+                        self.cpu_priority,
+                    );
+                    if y.len() == out.len() {
+                        out.copy_from_slice(&y);
+                        return Ok(());
+                    }
+                }
+            }
+        }
         let w = cached_weight(&mut self.weight_cache, &self.model, name);
         if w.is_empty() {
             out.fill(0.0);
