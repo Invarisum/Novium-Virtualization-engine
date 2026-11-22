@@ -88,9 +88,16 @@ cargo build -p novium-virt-gpu --features cuda-fatbin
 Without a CUDA toolkit the embedded `sm_50` PTX is JIT-ed by the driver at
 runtime, so no build-time GPU dependency exists.
 
-Validated on Linux with a GTX 960M (CC 5.0, driver 580): all seven embedded PTX
+Validated on Linux with a GTX 960M (CC 5.0, driver 580): all embedded PTX
 kernels pass on-device checks, and the Qwen3-0.6B IQ4_NL, Q5_K_S and BF16 GGUFs
 all generate the same greedy prefix on the GPU (`Paris. The capital of ...`).
+The GPU path caches JIT modules, launches asynchronously with one sync per
+forward, uses coalesced warp-level f16 GEMV and device-to-device KV writes;
+these changes gave roughly a 4x decode speedup. Measured steady-state decode
+on this 2 GB Maxwell card is still far below modern-GPU targets because all
+weights are converted to f16 on the host and uploaded (~11 s startup), and the
+decode still launches ~14 small kernels per layer. Reaching 100+ tok/s needs
+packed low-bit weights dequantized on-device and per-layer kernel fusion.
 `crates/novium-virt-llm/examples/gpu_debug.rs` prints GPU top-5 logits for a
 prompt if you need to compare against the CPU path.
 

@@ -25,7 +25,9 @@ use crate::backend::{BackendType, ComputeBackend};
 use crate::buffer::DmaBuf;
 use anyhow::{Context, Result};
 use libloading::{Library, Symbol};
+use std::collections::HashMap;
 use std::ffi::c_void;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 
 /// Optional multi-architecture fatbin built by `make -C cxx/cuda` (CUDA 12.9).
@@ -612,6 +614,176 @@ L_exit:
 }
 "#;
 
+/// Coalesced GEMV: one warp per output row, lanes stride across the input
+/// dimension so consecutive lanes read consecutive f16 weights. This is the
+/// decode hot path — the scalar one-thread-per-row kernel wastes ~16x the
+/// bandwidth because each lane reads a different 2 KB row.
+const PTX_MATVEC_F16_WARP: &str = r#"
+.version 7.0
+.target sm_50
+.address_size 64
+.visible .entry matvec_f16_warp(
+    .param .u64 p_w,
+    .param .u64 p_x,
+    .param .u64 p_y,
+    .param .u32 p_rows,
+    .param .u32 p_k
+)
+{
+    .reg .f32 %f<8>;
+    .reg .b16 %h<2>;
+    .reg .u32 %r<24>;
+    .reg .u64 %rd<16>;
+    .reg .pred %p<4>;
+
+    ld.param.u64 %rd1, [p_w];
+    ld.param.u64 %rd2, [p_x];
+    ld.param.u64 %rd3, [p_y];
+    ld.param.u32 %r1, [p_rows];
+    ld.param.u32 %r2, [p_k];
+
+    mov.u32 %r3, %tid.x;
+    and.b32 %r4, %r3, 31;                 // lane
+    shr.u32 %r5, %r3, 5;                  // warp in block
+    mov.u32 %r6, %ctaid.x;
+    shl.b32 %r7, %r6, 2;                  // blockIdx * 4 warps
+    add.u32 %r8, %r7, %r5;                // output row
+    setp.ge.u32 %p0, %r8, %r1;
+    @%p0 bra L_exit;
+
+    mul.lo.u32 %r9, %r8, %r2;             // row * k
+    cvt.u64.u32 %rd4, %r9;
+    shl.b64 %rd4, %rd4, 1;                // byte offset into f16 weights
+    add.u64 %rd5, %rd1, %rd4;             // &w[row, 0]
+    mov.f32 %f1, 0f00000000;
+    mov.u32 %r10, 0;                      // base index
+L_loop:
+    setp.ge.u32 %p1, %r10, %r2;
+    @%p1 bra L_reduce;
+    add.u32 %r11, %r10, %r4;              // base + lane
+    setp.ge.u32 %p2, %r11, %r2;
+    @%p2 bra L_next;
+    cvt.u64.u32 %rd6, %r11;
+    shl.b64 %rd6, %rd6, 1;
+    add.u64 %rd7, %rd5, %rd6;
+    ld.global.b16 %h1, [%rd7];
+    cvt.f32.f16 %f2, %h1;
+    cvt.u64.u32 %rd8, %r11;
+    shl.b64 %rd8, %rd8, 2;
+    add.u64 %rd9, %rd2, %rd8;
+    ld.global.f32 %f3, [%rd9];
+    fma.rn.f32 %f1, %f2, %f3, %f1;
+L_next:
+    add.u32 %r10, %r10, 32;
+    bra L_loop;
+L_reduce:
+    mov.u32 %r20, 0xffffffff;
+    mov.u32 %r21, 16;
+L_shfl:
+    shfl.sync.down.b32 %f4, %f1, %r21, 31, %r20;
+    add.f32 %f1, %f1, %f4;
+    shr.u32 %r21, %r21, 1;
+    setp.ne.u32 %p3, %r21, 0;
+    @%p3 bra L_shfl;
+    setp.ne.u32 %p3, %r4, 0;
+    @%p3 bra L_exit;
+    cvt.u64.u32 %rd10, %r8;
+    shl.b64 %rd10, %rd10, 2;
+    add.u64 %rd11, %rd3, %rd10;
+    st.global.f32 [%rd11], %f1;
+L_exit:
+    ret;
+}
+"#;
+
+/// Vectorized variant: each lane loads a 32-bit word = two f16 weights, so a
+/// warp streams 128 B per instruction instead of 64 B with one scalar load.
+const PTX_MATVEC_F16_WARP2: &str = r#"
+.version 7.0
+.target sm_50
+.address_size 64
+.visible .entry matvec_f16_warp2(
+    .param .u64 p_w,
+    .param .u64 p_x,
+    .param .u64 p_y,
+    .param .u32 p_rows,
+    .param .u32 p_k
+)
+{
+    .reg .f32 %f<10>;
+    .reg .b16 %h<4>;
+    .reg .b32 %w<2>;
+    .reg .u32 %r<24>;
+    .reg .u64 %rd<16>;
+    .reg .pred %p<6>;
+
+    ld.param.u64 %rd1, [p_w];
+    ld.param.u64 %rd2, [p_x];
+    ld.param.u64 %rd3, [p_y];
+    ld.param.u32 %r1, [p_rows];
+    ld.param.u32 %r2, [p_k];
+
+    mov.u32 %r3, %tid.x;
+    and.b32 %r4, %r3, 31;
+    shr.u32 %r5, %r3, 5;
+    mov.u32 %r6, %ctaid.x;
+    shl.b32 %r7, %r6, 2;
+    add.u32 %r8, %r7, %r5;
+    setp.ge.u32 %p0, %r8, %r1;
+    @%p0 bra L_exit;
+
+    mul.lo.u32 %r9, %r8, %r2;
+    cvt.u64.u32 %rd4, %r9;
+    shl.b64 %rd4, %rd4, 1;
+    add.u64 %rd5, %rd1, %rd4;
+    shr.u32 %r22, %r2, 1;                  // k / 2 words per row
+    mov.f32 %f1, 0f00000000;
+    mov.u32 %r10, 0;
+L_loop:
+    setp.ge.u32 %p1, %r10, %r22;
+    @%p1 bra L_reduce;
+    add.u32 %r11, %r10, %r4;               // word index
+    setp.ge.u32 %p2, %r11, %r22;
+    @%p2 bra L_next;
+    cvt.u64.u32 %rd6, %r11;
+    shl.b64 %rd6, %rd6, 2;
+    add.u64 %rd7, %rd5, %rd6;
+    ld.global.b32 %w1, [%rd7];
+    mov.b32 {%h1, %h2}, %w1;
+    cvt.f32.f16 %f2, %h1;
+    cvt.f32.f16 %f3, %h2;
+    shl.b32 %r12, %r11, 1;
+    cvt.u64.u32 %rd8, %r12;
+    shl.b64 %rd8, %rd8, 2;
+    add.u64 %rd9, %rd2, %rd8;
+    ld.global.f32 %f4, [%rd9];
+    add.u64 %rd10, %rd9, 4;
+    ld.global.f32 %f5, [%rd10];
+    fma.rn.f32 %f1, %f2, %f4, %f1;
+    fma.rn.f32 %f1, %f3, %f5, %f1;
+L_next:
+    add.u32 %r10, %r10, 32;
+    bra L_loop;
+L_reduce:
+    mov.u32 %r20, 0xffffffff;
+    mov.u32 %r21, 16;
+L_shfl:
+    shfl.sync.down.b32 %f6, %f1, %r21, 31, %r20;
+    add.f32 %f1, %f1, %f6;
+    shr.u32 %r21, %r21, 1;
+    setp.ne.u32 %p3, %r21, 0;
+    @%p3 bra L_shfl;
+    setp.ne.u32 %p3, %r4, 0;
+    @%p3 bra L_exit;
+    cvt.u64.u32 %rd11, %r8;
+    shl.b64 %rd11, %rd11, 2;
+    add.u64 %rd12, %rd3, %rd11;
+    st.global.f32 [%rd12], %f1;
+L_exit:
+    ret;
+}
+"#;
+
 /// Qwen-style half-split RoPE: one thread per (head, i) with `i < head_dim/2`.
 /// Pairs dimension `i` with `i + head_dim/2` inside every head, matching
 /// `graph::attention::apply_rope_half_split`.
@@ -693,6 +865,12 @@ pub struct CudaBackend {
     ctx: Mutex<u64>,
     device_id: i32,
     device_name: String,
+    /// JIT-ed modules and their function handles, cached per kernel name.
+    /// Loading PTX on every launch was the dominant decode bottleneck.
+    modules: Mutex<HashMap<String, (u64, u64)>>,
+    /// Synchronize after every launch (safe default). Full-device inference
+    /// turns this off and syncs once per forward instead.
+    sync_each: AtomicBool,
 }
 
 unsafe impl Send for CudaBackend {}
@@ -763,11 +941,19 @@ impl CudaBackend {
             ctx: Mutex::new(ctx),
             device_id,
             device_name,
+            modules: Mutex::new(HashMap::new()),
+            sync_each: AtomicBool::new(true),
         })
     }
 
     fn ctx(&self) -> u64 {
         *self.ctx.lock().unwrap()
+    }
+
+    /// Control per-launch synchronization. Disable for a batch of launches
+    /// that are explicitly synchronized at the end (e.g. one decode step).
+    pub fn set_sync_each(&self, sync: bool) {
+        self.sync_each.store(sync, Ordering::Relaxed);
     }
 
     /// JIT-compile `ptx`, resolve `name` and launch it. `params` is the array
@@ -805,48 +991,54 @@ impl CudaBackend {
         > = unsafe { self.lib.get(b"cuLaunchKernel") }?;
         let cu_ctx_synchronize: Symbol<unsafe extern "C" fn(u64) -> i32> =
             unsafe { self.lib.get(b"cuCtxSynchronize") }?;
-        // Unload is best-effort; not all driver versions export it.
-        let cu_module_unload: Option<Symbol<unsafe extern "C" fn(u64) -> i32>> =
-            unsafe { self.lib.get(b"cuModuleUnload") }.ok();
+        // JIT once per kernel name, then reuse the module/function handles.
+        let (module, function) = {
+            let mut cache = self.modules.lock().unwrap();
+            if let Some(&handles) = cache.get(name) {
+                handles
+            } else {
+                let ptx_c =
+                    std::ffi::CString::new(ptx).context("PTX source contains a NUL byte")?;
+                let name_c = std::ffi::CString::new(name)?;
+                let mut module = 0u64;
 
-        let ptx_c = std::ffi::CString::new(ptx).context("PTX source contains a NUL byte")?;
-        let name_c = std::ffi::CString::new(name)?;
+                // Prefer the native cubin for this GPU from the multi-arch fatbin.
+                #[cfg(feature = "cuda-fatbin")]
+                let fat_ok = {
+                    let load_fat: Symbol<unsafe extern "C" fn(*mut u64, *const c_void) -> i32> =
+                        unsafe { self.lib.get(b"cuModuleLoadFatBinary") }?;
+                    let r = unsafe { load_fat(&mut module, CUDA_FATBIN.as_ptr() as *const c_void) };
+                    if r != 0 {
+                        tracing::warn!(
+                            "cuModuleLoadFatBinary failed ({}); falling back to PTX JIT",
+                            r
+                        );
+                        module = 0;
+                    }
+                    r == 0
+                };
+                #[cfg(not(feature = "cuda-fatbin"))]
+                let fat_ok = false;
 
-        let mut module = 0u64;
+                if !fat_ok {
+                    let r = unsafe {
+                        cu_module_load_data(&mut module, ptx_c.as_ptr() as *const c_void)
+                    };
+                    if r != 0 {
+                        anyhow::bail!("cuModuleLoadData({}) failed with error {}", name, r);
+                    }
+                }
 
-        // Prefer the native cubin for this GPU from the multi-arch fatbin.
-        #[cfg(feature = "cuda-fatbin")]
-        let fat_ok = {
-            let load_fat: Symbol<unsafe extern "C" fn(*mut u64, *const c_void) -> i32> =
-                unsafe { self.lib.get(b"cuModuleLoadFatBinary") }?;
-            let r = unsafe { load_fat(&mut module, CUDA_FATBIN.as_ptr() as *const c_void) };
-            if r != 0 {
-                tracing::warn!(
-                    "cuModuleLoadFatBinary failed ({}); falling back to PTX JIT",
-                    r
-                );
-                module = 0;
+                let mut function = 0u64;
+                let r = unsafe { cu_module_get_function(&mut function, module, name_c.as_ptr()) };
+                if r != 0 {
+                    anyhow::bail!("cuModuleGetFunction({}) failed with error {}", name, r);
+                }
+                cache.insert(name.to_string(), (module, function));
+                (module, function)
             }
-            r == 0
         };
-        #[cfg(not(feature = "cuda-fatbin"))]
-        let fat_ok = false;
-
-        if !fat_ok {
-            let r = unsafe { cu_module_load_data(&mut module, ptx_c.as_ptr() as *const c_void) };
-            if r != 0 {
-                anyhow::bail!("cuModuleLoadData({}) failed with error {}", name, r);
-            }
-        }
-
-        let mut function = 0u64;
-        let r = unsafe { cu_module_get_function(&mut function, module, name_c.as_ptr()) };
-        if r != 0 {
-            if let Some(unload) = &cu_module_unload {
-                let _ = unsafe { unload(module) };
-            }
-            anyhow::bail!("cuModuleGetFunction({}) failed with error {}", name, r);
-        }
+        let _ = module; // kept alive in the cache until Drop
 
         let r = unsafe {
             cu_launch_kernel(
@@ -864,18 +1056,14 @@ impl CudaBackend {
             )
         };
         if r != 0 {
-            if let Some(unload) = &cu_module_unload {
-                let _ = unsafe { unload(module) };
-            }
             anyhow::bail!("cuLaunchKernel({}) failed with error {}", name, r);
         }
 
-        let sync = unsafe { cu_ctx_synchronize(self.ctx()) };
-        if let Some(unload) = &cu_module_unload {
-            let _ = unsafe { unload(module) };
-        }
-        if sync != 0 {
-            anyhow::bail!("cuCtxSynchronize after {} failed with error {}", name, sync);
+        if self.sync_each.load(Ordering::Relaxed) {
+            let sync = unsafe { cu_ctx_synchronize(self.ctx()) };
+            if sync != 0 {
+                anyhow::bail!("cuCtxSynchronize after {} failed with error {}", name, sync);
+            }
         }
         Ok(())
     }
@@ -1105,14 +1293,14 @@ impl CudaBackend {
             &r as *const u32 as *const c_void,
             &kk as *const u32 as *const c_void,
         ];
-        const BLOCK: u32 = 128;
-        let grid = ((r + BLOCK - 1) / BLOCK).max(1);
+        // Four warps per block, one warp per output row.
+        let grid = ((r + 3) / 4).max(1);
         unsafe {
             self.launch_ptx_kernel(
-                PTX_MATVEC_F16,
-                "matvec_f16_f32",
+                PTX_MATVEC_F16_WARP,
+                "matvec_f16_warp",
                 (grid, 1, 1),
-                (BLOCK, 1, 1),
+                (128, 1, 1),
                 &params,
             )
         }
@@ -1179,6 +1367,47 @@ impl CudaBackend {
 
     /// Host-to-device copy into a byte offset of an existing allocation.
     /// Used to append K/V rows to a persistent device KV cache.
+    /// Device-to-device copy into a byte offset, without a host round-trip.
+    pub fn copy_d2d_offset(
+        &self,
+        src: &DmaBuf,
+        dst: &DmaBuf,
+        dst_offset: usize,
+        bytes: usize,
+    ) -> Result<()> {
+        anyhow::ensure!(
+            dst_offset.saturating_add(bytes) <= dst.len() && bytes <= src.len(),
+            "D2D copy exceeds buffer bounds"
+        );
+        if bytes == 0 {
+            return Ok(());
+        }
+        if src.is_shared() || dst.is_shared() {
+            self.synchronize()?;
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    src.as_ptr(),
+                    dst.as_ptr().add(dst_offset) as *mut u8,
+                    bytes,
+                );
+            }
+            return Ok(());
+        }
+        let memcpy: Symbol<unsafe extern "C" fn(u64, u64, usize) -> i32> =
+            unsafe { self.lib.get(b"cuMemcpyDtoD_v2") }?;
+        let r = unsafe {
+            memcpy(
+                dst.as_ptr() as u64 + dst_offset as u64,
+                src.as_ptr() as u64,
+                bytes,
+            )
+        };
+        if r != 0 {
+            anyhow::bail!("cuMemcpyDtoD failed with error {}", r);
+        }
+        Ok(())
+    }
+
     pub fn copy_h2d_offset(&self, host: &[u8], device: &DmaBuf, offset: usize) -> Result<()> {
         if host.is_empty() {
             return Ok(());
@@ -1411,6 +1640,20 @@ impl CudaBackend {
                     num_kv_heads,
                     pos,
                 )
+            }
+        }
+    }
+}
+
+impl Drop for CudaBackend {
+    fn drop(&mut self) {
+        let Ok(lib) = (unsafe { Library::new(cuda_lib_name()) }) else {
+            return;
+        };
+        let unload = unsafe { lib.get::<unsafe extern "C" fn(u64) -> i32>(b"cuModuleUnload") };
+        if let Ok(unload) = unload {
+            for (_, (module, _)) in self.modules.lock().unwrap().drain() {
+                let _ = unsafe { unload(module) };
             }
         }
     }
@@ -1817,6 +2060,7 @@ mod tests {
             PTX_SILU_MUL,
             PTX_PAGED_ATTENTION,
             PTX_MATVEC_F16,
+            PTX_MATVEC_F16_WARP,
             PTX_ROPE_HALF_SPLIT,
             PTX_ADD_F32,
         ] {

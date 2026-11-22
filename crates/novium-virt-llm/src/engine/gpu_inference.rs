@@ -90,6 +90,9 @@ impl<'a> GpuInferenceEngine<'a> {
 
         let backend =
             CudaBackend::new(0).map_err(|e| anyhow!("CUDA backend unavailable: {}", e))?;
+        // One sync per forward instead of one per kernel launch.
+        // NVE_GPU_SYNC_EACH is a profiling aid that restores per-launch syncs.
+        backend.set_sync_each(std::env::var_os("NVE_GPU_SYNC_EACH").is_some());
         let dim = cfg.embedding_dim;
         let q_dim = cfg.num_heads * cfg.head_dim;
         let kv_dim = cfg.num_kv_heads * cfg.head_dim;
@@ -375,14 +378,17 @@ impl<'a> GpuInferenceEngine<'a> {
                 bail!("GPU inference currently supports Qwen-style RoPE only");
             }
 
-            // Append K/V to the device KV cache at this token's slot.
+            // Append K/V to the device KV cache with a device-to-device copy;
+            // a host round-trip here forced a sync twice per layer.
             for (vec, cache) in [("k", 0usize), ("v", 1usize)] {
-                let mut bytes = vec![0u8; self.kv_dim * 4];
-                self.backend.copy_d2h(self.buf(vec)?, &mut bytes)?;
                 let (kc, vc) = &self.kv[layer];
                 let target = if cache == 0 { kc } else { vc };
-                self.backend
-                    .copy_h2d_offset(&bytes, target, pos * self.kv_dim * 4)?;
+                self.backend.copy_d2d_offset(
+                    self.buf(vec)?,
+                    target,
+                    pos * self.kv_dim * 4,
+                    self.kv_dim * 4,
+                )?;
             }
 
             let (kc, vc) = &self.kv[layer];
@@ -446,6 +452,7 @@ impl<'a> GpuInferenceEngine<'a> {
         )?;
         let mut logits = vec![0u8; self.vocab * 4];
         self.backend.copy_d2h(self.buf("logits")?, &mut logits)?;
+        self.backend.synchronize()?;
         Ok(logits
             .chunks_exact(4)
             .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
