@@ -807,35 +807,47 @@ impl<'a> GpuInferenceEngine<'a> {
                 self.capture("bat/L0/bqnorm", "bq")?;
                 self.capture("bat/L0/bknorm", "bk")?;
             }
-            // RoPE on device, one launch per token/tensor using a non-owning
-            // view into the batched buffer (host powf/cos/sin was ~2 s here).
+            // One batched RoPE launch per tensor/layer instead of one per token.
             ensure!(half_split, "prefill requires Qwen-style half-split RoPE");
+            let __tt_rope = std::time::Instant::now();
+            let old_rope = std::env::var_os("NVE_ROPE_OLD").is_some();
             for (vec, heads, stride) in [
                 ("bq", self.cfg.num_heads, q_dim),
                 ("bk", self.cfg.num_kv_heads, kv_dim),
             ] {
-                for t in 0..m {
-                    let view = std::mem::ManuallyDrop::new(DmaBuf::new(
-                        unsafe {
-                            self.buf(vec)?
-                                .as_ptr()
-                                .add(Self::view_byte_offset(t, stride))
-                                as *mut u8
-                        },
-                        stride * 4,
-                        0,
-                    ));
-                    let __tt_rope = std::time::Instant::now();
-                    self.backend.rope_half_split_f32(
-                        &view,
-                        start_pos + t,
-                        self.head_dim,
-                        heads,
-                        theta,
-                    )?;
-                    t_rope += __tt_rope.elapsed().as_secs_f64();
+                if old_rope {
+                    for t in 0..m {
+                        let view = std::mem::ManuallyDrop::new(DmaBuf::new(
+                            unsafe {
+                                self.buf(vec)?
+                                    .as_ptr()
+                                    .add(Self::view_byte_offset(t, stride))
+                                    as *mut u8
+                            },
+                            stride * 4,
+                            0,
+                        ));
+                        self.backend.rope_half_split_f32(
+                            &view,
+                            start_pos + t,
+                            self.head_dim,
+                            heads,
+                            theta,
+                        )?;
+                    }
+                    continue;
                 }
+                self.backend.rope_half_split_batched_f32(
+                    self.buf(vec)?,
+                    start_pos,
+                    self.head_dim,
+                    heads,
+                    m,
+                    stride,
+                    theta,
+                )?;
             }
+            t_rope += __tt_rope.elapsed().as_secs_f64();
 
             t_rope += tk.elapsed().as_secs_f64();
             let tk = std::time::Instant::now();
@@ -862,45 +874,27 @@ impl<'a> GpuInferenceEngine<'a> {
                 m * kv_dim * 4,
             )?;
             t_kv += __tt_kv.elapsed().as_secs_f64();
-            for t in 0..m {
-                let pos = start_pos + t;
-                // Non-owning views: ManuallyDrop prevents freeing the offset pointer.
-                let qv = std::mem::ManuallyDrop::new(DmaBuf::new(
-                    unsafe {
-                        self.buf("bq")?
-                            .as_ptr()
-                            .add(Self::view_byte_offset(t, q_dim))
-                            as *mut u8
-                    },
-                    q_dim * 4,
-                    0,
-                ));
-                let ov = std::mem::ManuallyDrop::new(DmaBuf::new(
-                    unsafe {
-                        self.buf("battn")?
-                            .as_ptr()
-                            .add(Self::view_byte_offset(t, q_dim))
-                            as *mut u8
-                    },
-                    q_dim * 4,
-                    0,
-                ));
-                let __tt_attn = std::time::Instant::now();
-                self.backend.paged_attention_f32(
-                    &qv,
-                    kc,
-                    vc,
-                    &self.table,
-                    &ov,
-                    1,
-                    kv_dim,
-                    self.head_dim,
-                    self.cfg.num_heads,
-                    self.cfg.num_kv_heads,
-                    pos,
-                )?;
-                t_attn += __tt_attn.elapsed().as_secs_f64();
-            }
+            let __tt_attn = std::time::Instant::now();
+            self.backend.attention_prefill_f32(
+                self.buf("bq")?,
+                kc,
+                vc,
+                &self.table,
+                self.buf("battn")?,
+                1,
+                kv_dim,
+                self.head_dim,
+                self.cfg.num_heads,
+                self.cfg.num_kv_heads,
+                start_pos,
+                m,
+                q_dim,
+                q_dim,
+                KV_TOKENS,
+                KV_TOKENS * kv_dim,
+                1.0 / (self.head_dim as f32).sqrt(),
+            )?;
+            t_attn += __tt_attn.elapsed().as_secs_f64();
 
             t_attn += tk.elapsed().as_secs_f64();
             if layer == 0 && std::env::var_os("NVE_CAPTURE").is_some() {

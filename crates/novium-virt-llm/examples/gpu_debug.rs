@@ -32,6 +32,16 @@ fn main() -> Result<()> {
         println!("GEN_TOKENS {:?}", toks);
         return Ok(());
     }
+    if std::env::var_os("NVE_WARMUP").is_some() {
+        let n: usize = std::env::var("NVE_WARMUP_N")
+            .ok()
+            .map(|v| v.parse())
+            .transpose()?
+            .unwrap_or(32);
+        for i in 0..n {
+            let _ = gpu.forward(0, i % 1024)?;
+        }
+    }
     let logits = gpu.prefill(&tokens, 0)?;
     println!("PREFILL top5:");
     {
