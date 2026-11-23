@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 
 pub mod gemm_deep;
 pub mod parallel;
+pub mod simd;
 pub mod sparse;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -362,21 +363,151 @@ pub fn gemm_scalar(a: &[u8], b: &[u8], c: &mut [f32], params: &GemmParams) {
     }
 }
 
-/// SIMD f32 dot product used by attention and same-network fast paths.
+/// Exact integer dot product of two i16 vectors into i32. Integer addition is
+/// associative, so the result is bit-identical regardless of reduction order —
+/// the foundation for batch-invariant matvecs (no single-thread fallback).
 #[inline]
-pub fn dot_f32(x: &[f32], y: &[f32]) -> f32 {
+pub fn dot_i16(x: &[i16], y: &[i16]) -> i32 {
     debug_assert_eq!(x.len(), y.len());
     #[cfg(target_arch = "x86_64")]
     {
-        if is_x86_feature_detected!("avx2") && x.len() >= 8 {
-            return unsafe { dot_f32_avx2(x, y) };
+        // AVX-512 VNNI: dpwssd accumulates 32 signed i16 pairs per instruction
+        // into 16 i32 lanes — 2× the width of the AVX2 madd path.
+        if is_x86_feature_detected!("avx512f")
+            && is_x86_feature_detected!("avx512vnni")
+            && x.len() >= 32
+        {
+            return unsafe { dot_i16_avx512(x, y) };
+        }
+        if is_x86_feature_detected!("avx2") && x.len() >= 16 {
+            return unsafe { dot_i16_avx2(x, y) };
         }
     }
-    let mut acc = 0.0f32;
-    for i in 0..x.len() {
-        acc += x[i] * y[i];
+    x.iter().zip(y).map(|(&a, &b)| a as i32 * b as i32).sum()
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512vnni")]
+unsafe fn dot_i16_avx512(x: &[i16], y: &[i16]) -> i32 {
+    use std::arch::x86_64::*;
+    let n = x.len().min(y.len());
+    let mut acc = _mm512_setzero_si512();
+    let mut i = 0usize;
+    while i + 32 <= n {
+        let vx = _mm512_loadu_si512(x.as_ptr().add(i) as *const __m512i);
+        let vy = _mm512_loadu_si512(y.as_ptr().add(i) as *const __m512i);
+        acc = _mm512_dpwssd_epi32(acc, vx, vy);
+        i += 32;
     }
-    acc
+    let mut buf = [0i32; 16];
+    _mm512_storeu_si512(buf.as_mut_ptr() as *mut __m512i, acc);
+    let mut total: i32 = buf.iter().sum();
+    while i < n {
+        total += x[i] as i32 * y[i] as i32;
+        i += 1;
+    }
+    total
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn dot_i16_avx2(x: &[i16], y: &[i16]) -> i32 {
+    use std::arch::x86_64::*;
+    let n = x.len().min(y.len());
+    let mut acc = _mm256_setzero_si256();
+    let mut i = 0usize;
+    while i + 16 <= n {
+        let vx = _mm256_loadu_si256(x.as_ptr().add(i) as *const __m256i);
+        let vy = _mm256_loadu_si256(y.as_ptr().add(i) as *const __m256i);
+        // 16-bit pairs -> four 32-bit products, accumulated exactly.
+        acc = _mm256_add_epi32(acc, _mm256_madd_epi16(vx, vy));
+        i += 16;
+    }
+    let mut buf = [0i32; 8];
+    _mm256_storeu_si256(buf.as_mut_ptr() as *mut __m256i, acc);
+    let mut total: i32 = buf.iter().sum();
+    while i < n {
+        total += x[i] as i32 * y[i] as i32;
+        i += 1;
+    }
+    total
+}
+
+/// Quantize f32 activations to signed i16 with a fixed scale (saturating).
+/// `scale` maps integer back to f32: `value ≈ quantized as f32 * scale`.
+pub fn quantize_i16(values: &[f32], scale: f32) -> Vec<i16> {
+    if !scale.is_finite() || scale <= 0.0 {
+        return vec![0; values.len()];
+    }
+    values
+        .iter()
+        .map(|&v| (v / scale).round().clamp(i16::MIN as f32, i16::MAX as f32) as i16)
+        .collect()
+}
+
+/// Exact integer matvec: each output row is an associative i16×i16→i32 dot.
+/// Because integer addition is associative, row-sharding across threads yields
+/// bit-identical results — the basis for fast batch-invariant inference.
+pub fn matvec_i16(x: &[i16], w: &[i16], in_dim: usize, out_dim: usize) -> Vec<i32> {
+    let mut out = Vec::with_capacity(out_dim);
+    for i in 0..out_dim {
+        let start = i * in_dim;
+        let end = start + in_dim;
+        if end > w.len() {
+            out.resize(out_dim, 0);
+            return out;
+        }
+        out.push(dot_i16(x, &w[start..end]));
+    }
+    out
+}
+
+/// Row-sharded exact integer matvec using the async priority scheduler.
+pub fn matvec_i16_parallel(
+    x: &[i16],
+    w: &[i16],
+    in_dim: usize,
+    out_dim: usize,
+    threads: usize,
+    priority: i32,
+) -> Vec<i32> {
+    if threads <= 1 || out_dim < 64 {
+        return matvec_i16(x, w, in_dim, out_dim);
+    }
+    let mut out = vec![0i32; out_dim];
+    let chunk = (out_dim + threads - 1) / threads;
+    let out_ptr = out.as_mut_ptr();
+    let w_ptr = w.as_ptr();
+    let x_ptr = x.as_ptr();
+    let mut jobs = Vec::with_capacity(threads);
+    for t in 0..threads {
+        let start = t * chunk;
+        let end = (start + chunk).min(out_dim);
+        if start >= end {
+            break;
+        }
+        let rows = end - start;
+        let out_p = crate::parallel::SendPtr::new(unsafe { out_ptr.add(start) });
+        let w_p = crate::parallel::SendConstPtr::new(unsafe { w_ptr.add(start * in_dim) });
+        let x_p = crate::parallel::SendConstPtr::new(x_ptr);
+        jobs.push(move || {
+            let dst = unsafe { std::slice::from_raw_parts_mut(out_p.get(), rows) };
+            let src = unsafe { std::slice::from_raw_parts(w_p.get(), rows * in_dim) };
+            let xv = unsafe { std::slice::from_raw_parts(x_p.get(), in_dim) };
+            let values = matvec_i16(xv, src, in_dim, rows);
+            dst.copy_from_slice(&values);
+        });
+    }
+    crate::parallel::parallel_run(threads, priority, jobs);
+    out
+}
+
+/// SIMD f32 dot product used by attention and same-network fast paths.
+#[inline]
+pub fn dot_f32(x: &[f32], y: &[f32]) -> f32 {
+    // Runtime-dispatched across scalar/SSE2/SSE4.1/AVX/AVX2/FMA3 by the native
+    // SIMD layer. Falls back safely on non-x86 targets.
+    simd::dispatch::dot_f32(x, y)
 }
 
 /// Dequantize one ternary weight (`-1`, `0` or `+1`) as `scale * value`.
@@ -1830,6 +1961,122 @@ pub fn paged_attention_decode(
     out
 }
 
+/// Paged-attention decode that also returns per-token attention mass.
+///
+/// `scores[t]` is the mean (across heads) softmax probability assigned to
+/// gathered token `t` (`0..=pos`). This is the signal used by NVE's
+/// attention-guided KV filter: tokens with persistently high mass are pinned,
+/// low-mass tokens are candidates for compaction. The output is identical to
+/// [`paged_attention_decode`] (two-pass softmax instead of online softmax).
+pub fn paged_attention_decode_with_scores(
+    q: &[f32],
+    k_blocks: &[f32],
+    v_blocks: &[f32],
+    block_table: &[usize],
+    tokens_per_block: usize,
+    kv_dim: usize,
+    head_dim: usize,
+    num_heads: usize,
+    num_kv_heads: usize,
+    pos: usize,
+    scale: f32,
+) -> (Vec<f32>, Vec<f32>) {
+    let n = pos.saturating_add(1);
+    let empty = (Vec::new(), vec![0.0f32; n]);
+    if tokens_per_block == 0
+        || head_dim == 0
+        || kv_dim == 0
+        || num_heads == 0
+        || num_kv_heads == 0
+        || kv_dim < num_kv_heads * head_dim
+        || q.len() < num_heads * head_dim
+    {
+        return empty;
+    }
+
+    let mut out = vec![0.0f32; num_heads * head_dim];
+    let mut mass = vec![0.0f32; n];
+    let h_off_step = head_dim;
+
+    for h in 0..num_heads {
+        let q_row = &q[h * head_dim..(h + 1) * head_dim];
+        let kv_head = kv_head_for_query(h, num_heads, num_kv_heads);
+        let h_off = kv_head * h_off_step;
+
+        // One pass to gather scores and K/V base offsets.
+        let mut raw = Vec::with_capacity(n);
+        let mut bases: Vec<Option<usize>> = Vec::with_capacity(n);
+        for t in 0..n {
+            let block_idx = t / tokens_per_block;
+            let phys = match block_table.get(block_idx) {
+                Some(p) => *p,
+                None => {
+                    raw.push(f32::NEG_INFINITY);
+                    bases.push(None);
+                    continue;
+                }
+            };
+            let tok = t - block_idx * tokens_per_block;
+            let kbase = match phys
+                .checked_mul(tokens_per_block)
+                .and_then(|v| v.checked_add(tok))
+                .and_then(|v| v.checked_mul(kv_dim))
+                .and_then(|v| v.checked_add(h_off))
+            {
+                Some(b) => b,
+                None => {
+                    raw.push(f32::NEG_INFINITY);
+                    bases.push(None);
+                    continue;
+                }
+            };
+            if kbase
+                .checked_add(head_dim)
+                .map_or(true, |e| e > k_blocks.len() || e > v_blocks.len())
+            {
+                raw.push(f32::NEG_INFINITY);
+                bases.push(None);
+                continue;
+            }
+            let score = dot_f32(q_row, &k_blocks[kbase..kbase + head_dim]) * scale;
+            raw.push(if score.is_finite() {
+                score
+            } else {
+                f32::NEG_INFINITY
+            });
+            bases.push(Some(kbase));
+        }
+
+        let max = raw.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        if !max.is_finite() {
+            continue;
+        }
+        let exps: Vec<f32> = raw
+            .iter()
+            .map(|&s| if s.is_finite() { (s - max).exp() } else { 0.0 })
+            .collect();
+        let sum: f32 = exps.iter().sum();
+        if sum <= 0.0 {
+            continue;
+        }
+        for (t, (&e, base)) in exps.iter().zip(&bases).enumerate() {
+            let p = e / sum;
+            mass[t] += p;
+            if let Some(vbase) = base {
+                let v = &v_blocks[*vbase..*vbase + head_dim];
+                let o = &mut out[h * head_dim..(h + 1) * head_dim];
+                for d in 0..head_dim {
+                    o[d] += p * v[d];
+                }
+            }
+        }
+    }
+    for m in mass.iter_mut() {
+        *m /= num_heads as f32;
+    }
+    (out, mass)
+}
+
 /// Paged-attention prefill (multiple query tokens, causal).
 ///
 /// `q` is `[q_len, num_heads, head_dim]` and the result has the same shape.
@@ -1909,6 +2156,27 @@ pub fn paged_attention_prefill(
 #[cfg(test)]
 mod paged_attention_tests {
     use super::*;
+
+    #[test]
+    fn attention_with_scores_matches_decode_and_sums_to_one() {
+        let tpb = 4usize;
+        let kv_dim = 8usize;
+        let head_dim = 8usize;
+        let n_blocks = 3usize;
+        let k = pseudo(tpb * kv_dim * n_blocks, 7);
+        let v = pseudo(tpb * kv_dim * n_blocks, 11);
+        let q = pseudo(head_dim, 13);
+        let table = vec![0usize, 1, 2];
+        let a = paged_attention_decode(&q, &k, &v, &table, tpb, kv_dim, head_dim, 1, 1, 9, 1.0);
+        let (b, scores) = paged_attention_decode_with_scores(
+            &q, &k, &v, &table, tpb, kv_dim, head_dim, 1, 1, 9, 1.0,
+        );
+        assert_close(&a, &b, 1e-4);
+        assert_eq!(scores.len(), 10);
+        let sum: f32 = scores.iter().sum();
+        assert!((sum - 1.0).abs() < 1e-4, "mass sum = {sum}");
+        assert!(scores.iter().all(|&s| s >= 0.0 && s <= 1.0));
+    }
 
     fn pseudo(n: usize, seed: u32) -> Vec<f32> {
         let mut s = seed;

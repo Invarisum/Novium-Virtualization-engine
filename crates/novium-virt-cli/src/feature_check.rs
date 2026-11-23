@@ -14,6 +14,16 @@ use crate::load_engine;
 
 type CheckFn = Box<dyn Fn() -> Result<String> + 'static>;
 
+/// Token id with the highest logit, or 0 for an empty logit vector.
+fn argmax_id(logits: &[f32]) -> u32 {
+    logits
+        .iter()
+        .enumerate()
+        .max_by(|a, b| a.1.total_cmp(b.1))
+        .map(|(i, _)| i as u32)
+        .unwrap_or(0)
+}
+
 fn cos(a: &[f32], b: &[f32]) -> f64 {
     let dot: f64 = a
         .iter()
@@ -410,20 +420,10 @@ pub fn run(model: &str, prompt: &str, filter: &str) -> Result<()> {
             let ids = seq.tokenizer.encode(&prompt);
             let h = seq.prefill(&ids)?;
             let l = seq.logits(&h);
-            let t0 = l
-                .iter()
-                .enumerate()
-                .max_by(|a, b| a.1.total_cmp(b.1))
-                .unwrap()
-                .0 as u32;
+            let t0 = argmax_id(&l);
             let h1 = seq.forward_transformer(t0, ids.len(), seq.req_id)?;
             let l1 = seq.logits(&h1);
-            let t1 = l1
-                .iter()
-                .enumerate()
-                .max_by(|a, b| a.1.total_cmp(b.1))
-                .unwrap()
-                .0 as u32;
+            let t1 = argmax_id(&l1);
 
             let mut bat = load_engine(&model, false, 2048, None)?;
             bat.params.temperature = 0.0;
@@ -434,6 +434,9 @@ pub fn run(model: &str, prompt: &str, filter: &str) -> Result<()> {
                 pos: ids.len(),
                 history: ids.clone(),
                 params: bat.params.clone(),
+                guided: None,
+                hidden_out: None,
+                hidden_index: 0,
             }];
             let out = bat.decode_batch(&mut items)?;
             assert_eq!(
@@ -571,8 +574,16 @@ pub fn run(model: &str, prompt: &str, filter: &str) -> Result<()> {
             let mut fabric = ContextFabric::new(65536, 64).with_blocks_per_layer(8);
             let root = fabric.create("prefix", 4, 0x1234)?;
             let forked = fabric.fork("prefix", "branch")?;
-            assert_eq!(fabric.get("prefix").unwrap().id, root);
-            assert_eq!(fabric.get("branch").unwrap().id, forked);
+            let prefix_id = fabric
+                .get("prefix")
+                .ok_or_else(|| anyhow!("missing prefix"))?
+                .id;
+            let branch_id = fabric
+                .get("branch")
+                .ok_or_else(|| anyhow!("missing branch"))?
+                .id;
+            assert_eq!(prefix_id, root);
+            assert_eq!(branch_id, forked);
             assert_ne!(forked, root, "fork must be a distinct context id");
             let stats = fabric.stats();
             assert!(stats.contexts >= 2);
@@ -702,6 +713,164 @@ pub fn run(model: &str, prompt: &str, filter: &str) -> Result<()> {
     });
 
     // ---- local-network (loopback) paths -----------------------------------
+    add!("http_guided_response_format", {
+        let model = model.clone();
+        move || {
+            use novium_virt_llm::engine::batch::RequestOptions;
+            use novium_virt_serve::{guided_from_response_format, GenParams, GuidedSpec};
+
+            // Parse OpenAI-style response_format into a GuidedSpec.
+            let j: serde_json::Value = serde_json::from_str(
+                r#"{"type":"json_schema","json_schema":{"schema":{"type":"object","properties":{"name":{"type":"string"}},"required":["name"]}}}"#,
+            )?;
+            assert!(matches!(
+                guided_from_response_format(&j),
+                Some(GuidedSpec::Json(_))
+            ));
+            let r: serde_json::Value =
+                serde_json::from_str(r#"{"type":"regex","pattern":"[0-9]{3}"}"#)?;
+            assert!(matches!(
+                guided_from_response_format(&r),
+                Some(GuidedSpec::Regex(_))
+            ));
+
+            // GenParams carries the guided spec through into a batch request.
+            let gp = GenParams {
+                temperature: Some(0.0),
+                max_tokens: Some(8),
+                guided: guided_from_response_format(&j),
+                ..GenParams::default()
+            };
+            assert!(gp.guided.is_some());
+
+            // The batch engine applies per-request state: JSON output starts '{'.
+            let mut e = load_engine(&model, false, 2048, None)?;
+            e.params.temperature = 0.0;
+            let ids = e.tokenizer.encode("Return a record");
+            let batch =
+                novium_virt_llm::BatchEngine::new(e, novium_virt_llm::BatchConfig::default());
+            let (_id, mut rx) = batch.submit_with_options(
+                ids,
+                SamplingParams::deterministic(5),
+                RequestOptions {
+                    max_tokens: 12,
+                    guided: gp.guided.clone(),
+                    ..RequestOptions::default()
+                },
+            );
+            let mut text = String::new();
+            for _ in 0..500 {
+                batch.tick()?;
+                while let Ok(ev) = rx.try_recv() {
+                    text.push_str(&ev.text);
+                    if ev.finish {
+                        break;
+                    }
+                }
+                if !text.is_empty() && text.trim_start().starts_with('{') {
+                    break;
+                }
+            }
+            assert!(
+                text.trim_start().starts_with('{'),
+                "HTTP-guided batch output must start with '{{', got {text:?}"
+            );
+            Ok(format!(
+                "guided spec parsed + applied, out={:?}",
+                &text[..text.len().min(40)]
+            ))
+        }
+    });
+
+    add!("extended_samplers", {
+        move || {
+            use novium_virt_llm::sampling::sample;
+            use std::cell::Cell;
+            let logits = [0.0f32, 1.0, 5.0, 4.9];
+            let mut rng = rand::rngs::StdRng::seed_from_u64(7);
+            use rand::SeedableRng;
+
+            let base = SamplingParams {
+                temperature: 1.0,
+                top_k: 0,
+                top_p: 1.0,
+                ..SamplingParams::default()
+            };
+            let plain = sample(&logits, &base, &mut rng, &[]);
+
+            // DRY suppresses a repeated token.
+            let mut dry = base.clone();
+            dry.dry_multiplier = 20.0;
+            dry.dry_penalty_last_n = 256;
+            let dry_out = sample(&logits, &dry, &mut rng, &[2, 2, 2, 2, 2, 2]);
+            assert_ne!(dry_out, 2, "DRY should suppress the repeated token");
+
+            // XTC excludes high-probability choices.
+            let xtc = SamplingParams {
+                xtc_probability: 1.0,
+                xtc_threshold: 0.01,
+                ..base.clone()
+            };
+            let xtc_out = sample(&logits, &xtc, &mut rng, &[]);
+            assert!(xtc_out < 2, "XTC should exclude top choices, got {xtc_out}");
+
+            // Mirostat keeps state across draws.
+            let ms = SamplingParams {
+                mirostat: 2,
+                mirostat_tau: 4.0,
+                mirostat_eta: 0.1,
+                mirostat_mu: Cell::new(0.0),
+                ..base.clone()
+            };
+            for _ in 0..3 {
+                sample(&logits, &ms, &mut rng, &[]);
+            }
+            assert!(ms.mirostat_mu.get() > 0.0, "mirostat mu should update");
+
+            // Top-A and dynamic temperature run without panics and stay in range.
+            let ext = SamplingParams {
+                top_a: 0.5,
+                dynatemp_min: 0.5,
+                dynatemp_max: 1.5,
+                ..base
+            };
+            for _ in 0..4 {
+                let t = sample(&logits, &ext, &mut rng, &[]);
+                assert!(t < 4);
+            }
+            Ok(format!(
+                "DRY={dry_out}, XTC={xtc_out}, plain={plain}, mu={:.2}",
+                ms.mirostat_mu.get()
+            ))
+        }
+    });
+
+    add!("jump_forward_and_ebnf", {
+        move || {
+            use novium_virt_llm::sampling::guided::{GuidedMode, GuidedState};
+
+            // EBNF grammar compiles and constrains tokens.
+            let mut state = GuidedState::new(&GuidedMode::Ebnf(r#"word = "h" "i";"#.to_string()))?;
+            let vocab: Vec<String> = "h i x".split(' ').map(|s| s.to_string()).collect();
+            let forced = state.forced_tokens(&vocab, 4);
+            assert_eq!(
+                forced,
+                vec![0, 1],
+                "jump-forward should emit forced 'h','i'"
+            );
+            // Advancing the real state through the same span reaches completion.
+            state.advance("h");
+            state.advance("i");
+            assert!(state.is_complete(), "grammar should complete after 'h','i'");
+
+            // When multiple tokens are allowed, jump-forward emits nothing.
+            let state2 = GuidedState::new(&GuidedMode::Ebnf(r#"choice = "a" | "b";"#.to_string()))?;
+            let vocab2: Vec<String> = "a b x".split(' ').map(|s| s.to_string()).collect();
+            assert!(state2.forced_tokens(&vocab2, 4).is_empty());
+            Ok(format!("jump-forward emitted {:?}", forced))
+        }
+    });
+
     add!("async_priority_lanes", {
         let model = model.clone();
         move || {
@@ -729,7 +898,9 @@ pub fn run(model: &str, prompt: &str, filter: &str) -> Result<()> {
                 let rel = release.clone();
                 blockers.push(move || {
                     st.fetch_add(1, Ordering::SeqCst);
-                    let _ = rel.lock().unwrap().recv();
+                    if let Ok(guard) = rel.lock() {
+                        let _ = guard.recv();
+                    }
                 });
             }
             let bb = submit(1, blockers);
@@ -739,25 +910,36 @@ pub fn run(model: &str, prompt: &str, filter: &str) -> Result<()> {
             let mut normal = Vec::new();
             for i in 0..6 {
                 let o = order.clone();
-                normal.push(move || o.lock().unwrap().push(format!("n{i}")));
+                normal.push(move || {
+                    if let Ok(mut guard) = o.lock() {
+                        guard.push(format!("n{i}"));
+                    }
+                });
             }
             let nb = submit(0, normal);
             let mut urgent = Vec::new();
             for i in 0..6 {
                 let o = order.clone();
-                urgent.push(move || o.lock().unwrap().push(format!("u{i}")));
+                urgent.push(move || {
+                    if let Ok(mut guard) = o.lock() {
+                        guard.push(format!("u{i}"));
+                    }
+                });
             }
             let ub = submit(1, urgent);
             for _ in 0..3 {
-                release_tx.send(()).unwrap();
+                let _ = release_tx.send(());
             }
             bb.wait();
             ub.wait();
             nb.wait();
-            let seq = order.lock().unwrap().clone();
+            let seq = order.lock().map(|g| g.clone()).unwrap_or_default();
             assert_eq!(seq.len(), 12);
-            let first_urgent = seq.iter().position(|x| x.starts_with('u')).unwrap();
-            let last_normal = seq.iter().rposition(|x| x.starts_with('n')).unwrap();
+            let first_urgent = seq
+                .iter()
+                .position(|x| x.starts_with('u'))
+                .unwrap_or(usize::MAX);
+            let last_normal = seq.iter().rposition(|x| x.starts_with('n')).unwrap_or(0);
             assert!(
                 first_urgent < last_normal,
                 "urgent jobs should pre-empt normal: {seq:?}"
@@ -790,7 +972,10 @@ pub fn run(model: &str, prompt: &str, filter: &str) -> Result<()> {
 
             let mut fabric = ContextFabric::new(32, 8).with_blocks_per_layer(2);
             fabric.create("src", 1, 0xabcd)?;
-            let req = fabric.get("src").unwrap().owner_req_id;
+            let req = fabric
+                .get("src")
+                .ok_or_else(|| anyhow!("missing src"))?
+                .owner_req_id;
             fabric
                 .store_mut()
                 .get_block_mut(req, 0, 0)

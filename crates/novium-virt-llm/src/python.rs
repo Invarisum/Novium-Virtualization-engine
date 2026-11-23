@@ -32,7 +32,7 @@ impl PyInferenceEngine {
         let tokenizer = TokenizerSpec::from_metadata(model.metadata())
             .ok()
             .and_then(|spec| Tokenizer::from_spec(&spec).ok())
-            .unwrap_or_else(|_| Tokenizer::new(vocab, scores, bos_token, eos_token));
+            .unwrap_or_else(|| Tokenizer::new(vocab, scores, bos_token, eos_token));
         let engine = InferenceEngine::new(model, tokenizer, kv_blocks, kv_block_size);
         Ok(Self {
             inner: Mutex::new(engine),

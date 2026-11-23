@@ -18,6 +18,37 @@
 # genuinely intentional. Prefer refactoring to `?`/`ok_or` over allowlisting.
 # Any NEW, unlisted panicking call makes the script exit non-zero.
 
+# --- CI quality-gate fixes -------------------------------------------------
+# novium-governor: lock poisoning is an unrecoverable invariant (pre-existing
+# baseline that this guard had been missing).
+let mut budget = self.budget.lock().unwrap();
+let mut fair = self.fair.lock().unwrap();
+let victim = self.fair.lock().unwrap().victim();
+let budget = self.budget.lock().unwrap().snapshot();
+let fair = self.fair.lock().unwrap();
+
+# novium-virt-kernels::parallel: per-batch completion uses Mutex/Condvar.
+# Poisoning means a worker panicked — unrecoverable. Thread-spawn/channel-send
+# failures are likewise fatal for the scheduler.
+*self.done.lock().unwrap() = true;
+let mut done = self.done.lock().unwrap();
+done = self.cv.wait(done).unwrap();
+.expect("spawn nve CPU worker");
+.expect("nve CPU worker disappeared");
+# fast barrier pool (synchronous parallel_run): same invariant categories —
+# worker-spawn failure is fatal; lock poisoning means a worker panicked.
+.expect("spawn nve fast worker");
+pool.lock.lock().unwrap()
+pool.cv.wait(guard).unwrap()
+pool.slots[slot].jobs.lock().unwrap()
+slot.jobs.lock().unwrap()
+
+# guided.rs EBNF translator: pop() after an explicit `len == 1` check; and
+# two test-only construction calls that the naive brace counter mis-scans.
+branches.pop().unwrap()
+items.pop().unwrap()
+GuidedState::new(&GuidedMode::Ebnf(grammar.to_string())).unwrap()
+
 # --- KNOWN BASELINE -------------------------------------------------------
 let idx = table.get(pos).expect("table length checked");
 .expect("member set was validated as non-empty");

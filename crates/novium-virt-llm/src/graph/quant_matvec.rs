@@ -160,8 +160,147 @@ fn scalar_matvec(
     out
 }
 
+/// Precomputed f16→f32 table: one indexed load replaces a branchy conversion
+/// in the hot dequant loop (256 KB, built once).
+static F16_TABLE: std::sync::LazyLock<Vec<f32>> = std::sync::LazyLock::new(|| {
+    (0..=u16::MAX)
+        .map(crate::model::quant::f16_to_f32)
+        .collect()
+});
+#[inline]
+fn f16_scale_table() -> &'static [f32] {
+    &F16_TABLE
+}
+
+/// Fused AVX2 IQ4_NL dequant-dot: 18 packed bytes -> 32 f32 values multiplied
+/// and accumulated in one pass, with no intermediate f32 row buffer.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
+unsafe fn iq4_nl_fused_dot(x: &[f32], packed: &[u8], n: usize) -> f32 {
+    use std::arch::x86_64::*;
+    // Constant LUT (compiler emits a static load, no per-row rebuild).
+    let lut = _mm256_setr_epi8(
+        -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113, -127, -104, -83,
+        -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113,
+    );
+    let mask0f = _mm_set1_epi8(0x0f);
+    let mut acc = _mm256_setzero_ps();
+    let mut p = 0usize;
+    let mut j = 0usize;
+    while j + 32 <= n && p + 18 <= packed.len() {
+        let scale = f16_scale_table()[u16::from_le_bytes([packed[p], packed[p + 1]]) as usize];
+        let nib = _mm_loadu_si128(packed.as_ptr().add(p + 2) as *const __m128i);
+        let lo = _mm_and_si128(nib, mask0f);
+        let hi = _mm_and_si128(_mm_srli_epi16(nib, 4), mask0f);
+        let idx = _mm256_set_m128i(hi, lo);
+        let vals = _mm256_shuffle_epi8(lut, idx);
+        let lo128 = _mm256_castsi256_si128(vals);
+        let hi128 = _mm256_extracti128_si256(vals, 1);
+        // cvtepi8_epi32 converts only the low 8 bytes of each 128-bit lane;
+        // 32 values need four conversions (8 bytes each).
+        let qv = [
+            _mm256_cvtepi8_epi32(lo128),
+            _mm256_cvtepi8_epi32(_mm_srli_si128(lo128, 8)),
+            _mm256_cvtepi8_epi32(hi128),
+            _mm256_cvtepi8_epi32(_mm_srli_si128(hi128, 8)),
+        ];
+        let s = _mm256_set1_ps(scale);
+        for k in 0..4 {
+            let f = _mm256_cvtepi32_ps(qv[k]);
+            acc = _mm256_fmadd_ps(
+                _mm256_mul_ps(f, s),
+                _mm256_loadu_ps(x.as_ptr().add(j + k * 8)),
+                acc,
+            );
+        }
+        p += 18;
+        j += 32;
+    }
+    let mut buf = [0.0f32; 8];
+    _mm256_storeu_ps(buf.as_mut_ptr(), acc);
+    let mut total =
+        ((buf[0] + buf[1]) + (buf[2] + buf[3])) + ((buf[4] + buf[5]) + (buf[6] + buf[7]));
+    // scalar tail (should not trigger for the aligned dims used by GGUF)
+    const KV_TAIL: [i8; 16] = [
+        -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113,
+    ];
+    while j < n {
+        let scale = f16_scale_table()[u16::from_le_bytes([packed[p], packed[p + 1]]) as usize];
+        total += x[j]
+            * scale
+            * KV_TAIL[(packed[p + 2 + (j % 32) / 2] >> (4 * ((j % 32) % 2))) as usize & 0x0f]
+                as f32;
+        j += 1;
+        if j % 32 == 0 {
+            p += 18;
+        }
+    }
+    total
+}
+
+/// IQ4_NL matvec with integer `vpmaddwd`: quantize activations to i16 once
+/// per call (≈1/32767 precision), then each 32-value block needs only two
+/// shuffles + two cvtepi8_epi16 + two madd_epi16 — no f32 conversions.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn iq4_nl_madd_matvec(
+    input: &[f32],
+    packed: &[u8],
+    in_dim: usize,
+    out_dim: usize,
+) -> Vec<f32> {
+    use std::arch::x86_64::*;
+    let amax = input.iter().fold(0.0f32, |a, &v| a.max(v.abs()));
+    let xscale = if amax > 0.0 { 32767.0 / amax } else { 1.0 };
+    let inv_xscale = 1.0 / xscale;
+    let mut xi = vec![0i16; in_dim];
+    for i in 0..in_dim {
+        xi[i] = (input[i] * xscale).round().clamp(-32767.0, 32767.0) as i16;
+    }
+
+    let lut = _mm256_setr_epi8(
+        -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113, -127, -104, -83,
+        -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113,
+    );
+    let mask0f = _mm_set1_epi8(0x0f);
+    let row_bytes = in_dim / 32 * 18;
+    let mut out = vec![0.0f32; out_dim];
+    for r in 0..out_dim {
+        let rowp = packed.as_ptr().add(r * row_bytes);
+        // SIMD f32 accumulator: fold block scale into each 32-value group,
+        // one horizontal sum per row instead of one per block.
+        let mut vacc = _mm256_setzero_ps();
+        let mut q = 0usize;
+        let mut bp = 0usize;
+        while q + 32 <= in_dim {
+            let scale =
+                f16_scale_table()[u16::from_le_bytes([*rowp.add(bp), *rowp.add(bp + 1)]) as usize];
+            let nib = _mm_loadu_si128(rowp.add(bp + 2) as *const __m128i);
+            let lo = _mm_and_si128(nib, mask0f);
+            let hi = _mm_and_si128(_mm_srli_epi16(nib, 4), mask0f);
+            let idx = _mm256_set_m128i(hi, lo);
+            let vals = _mm256_shuffle_epi8(lut, idx);
+            let klo = _mm256_cvtepi8_epi16(_mm256_castsi256_si128(vals));
+            let khi = _mm256_cvtepi8_epi16(_mm256_extracti128_si256(vals, 1));
+            let xlo = _mm256_loadu_si256(xi.as_ptr().add(q) as *const __m256i);
+            let xhi = _mm256_loadu_si256(xi.as_ptr().add(q + 16) as *const __m256i);
+            let p1 = _mm256_cvtepi32_ps(_mm256_madd_epi16(klo, xlo));
+            let p2 = _mm256_cvtepi32_ps(_mm256_madd_epi16(khi, xhi));
+            let sv = _mm256_set1_ps(scale);
+            vacc = _mm256_add_ps(
+                vacc,
+                _mm256_add_ps(_mm256_mul_ps(p1, sv), _mm256_mul_ps(p2, sv)),
+            );
+            q += 32;
+            bp += 18;
+        }
+        let mut b = [0.0f32; 8];
+        _mm256_storeu_ps(b.as_mut_ptr(), vacc);
+        out[r] = b.iter().sum::<f32>() * inv_xscale;
+    }
+    out
+}
+
 unsafe fn avx_matvec(
     input: &[f32],
     packed: &[u8],
@@ -174,6 +313,28 @@ unsafe fn avx_matvec(
     let mut out = vec![0.0f32; out_dim];
     let mut row = vec![0.0f32; in_dim];
     let x = &input[..in_dim];
+    // IQ4_NL: integer vpmaddwd path quantizes activations once per call.
+    if typ == GgufTensorType::IQ4Nl && in_dim % 32 == 0 {
+        return iq4_nl_madd_matvec(input, packed, in_dim, out_dim);
+    }
+    // F16: many GGUF models store the output head in f16 even when the body is
+    // quantized. Use the F16C-native dot (vptest + vfmadd) instead of the
+    // per-element dequant_block path (~155M calls for a 151936-row head).
+    if typ == GgufTensorType::F16 {
+        let row_bytes = in_dim * 2;
+        let mut f16row = vec![0u16; in_dim];
+        for i in 0..out_dim {
+            let start = i * row_bytes;
+            if start + row_bytes > packed.len() {
+                break;
+            }
+            for c in 0..in_dim {
+                f16row[c] = u16::from_le_bytes([packed[start + c * 2], packed[start + c * 2 + 1]]);
+            }
+            out[i] = novium_virt_kernels::simd::dot_f16_native(x, &f16row);
+        }
+        return out;
+    }
     for i in 0..out_dim {
         match typ {
             GgufTensorType::F32 => {
@@ -706,6 +867,38 @@ mod tests {
     fn test_q8_0_matches_reference() {
         let (i, o) = (64, 8);
         check(GgufTensorType::Q8_0, &packed_q8_0(i * o / 32), i, o);
+    }
+
+    /// Build valid IQ4_NL blocks: f16 scale (0.25) + 16 nibble bytes/32 values.
+    fn packed_iq4_nl(blocks: usize) -> Vec<u8> {
+        let mut v = Vec::with_capacity(blocks * 18);
+        let mut rng = Lcg(0xdead_beef_1234_5678);
+        for _ in 0..blocks {
+            v.extend_from_slice(&crate::model::quant::f32_to_f16(0.25).to_le_bytes());
+            for _ in 0..16 {
+                v.push(rng.next());
+            }
+        }
+        v
+    }
+
+    #[test]
+    fn test_iq4_nl_fused_matches_reference() {
+        // 1024 in_dim (multiple of 32) exercises all four 8-byte conversions
+        // per 32-value block — the bug that previously dropped half the values.
+        // The madd path quantizes activations to i16 (~1/32767 precision), so
+        // use a 5e-4 tolerance instead of the default 1e-4.
+        let (i, o) = (1024, 16);
+        let packed = packed_iq4_nl(i * o / 32);
+        let input: Vec<f32> = (0..i).map(|k| ((k % 19) as f32 - 9.0) * 0.1).collect();
+        let got = quantized_matvec(&input, &packed, GgufTensorType::IQ4Nl, i, o);
+        let exp = reference(&input, &packed, GgufTensorType::IQ4Nl, i, o);
+        for (a, e) in got.iter().zip(&exp) {
+            assert!(
+                (a - e).abs() <= 5e-4 * (1.0 + e.abs()),
+                "got {a}, expected {e}"
+            );
+        }
     }
 
     #[test]

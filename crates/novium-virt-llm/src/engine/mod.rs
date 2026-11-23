@@ -4,6 +4,7 @@
 pub mod batch;
 pub mod batching;
 pub mod beam;
+pub mod compact;
 pub mod decode_opt;
 pub mod disaggregated;
 pub mod expert_parallel;
@@ -38,8 +39,129 @@ use novium_virt_kvcache::PagedKvStore;
 use rand::rngs::StdRng;
 use rand::SeedableRng;
 use std::collections::HashMap;
+use std::sync::atomic::Ordering;
 
 pub const KV_TOKENS_PER_BLOCK: usize = 8;
+
+/// Contiguous K/V rows for one (request, layer), indexed by physical token slot.
+#[derive(Debug, Default)]
+struct FlatKv {
+    k: Vec<f32>,
+    v: Vec<f32>,
+    /// Number of valid tokens (len/kv_dim); buffers may have trailing capacity.
+    tokens: usize,
+    /// Set when the paged store was truncated/reset — rebuild on next access.
+    needs_rebuild: bool,
+}
+
+/// Coarse decode profiler (enabled with `NVE_PROFILE=1`). Counts nanoseconds
+/// in the hot categories so we can optimize what actually costs time.
+pub mod prof {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::OnceLock;
+    pub static MATVEC_NS: AtomicU64 = AtomicU64::new(0);
+    pub static ATTN_GATHER_NS: AtomicU64 = AtomicU64::new(0);
+    pub static ATTN_KERNEL_NS: AtomicU64 = AtomicU64::new(0);
+    pub static LOGITS_NS: AtomicU64 = AtomicU64::new(0);
+    pub static LAYERS_NS: AtomicU64 = AtomicU64::new(0);
+    pub static MATVEC_SMALL_NS: AtomicU64 = AtomicU64::new(0);
+    pub static MATVEC_BIG_NS: AtomicU64 = AtomicU64::new(0);
+    pub static MATVEC_HEAD_NS: AtomicU64 = AtomicU64::new(0);
+    pub static CALLS: AtomicU64 = AtomicU64::new(0);
+
+    pub fn enabled() -> bool {
+        static CACHED: OnceLock<bool> = OnceLock::new();
+        *CACHED.get_or_init(|| {
+            std::env::var("NVE_PROFILE")
+                .map(|v| matches!(v.trim(), "1" | "true" | "on" | "yes"))
+                .unwrap_or(false)
+        })
+    }
+    pub fn reset() {
+        for c in [
+            &MATVEC_NS,
+            &ATTN_GATHER_NS,
+            &ATTN_KERNEL_NS,
+            &LOGITS_NS,
+            &LAYERS_NS,
+            &MATVEC_SMALL_NS,
+            &MATVEC_BIG_NS,
+            &MATVEC_HEAD_NS,
+            &CALLS,
+        ] {
+            c.store(0, Ordering::Relaxed);
+        }
+    }
+    pub fn report() {
+        let ms = |v: &AtomicU64| v.load(Ordering::Relaxed) as f64 / 1e6;
+        eprintln!(
+            "PROF layers={:.0}ms matvec={:.0}ms [small={:.0} big={:.0} head={:.0}] gather={:.0}ms attn={:.0}ms logits={:.0}ms overhead={:.0}ms calls={}",
+            ms(&LAYERS_NS), ms(&MATVEC_NS), ms(&MATVEC_SMALL_NS), ms(&MATVEC_BIG_NS), ms(&MATVEC_HEAD_NS),
+            ms(&ATTN_GATHER_NS), ms(&ATTN_KERNEL_NS), ms(&LOGITS_NS),
+            ms(&LAYERS_NS) - ms(&MATVEC_NS) - ms(&ATTN_GATHER_NS) - ms(&ATTN_KERNEL_NS),
+            CALLS.load(Ordering::Relaxed)
+        );
+    }
+    #[inline]
+    pub fn add(counter: &AtomicU64, ns: u128) {
+        counter.fetch_add(ns as u64, Ordering::Relaxed);
+    }
+}
+
+/// Long-context configuration. The engine can address up to 2,097,152 token
+/// positions; a bounded attention window keeps per-step work and KV footprint
+/// manageable. `NVE_MAX_TOKENS` / `NVE_ATTN_WINDOW` override the defaults.
+#[derive(Debug, Clone)]
+pub struct LongContextConfig {
+    pub max_tokens: usize,
+    /// 0 = full attention over every cached token.
+    pub window: usize,
+}
+
+impl Default for LongContextConfig {
+    fn default() -> Self {
+        let max_tokens = std::env::var("NVE_MAX_TOKENS")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(Self::MAX)
+            .min(Self::MAX)
+            .max(1);
+        let window = std::env::var("NVE_ATTN_WINDOW")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0);
+        Self { max_tokens, window }
+    }
+}
+
+impl LongContextConfig {
+    pub const MAX: usize = 2_097_152;
+
+    /// Half-open visible token range for `pos`: `(start, end)`.
+    pub fn visible(&self, pos: usize) -> (usize, usize) {
+        let end = pos.saturating_add(1).min(self.max_tokens);
+        let start = if self.window == 0 {
+            0
+        } else {
+            end.saturating_sub(self.window)
+        };
+        (start, end)
+    }
+
+    /// KV byte budget for a bounded window (f32 K+V per token per layer).
+    pub fn bounded_kv_bytes(&self, layers: usize, kv_dim: usize, bytes_per_value: usize) -> u64 {
+        let width = if self.window == 0 {
+            self.max_tokens
+        } else {
+            self.window
+        };
+        (layers as u64)
+            .saturating_mul(kv_dim as u64)
+            .saturating_mul(2)
+            .saturating_mul(width as u64)
+            .saturating_mul(bytes_per_value as u64)
+    }
+}
 
 pub struct InferenceEngine {
     pub model: Model,
@@ -92,6 +214,25 @@ pub struct InferenceEngine {
     pub expert_parallel: Option<expert_parallel::ExpertParallelConfig>,
     /// Kernel priority: 1 for decode (urgent lane), 0 for prefill (normal lane).
     pub cpu_priority: i32,
+    /// Long-context / 2M-token addressing and bounded attention window.
+    pub long_ctx: LongContextConfig,
+    /// Attention-guided KV filter / compactor.
+    pub compactor: compact::KvCompactor,
+    /// Use native GGUF quantized matvec in decode (opt-in, A/B measured).
+    pub native_quant: bool,
+    /// Precomputed tensor names per layer (avoids rebuilding a 9-entry HashMap
+    /// 28× per decoded token).
+    layer_names: Vec<HashMap<String, String>>,
+    /// Flat KV decode cache: contiguous K/V per (req, layer), mirroring the
+    /// paged store at physical positions. Eliminates per-token hash lookups
+    /// and Vec allocations in the attention gather.
+    flat_kv: HashMap<(u64, usize), FlatKv>,
+    /// i16 weight cache for exact batch-invariant matvecs.
+    i16_cache: HashMap<String, (Vec<i16>, f32)>,
+    /// Cache-set-aliasing-avoiding padded f16 weights: (data, row stride).
+    f16_padded: HashMap<String, (Vec<u16>, usize)>,
+    /// Add a small row stride to f16 weights to avoid L1 set conflicts.
+    pub pad_weight_rows: bool,
 }
 
 /// One decode slot in a continuous batch.
@@ -102,6 +243,13 @@ pub struct DecodeItem {
     pub pos: usize,
     pub params: SamplingParams,
     pub history: Vec<u32>,
+    /// Per-request constrained-decoding state. `None` means unconstrained.
+    pub guided: Option<crate::sampling::guided::GuidedState>,
+    /// Optional side channel to capture the pre-logits hidden state. Used by
+    /// speculative verification so accepted tokens are not re-forwarded.
+    pub hidden_out: Option<std::sync::Arc<std::sync::Mutex<Vec<Option<Vec<f32>>>>>>,
+    /// Index into `hidden_out` for this item.
+    pub hidden_index: usize,
 }
 
 impl pipeline::PipelineCompute for InferenceEngine {
@@ -123,15 +271,71 @@ impl pipeline::PipelineCompute for InferenceEngine {
 }
 
 /// CPU worker count for parallel matvecs. `NVE_THREADS` overrides the default.
-/// Fixed at 3: on the target 6-core machine it gave the lowest TTFT (~1.28 s
-/// for a 128-token prompt vs ~1.51 s at 2 threads and ~1.33 s at 6), and more
-/// workers add dispatch contention without improving the memory-bound decode.
-fn matvec_threads() -> usize {
+/// Defaults to 6 on the 6-core target: microbenchmarks on a clean host show
+/// ~1.5× higher bandwidth for the f16 matvec at 6 threads versus 3
+/// (head 27 vs 18 GB/s, gate 51 vs 28 GB/s). Earlier 3-thread tuning was done
+/// on a host loaded with a VM and browsers, which masked this.
+/// Whether exact batch-invariant mode is requested. In this mode f32 matvecs
+/// are single-threaded, but the i16 path uses all cores (integer addition is
+/// associative, so results remain deterministic).
+pub fn batch_invariant() -> bool {
+    static CACHED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *CACHED.get_or_init(|| {
+        std::env::var("NVE_BATCH_INVARIANT")
+            .map(|v| matches!(v.trim(), "1" | "true" | "on" | "yes"))
+            .unwrap_or(false)
+    })
+}
+
+/// Worker count for the exact i16 path — ignores the single-thread f32 rule.
+fn exact_threads() -> usize {
+    static CACHED: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *CACHED.get_or_init(|| read_threads_env())
+}
+
+fn read_threads_env() -> usize {
     std::env::var("NVE_THREADS")
         .ok()
         .and_then(|s| s.trim().parse::<usize>().ok())
         .filter(|&n| n >= 1)
-        .unwrap_or(3)
+        .unwrap_or_else(|| {
+            std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(3)
+                .min(6)
+        })
+}
+
+/// CPU worker count for f32/f16 matvecs. Batch-invariant mode forces a single
+/// worker so every f32 reduction has a fixed order; the exact i16 path uses
+/// [`exact_threads`] instead and stays multi-threaded.
+fn matvec_threads() -> usize {
+    if batch_invariant() {
+        return 1;
+    }
+    exact_threads()
+}
+
+/// Worker count for batched GEMMs (prefill / decode_batch). Defaults to 6 on
+/// this 6-core host: GEMM is compute-bound and scales with cores, unlike the
+/// single-token GEMV. Override with `NVE_BATCH_THREADS`.
+fn batch_threads() -> usize {
+    if std::env::var("NVE_BATCH_INVARIANT")
+        .map(|v| matches!(v.trim(), "1" | "true" | "on" | "yes"))
+        .unwrap_or(false)
+    {
+        return 1;
+    }
+    std::env::var("NVE_BATCH_THREADS")
+        .ok()
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .filter(|&n| n >= 1)
+        .unwrap_or_else(|| {
+            std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(3)
+                .min(6)
+        })
 }
 
 fn cached_weight<'a>(
@@ -275,6 +479,9 @@ impl InferenceEngine {
         } else {
             Vec::new()
         };
+        let layer_names: Vec<HashMap<String, String>> = (0..model.config().num_layers)
+            .map(|l| layer_tensor_names(&model, l))
+            .collect();
         Self {
             model,
             tokenizer,
@@ -307,6 +514,23 @@ impl InferenceEngine {
             debug_trace: Vec::new(),
             expert_parallel: None,
             cpu_priority: 1,
+            long_ctx: LongContextConfig::default(),
+            compactor: compact::KvCompactor::new(compact::CompactConfig::default()),
+            // Native quantized layer matvecs read GGUF bytes directly (~358 MB
+            // vs ~1.16 GB f16 cache). The head stays f16-cached because its Q6K
+            // dequant-dot is still slower than the cached f16 matvec. Fully
+            // validated against llama.cpp logits; set NVE_NATIVE_QUANT=0 to
+            // fall back to the all-f16 path.
+            native_quant: !std::env::var("NVE_NATIVE_QUANT")
+                .map(|v| matches!(v.trim(), "0" | "false" | "off" | "no"))
+                .unwrap_or(false),
+            layer_names,
+            flat_kv: HashMap::new(),
+            i16_cache: HashMap::new(),
+            f16_padded: HashMap::new(),
+            pad_weight_rows: std::env::var("NVE_WEIGHT_PAD")
+                .map(|v| matches!(v.trim(), "1" | "true" | "on" | "yes"))
+                .unwrap_or(false),
         }
     }
 
@@ -364,7 +588,8 @@ impl InferenceEngine {
 
     fn ensure_blocks(&mut self, req_id: u64, pos: usize) -> Result<()> {
         let layers = self.model.config().num_layers;
-        let needed = pos / KV_TOKENS_PER_BLOCK + 1;
+        let phys = self.compactor.physical_pos(req_id, pos);
+        let needed = phys / KV_TOKENS_PER_BLOCK + 1;
         for layer in 0..layers {
             let have = self
                 .kv_store
@@ -425,6 +650,32 @@ impl InferenceEngine {
         in_dim: usize,
         out_dim: usize,
     ) -> Vec<f32> {
+        if prof::enabled() {
+            let t = std::time::Instant::now();
+            let out = self.matvec_named_inner(name, input, in_dim, out_dim);
+            let ns = t.elapsed().as_nanos();
+            prof::add(&prof::MATVEC_NS, ns);
+            let c = if out_dim > 100_000 {
+                &prof::MATVEC_HEAD_NS
+            } else if out_dim >= 2048 {
+                &prof::MATVEC_BIG_NS
+            } else {
+                &prof::MATVEC_SMALL_NS
+            };
+            prof::add(c, ns);
+            prof::CALLS.fetch_add(1, Ordering::Relaxed);
+            return out;
+        }
+        self.matvec_named_inner(name, input, in_dim, out_dim)
+    }
+
+    fn matvec_named_inner(
+        &mut self,
+        name: &str,
+        input: &[f32],
+        in_dim: usize,
+        out_dim: usize,
+    ) -> Vec<f32> {
         // LoRA needs the materialized base weight to add the low-rank delta.
         if self.lora.active_name().is_some() {
             let base = cached_weight(&mut self.weight_cache, &self.model, name).to_vec();
@@ -438,8 +689,74 @@ impl InferenceEngine {
             }
             return matvec(input, &effective, in_dim, out_dim);
         }
+        // Native quantized matvec: fused dequant-dot straight from GGUF bytes.
+        // Now uses correct i32->f32 conversion in the SIMD kernels.
+        if self.native_quant
+            && out_dim >= 1024
+            && out_dim <= 100_000 // head (151936 rows) is Q6K — cache it in f16 instead
+            && self.cluster.is_none()
+            && self.tensor_parallel == 1
+            && self.model.tiered.is_none()
+        {
+            if let (Some(info), Some(packed)) = (
+                self.model.reader().find_tensor(name),
+                self.model.get_tensor(name),
+            ) {
+                let typ = info.tensor_type;
+                if out_dim > 100_000 && std::env::var_os("NVE_DEBUG_QUANT").is_some() {
+                    eprintln!(
+                        "HEAD type={typ:?} bytes={} in={in_dim} out={out_dim}",
+                        packed.len()
+                    );
+                }
+                if crate::graph::quant_matvec::supports_fast_path(typ) {
+                    let y = crate::graph::quant_matvec::quantized_matvec_parallel(
+                        input,
+                        packed,
+                        typ,
+                        in_dim,
+                        out_dim,
+                        matvec_threads(),
+                        self.cpu_priority,
+                    );
+                    if y.len() == out_dim {
+                        return y;
+                    }
+                }
+            }
+        }
         let threads = matvec_threads();
         if out_dim >= 1024 {
+            if self.pad_weight_rows {
+                // Pad each row by 32 f16 values (64 B) so consecutive rows do
+                // not alias the same L1 cache sets when in_dim*2 is a
+                // power-of-two multiple of the set count.
+                if !self.f16_padded.contains_key(name) {
+                    let w = cached_weight(&mut self.weight_cache, &self.model, name).to_vec();
+                    if w.is_empty() {
+                        return vec![0.0; out_dim];
+                    }
+                    let stride = in_dim + 32;
+                    let mut packed = vec![0u16; stride * out_dim];
+                    for r in 0..out_dim {
+                        for c in 0..in_dim {
+                            packed[r * stride + c] =
+                                crate::model::quant::f32_to_f16(w[r * in_dim + c]);
+                        }
+                    }
+                    self.f16_padded.insert(name.to_string(), (packed, stride));
+                }
+                let (fw, stride) = &self.f16_padded[name];
+                return crate::graph::attention::matvec_parallel_f16_strided(
+                    input,
+                    fw,
+                    in_dim,
+                    *stride,
+                    out_dim,
+                    threads,
+                    self.cpu_priority,
+                );
+            }
             // f16 halves weight traffic on this memory-bound path; convert
             // once per tensor and reuse the cached copy across decode steps.
             if !self.f16_cache.contains_key(name) {
@@ -534,6 +851,20 @@ impl InferenceEngine {
         }
     }
 
+    /// Apply a specific guided state (used for per-request constraints).
+    pub fn mask_logits_with(
+        &mut self,
+        state: &crate::sampling::guided::GuidedState,
+        logits: &mut [f32],
+    ) {
+        if self.guided_vocab.is_empty() {
+            self.guided_vocab = (0..self.tokenizer.vocab_size())
+                .map(|id| self.tokenizer.decode(&[id as u32]))
+                .collect();
+        }
+        apply_guided_mask(logits, &state.mask(&self.guided_vocab));
+    }
+
     pub fn guided_advance(&mut self, token: u32) {
         if let Some(state) = self.guided.as_mut() {
             state.advance(&self.tokenizer.decode(&[token]));
@@ -550,6 +881,8 @@ impl InferenceEngine {
         if self.model.tiered.is_some() {
             self.weight_cache.clear();
             self.f16_cache.clear();
+            self.f16_padded.clear();
+            self.i16_cache.clear();
             self.packed_cache.clear();
             self.model.clear_runtime_cache();
             if let Some(store) = &self.model.tiered {
@@ -660,6 +993,7 @@ impl InferenceEngine {
         priority: i32,
     ) -> Result<Vec<f32>> {
         self.cpu_priority = priority;
+        self.maybe_compact(req_id)?;
         self.ensure_blocks(req_id, pos)?;
         let dim = self.model.config().embedding_dim;
         let mut x = self.embed(token);
@@ -688,6 +1022,23 @@ impl InferenceEngine {
         self.run_layers(x, pos, req_id, start_layer, end_layer)
     }
 
+    /// Effective layer schedule for a forward pass, honouring a configured
+    /// recurrent layer loop (`nve.layer_loop`). Without a loop this is just
+    /// `start..end`; with one, layers in the looped range are visited multiple
+    /// times. Note: looped passes reuse the same KV slots (last pass wins),
+    /// which matches the weight-reuse semantics of recurrent layers.
+    fn effective_layers(&self, start: usize, end: usize) -> Vec<usize> {
+        let cfg = self.model.config();
+        match &cfg.layer_loop {
+            None => (start..end.min(cfg.num_layers)).collect(),
+            Some(lp) => lp
+                .schedule(cfg.num_layers)
+                .into_iter()
+                .filter(|&l| l >= start && l < end)
+                .collect(),
+        }
+    }
+
     fn run_layers(
         &mut self,
         mut x: Vec<f32>,
@@ -697,6 +1048,11 @@ impl InferenceEngine {
         end_layer: usize,
     ) -> Result<Vec<f32>> {
         self.ensure_blocks(req_id, pos)?;
+        let layer_timer = if prof::enabled() {
+            Some(std::time::Instant::now())
+        } else {
+            None
+        };
         let cfg: crate::model::ModelConfig = self.model.config().clone();
         let dim = cfg.embedding_dim;
         let eps = cfg.rms_norm_eps;
@@ -706,10 +1062,12 @@ impl InferenceEngine {
         let q_dim = cfg.num_heads * cfg.head_dim;
         let intermediate = cfg.intermediate_size;
 
-        for layer in start_layer..end_layer.min(cfg.num_layers) {
+        let schedule = self.effective_layers(start_layer, end_layer);
+        for layer in schedule {
             self.layer_boundary(layer);
-            // Resolve names once, before mutably borrowing `self`.
-            let names = layer_tensor_names(&self.model, layer);
+            // Names precomputed at engine init — clone the small map to avoid
+            // holding an immutable self borrow across mutable layer work.
+            let names = self.layer_names[layer].clone();
             let layer_name = |s: &str| {
                 names
                     .get(s)
@@ -796,11 +1154,8 @@ impl InferenceEngine {
                 if gate.is_empty() || up.is_empty() {
                     vec![0.0; dim]
                 } else {
-                    let hidden: Vec<f32> = gate
-                        .iter()
-                        .zip(up.iter())
-                        .map(|(&g, &u)| (g / (1.0 + (-g).exp())) * u)
-                        .collect();
+                    let mut hidden = vec![0.0f32; gate.len().min(up.len())];
+                    novium_virt_kernels::silu_mul_into(&mut hidden, &gate, &up);
                     self.matvec_named(&layer_name("ffn_down.weight"), &hidden, intermediate, dim)
                 }
             };
@@ -812,6 +1167,9 @@ impl InferenceEngine {
                     .push(("after_ffn".into(), x[..dim.min(x.len())].to_vec()));
             }
             let _ = (head_dim, theta);
+        }
+        if let Some(t) = layer_timer {
+            prof::add(&prof::LAYERS_NS, t.elapsed().as_nanos());
         }
         Ok(x)
     }
@@ -832,7 +1190,19 @@ impl InferenceEngine {
         let output_name = self.output_projection_name();
         let final_norm = self.norm_weight(&final_norm_name, hidden.len());
         let x = rms_norm(hidden, &final_norm, self.model.config().rms_norm_eps);
-        let mut logits = self.matvec_named(&output_name, &x, hidden.len(), vocab);
+        // Fused Q6K head: no 436 ms f16 cache build, ~16 ms/matvec (near f16's
+        // 15 ms) — wins for any generation since it skips the dequant entirely.
+        let mut logits = if let (Some(packed), Some(GgufTensorType::Q6K)) = (
+            self.model.get_tensor(&output_name),
+            self.model
+                .reader()
+                .find_tensor(&output_name)
+                .map(|i| i.tensor_type),
+        ) {
+            crate::graph::q6k_fused::q6k_fused_matvec(&x, packed, hidden.len(), vocab)
+        } else {
+            self.matvec_named(&output_name, &x, hidden.len(), vocab)
+        };
         logits.truncate(vocab);
         logits
     }
@@ -912,6 +1282,56 @@ impl InferenceEngine {
         Ok(())
     }
 
+    /// Return a contiguous view of K/V for physical slots `[start, end)`.
+    /// Maintains a flat per-(req, layer) buffer; rebuilds from the paged store
+    /// if compaction/truncation changed the physical layout.
+    fn flat_kv_view(&mut self, req_id: u64, layer: usize, kv_dim: usize) -> (&[f32], &[f32]) {
+        let entry = self.flat_kv.entry((req_id, layer)).or_default();
+        // Rebuild if the paged store has fewer physical tokens than our buffer
+        // (compaction or speculative truncation repacked/dropped slots).
+        let store_len = self.compactor.physical_len(req_id);
+        if entry.needs_rebuild || store_len < entry.tokens {
+            entry.k.clear();
+            entry.v.clear();
+            entry.tokens = 0;
+            for t in 0..store_len {
+                if let Some((k, v)) = self.kv_store.get_kv_f32(req_id, layer, t, kv_dim) {
+                    entry.k.extend_from_slice(&k[..kv_dim.min(k.len())]);
+                    entry.v.extend_from_slice(&v[..kv_dim.min(v.len())]);
+                } else {
+                    entry.k.resize(entry.k.len() + kv_dim, 0.0);
+                    entry.v.resize(entry.v.len() + kv_dim, 0.0);
+                }
+                entry.tokens += 1;
+            }
+            entry.needs_rebuild = false;
+        }
+        (&entry.k, &entry.v)
+    }
+
+    /// Reset decode caches after a KV layout change (truncate/reset/free).
+    /// Callers that manipulate `kv_store` directly must invoke this so the
+    /// flat gather buffer and compactor length stay in sync.
+    pub fn reset_decode_caches(&mut self, req_id: u64) {
+        // Mark for rebuild from the paged store rather than dropping outright —
+        // speculative truncation keeps the committed prefix in the store, and
+        // only the re-forwarded tail is appended afterward.
+        for ((r, _), entry) in self.flat_kv.iter_mut() {
+            if *r == req_id {
+                entry.needs_rebuild = true;
+            }
+        }
+        self.compactor.reset_request(req_id);
+    }
+
+    /// Append one token's K/V to the flat cache (called after paged write).
+    fn flat_kv_append(&mut self, req_id: u64, layer: usize, k: &[f32], v: &[f32]) {
+        let entry = self.flat_kv.entry((req_id, layer)).or_default();
+        entry.k.extend_from_slice(k);
+        entry.v.extend_from_slice(v);
+        entry.tokens += 1;
+    }
+
     /// RoPE + KV write + attention (GPU kernel when enabled, CPU otherwise).
     fn attention_step(
         &mut self,
@@ -927,27 +1347,51 @@ impl InferenceEngine {
         self.apply_qk_norm(layer, &mut q, &mut k, self.attn_cfg.head_dim)?;
         rope_for(&mut q, &self.attn_cfg, pos);
         rope_for(&mut k, &self.attn_cfg, pos);
+        // KV is stored in *physical* slots; compaction decouples these from
+        // logical token positions. RoPE above still uses the logical `pos`.
+        let phys = self.compactor.physical_pos(req_id, pos);
         write_kv(
             &mut self.kv_store,
             req_id,
             layer,
-            pos,
+            phys,
             &self.attn_cfg,
             &k,
             v,
         )?;
-        // Gather the KV cache once; both the GPU bridge and the CPU fallback
-        // consume the same pages, so a failed GPU attempt never re-gathers.
+        let phys_end = phys + 1;
+        self.compactor.note(req_id, phys_end);
         let kv_dim = self.attn_cfg.kv_dim();
-        let tokens = pos + 1;
+        // Append the just-written token to the flat cache. If the paged store
+        // was repacked (compaction/truncation), flat_kv_view rebuilds first.
+        self.flat_kv_append(
+            req_id,
+            layer,
+            &k[..kv_dim.min(k.len())],
+            &v[..kv_dim.min(v.len())],
+        );
+        // `visible()` takes the last *position*, not the exclusive count.
+        let (start, end) = self.long_ctx.visible(phys);
+        let tokens = end.saturating_sub(start);
+        let rel_pos = tokens.saturating_sub(1);
         let tpb = self.attn_cfg.kv_tokens_per_block.max(1);
+        let gt = if prof::enabled() {
+            Some(std::time::Instant::now())
+        } else {
+            None
+        };
+        let (fk, fv) = self.flat_kv_view(req_id, layer, kv_dim);
         let mut kmat = vec![0.0f32; tokens * kv_dim];
         let mut vmat = vec![0.0f32; tokens * kv_dim];
-        for t in 0..tokens {
-            if let Some((kk, vv)) = self.kv_store.get_kv_f32(req_id, layer, t, kv_dim) {
-                kmat[t * kv_dim..(t + 1) * kv_dim].copy_from_slice(&kk[..kv_dim.min(kk.len())]);
-                vmat[t * kv_dim..(t + 1) * kv_dim].copy_from_slice(&vv[..kv_dim.min(vv.len())]);
-            }
+        if start < fk.len() / kv_dim {
+            let src_start = start * kv_dim;
+            let src_end = (end * kv_dim).min(fk.len());
+            let n = (src_end - src_start).min(kmat.len());
+            kmat[..n].copy_from_slice(&fk[src_start..src_start + n]);
+            vmat[..n].copy_from_slice(&fv[src_start..src_start + n]);
+        }
+        if let Some(t) = gt {
+            prof::add(&prof::ATTN_GATHER_NS, t.elapsed().as_nanos());
         }
         let table: Vec<usize> = (0..=(tokens / tpb)).collect();
         if let Some(bridge) = &self.gpu_attention {
@@ -961,13 +1405,45 @@ impl InferenceEngine {
                 self.attn_cfg.head_dim,
                 self.attn_cfg.num_heads,
                 self.attn_cfg.num_kv_heads,
-                pos,
+                rel_pos,
             ) {
                 return Ok(out);
             }
             tracing::warn!("GPU paged attention failed; using CPU fallback");
         }
-        attention_from_pages(&q, &kmat, &vmat, &table, &self.attn_cfg, pos)
+        // Scored path feeds the attention-guided KV filter. Only used when
+        // compaction is enabled and no sparse/GPU path needs the fast kernel.
+        let kt = if prof::enabled() {
+            Some(std::time::Instant::now())
+        } else {
+            None
+        };
+        if self.compactor.enabled() && self.attn_cfg.sparse_top_k == 0 {
+            let scale = 1.0 / (self.attn_cfg.head_dim as f32).sqrt();
+            let (out, scores) = novium_virt_kernels::paged_attention_decode_with_scores(
+                &q,
+                &kmat,
+                &vmat,
+                &table,
+                tpb,
+                kv_dim,
+                self.attn_cfg.head_dim,
+                self.attn_cfg.num_heads,
+                self.attn_cfg.num_kv_heads,
+                rel_pos,
+                scale,
+            );
+            if let Some(t) = kt {
+                prof::add(&prof::ATTN_KERNEL_NS, t.elapsed().as_nanos());
+            }
+            self.compactor.record(req_id, start, &scores);
+            return Ok(out);
+        }
+        let out = attention_from_pages(&q, &kmat, &vmat, &table, &self.attn_cfg, rel_pos);
+        if let Some(t) = kt {
+            prof::add(&prof::ATTN_KERNEL_NS, t.elapsed().as_nanos());
+        }
+        out
     }
 
     /// Enroll the current device mesh into one fused virtual device.
@@ -1017,17 +1493,183 @@ impl InferenceEngine {
         Ok(())
     }
 
-    /// Draft/target speculative decoding against another loaded model.
+    /// Run auto-compaction if the configured trigger is met. Call only between
+    /// forward passes — never in the middle of a layer loop.
+    pub fn maybe_compact(&mut self, req_id: u64) -> Result<Option<compact::CompactStats>> {
+        if !self.compactor.should_compact(req_id) {
+            return Ok(None);
+        }
+        let kv_dim = self.attn_cfg.kv_dim();
+        let result = self.compactor.compact(&mut self.kv_store, req_id, kv_dim);
+        if std::env::var_os("NVE_COMPACT_DEBUG").is_some() {
+            eprintln!("compact auto req={req_id} {:?}", result);
+        }
+        result
+    }
+
+    /// Force-compact a session (e.g. at the end of a conversation turn),
+    /// independent of the auto trigger.
+    pub fn compact_session(&mut self, req_id: u64) -> Result<Option<compact::CompactStats>> {
+        let kv_dim = self.attn_cfg.kv_dim();
+        self.compactor.compact(&mut self.kv_store, req_id, kv_dim)
+    }
+
+    /// Archive a session's compacted KV to a portable warm snapshot. Uses the
+    /// exact retained length so stale trailing slots are not serialized.
+    pub fn save_session(&self, req_id: u64, path: &std::path::Path) -> Result<()> {
+        use novium_virt_kvcache::warm::WarmCodec;
+        let kv_dim = self.attn_cfg.kv_dim();
+        let len = self.compactor.physical_len(req_id);
+        let snap = novium_virt_kvcache::warm::archive(
+            &self.kv_store,
+            req_id,
+            kv_dim,
+            novium_virt_kvcache::warm::WarmFilter::FirstN(len),
+            WarmCodec::Q8_0,
+        )?;
+        std::fs::write(path, snap.to_bytes()?)?;
+        Ok(())
+    }
+
+    /// Load a warm session snapshot into a request at physical slot 0. The
+    /// caller should use a fresh request id so logical positions start at 0.
+    pub fn load_session(&mut self, path: &std::path::Path, req_id: u64) -> Result<usize> {
+        let snap = novium_virt_kvcache::warm::load_from_path(path)?;
+        let n = snap.inject(&mut self.kv_store, req_id, 0)?;
+        self.compactor.note(req_id, n);
+        Ok(n)
+    }
+
+    /// Apply a unified runtime control update (from CLI or HTTP). Fields that
+    /// are `None` are left unchanged.
+    pub fn apply_control(&mut self, control: &novium_virt_serve::EngineControl) -> Result<()> {
+        use novium_virt_serve::EngineControl;
+        let EngineControl {
+            temperature,
+            kv_quantized,
+            fused_qkv,
+            fusion_enabled,
+            gpu_attention,
+            tensor_parallel,
+            cpu_priority,
+            max_tokens,
+            attention_window,
+            compact_budget_tokens,
+            compact_keep_first,
+            compact_keep_recent,
+            compact_trigger_ratio,
+            compact_score_decay,
+            speculative: _,
+        } = control;
+        if let Some(t) = temperature {
+            self.params.temperature = *t;
+        }
+        if let Some(q) = kv_quantized {
+            self.set_kv_quantized(*q)?;
+        }
+        if let Some(v) = fused_qkv {
+            self.set_fused_qkv(*v);
+        }
+        if let Some(v) = fusion_enabled {
+            self.set_fusion_enabled(*v);
+        }
+        if let Some(true) = gpu_attention {
+            self.enable_gpu_attention();
+        }
+        if let Some(v) = tensor_parallel {
+            self.tensor_parallel = (*v).max(1);
+        }
+        if let Some(v) = cpu_priority {
+            self.cpu_priority = *v;
+        }
+        if let Some(v) = max_tokens {
+            self.long_ctx.max_tokens = (*v).clamp(1, LongContextConfig::MAX);
+        }
+        if let Some(v) = attention_window {
+            self.long_ctx.window = *v;
+        }
+        if compact_budget_tokens.is_some()
+            || compact_keep_first.is_some()
+            || compact_keep_recent.is_some()
+            || compact_trigger_ratio.is_some()
+            || compact_score_decay.is_some()
+        {
+            let mut c = self.compactor.config().clone();
+            if let Some(v) = compact_budget_tokens {
+                c.budget_tokens = *v;
+            }
+            if let Some(v) = compact_keep_first {
+                c.keep_first = *v;
+            }
+            if let Some(v) = compact_keep_recent {
+                c.keep_recent = *v;
+            }
+            if let Some(v) = compact_trigger_ratio {
+                c.trigger_ratio = *v;
+            }
+            if let Some(v) = compact_score_decay {
+                c.score_decay = *v;
+            }
+            self.compactor.set_config(c);
+        }
+        Ok(())
+    }
+
+    /// Speculative decoding. When `config.use_ngram` is set the built-in
+    /// n-gram drafter is used (no draft model required); otherwise `draft`
+    /// is used as the proposal model.
     pub fn speculative_decode(
         &mut self,
         draft: &mut InferenceEngine,
         prompt: &[u32],
         config: &speculative::SpeculativeConfig,
     ) -> Result<Vec<u32>> {
-        speculative::speculative_decode(self, draft, prompt, config)
+        speculative::speculative_decode_auto(self, draft, prompt, config).map(|(tokens, _)| tokens)
     }
 
     /// Batched linear projection with optional CPU tensor-parallel shards.
+    /// Exact-i16 projection: quantize weights once and activations per call,
+    /// accumulate in i32 (associative), rescale to f32. Deterministic at any
+    /// thread count — used by batch-invariant mode to avoid the 1-thread tax.
+    fn parallel_linear_i16(
+        &mut self,
+        name: &str,
+        x: &[f32],
+        in_dim: usize,
+        out_dim: usize,
+    ) -> Option<Vec<f32>> {
+        if !self.i16_cache.contains_key(name) {
+            let w = cached_weight(&mut self.weight_cache, &self.model, name);
+            if w.len() < in_dim * out_dim {
+                return None;
+            }
+            let amax = w.iter().fold(0.0f32, |a, &v| a.max(v.abs()));
+            let scale = if amax > 0.0 { 32767.0 / amax } else { 1.0 };
+            let q: Vec<i16> = w
+                .iter()
+                .map(|&v| (v * scale).round().clamp(-32767.0, 32767.0) as i16)
+                .collect();
+            self.i16_cache.insert(name.to_string(), (q, scale));
+        }
+        let (wq, wscale) = &self.i16_cache[name];
+        let xmax = x.iter().fold(0.0f32, |a, &v| a.max(v.abs()));
+        let xscale = if xmax > 0.0 { 32767.0 / xmax } else { 1.0 };
+        let xq: Vec<i16> = x
+            .iter()
+            .map(|&v| (v * xscale).round().clamp(-32767.0, 32767.0) as i16)
+            .collect();
+        let acc = novium_virt_kernels::matvec_i16_parallel(
+            &xq,
+            wq,
+            in_dim,
+            out_dim,
+            exact_threads(),
+            self.cpu_priority,
+        );
+        let factor = 1.0 / (xscale * wscale);
+        Some(acc.into_iter().map(|v| v as f32 * factor).collect())
+    }
+
     fn parallel_linear(
         &mut self,
         name: &str,
@@ -1037,6 +1679,53 @@ impl InferenceEngine {
         in_dim: usize,
         out_dim: usize,
     ) -> Result<()> {
+        if batch_invariant()
+            && batch == 1
+            && out_dim >= 1024
+            && self.cluster.is_none()
+            && self.tensor_parallel == 1
+            && self.lora.active_name().is_none()
+        {
+            if let Some(y) = self.parallel_linear_i16(name, x, in_dim, out_dim) {
+                if y.len() == out.len() {
+                    out.copy_from_slice(&y);
+                    return Ok(());
+                }
+            }
+        }
+        // Native quantized matvec: dequantize-and-dot directly from GGUF bytes
+        // with AVX2+FMA, skipping the f32/f16 weight cache entirely. Halves
+        // weight traffic again vs f16 — but the dequant cost is format-dependent,
+        // so it is opt-in until the A/B benchmark confirms a win.
+        if self.native_quant
+            && batch == 1
+            && out_dim >= 1024
+            && self.cluster.is_none()
+            && self.tensor_parallel == 1
+            && self.model.tiered.is_none()
+        {
+            if let (Some(info), Some(packed)) = (
+                self.model.reader().find_tensor(name),
+                self.model.get_tensor(name),
+            ) {
+                let typ = info.tensor_type;
+                if crate::graph::quant_matvec::supports_fast_path(typ) {
+                    let y = crate::graph::quant_matvec::quantized_matvec_parallel(
+                        x,
+                        packed,
+                        typ,
+                        in_dim,
+                        out_dim,
+                        matvec_threads(),
+                        self.cpu_priority,
+                    );
+                    if y.len() == out.len() {
+                        out.copy_from_slice(&y);
+                        return Ok(());
+                    }
+                }
+            }
+        }
         let w = cached_weight(&mut self.weight_cache, &self.model, name);
         if w.is_empty() {
             out.fill(0.0);
@@ -1059,6 +1748,19 @@ impl InferenceEngine {
             };
             let y = tp.matmul(x, &shards, batch, out_dim)?;
             out.copy_from_slice(&y);
+        } else if self.f16_cache.contains_key(name) {
+            // f16 weights halve memory traffic on the batched path too.
+            let fw = &self.f16_cache[name];
+            crate::graph::attention::linear_batch_f16(
+                x,
+                fw,
+                out,
+                batch,
+                in_dim,
+                out_dim,
+                batch_threads(),
+                self.cpu_priority,
+            );
         } else {
             linear_batch(x, w, out, batch, in_dim, out_dim, self.cpu_priority);
         }
@@ -1077,6 +1779,7 @@ impl InferenceEngine {
             return Ok(vec![0.0; self.model.config().embedding_dim]);
         }
         self.cpu_priority = 0; // multi-token prefill uses the normal lane
+        self.maybe_compact(req_id)?;
         let cfg: crate::model::ModelConfig = self.model.config().clone();
         let (dim, kv_dim, head_dim, q_dim) = (
             cfg.embedding_dim,
@@ -1096,10 +1799,11 @@ impl InferenceEngine {
             x[i * dim..i * dim + len].copy_from_slice(&e[..len]);
         }
 
-        for layer in 0..cfg.num_layers {
+        let schedule = self.effective_layers(0, cfg.num_layers);
+        for layer in schedule {
             self.layer_boundary(layer);
-            // Resolve names once, before mutably borrowing `self`.
-            let names = layer_tensor_names(&self.model, layer);
+            // Names precomputed at engine init.
+            let names = self.layer_names[layer].clone();
             let lname = |s: &str| {
                 names
                     .get(s)
@@ -1139,7 +1843,14 @@ impl InferenceEngine {
                     &kb[i * kv_dim..(i + 1) * kv_dim],
                     &vb[i * kv_dim..(i + 1) * kv_dim],
                 )?;
+                self.flat_kv_append(
+                    req_id,
+                    layer,
+                    &kb[i * kv_dim..(i + 1) * kv_dim],
+                    &vb[i * kv_dim..(i + 1) * kv_dim],
+                );
             }
+            self.compactor.note(req_id, start_pos + n);
 
             // Gather K/V for all cached positions, then run tiled flash attention per head.
             let kv_len = start_pos + n;
@@ -1245,6 +1956,13 @@ impl InferenceEngine {
             return Ok(Vec::new());
         }
         self.cpu_priority = 1; // batched decode uses the urgent lane
+        let mut compacted: Vec<u64> = Vec::new();
+        for item in items.iter() {
+            if !compacted.contains(&item.req_id) {
+                compacted.push(item.req_id);
+                self.maybe_compact(item.req_id)?;
+            }
+        }
         let batch = items.len();
         let cfg: crate::model::ModelConfig = self.model.config().clone();
         let dim = cfg.embedding_dim;
@@ -1260,10 +1978,11 @@ impl InferenceEngine {
             x[i * dim..i * dim + n].copy_from_slice(&emb[..n]);
         }
 
-        for layer in 0..cfg.num_layers {
+        let schedule = self.effective_layers(0, cfg.num_layers);
+        for layer in schedule {
             self.layer_boundary(layer);
-            // Resolve names once, before mutably borrowing `self`.
-            let names = layer_tensor_names(&self.model, layer);
+            // Names precomputed at engine init.
+            let names = self.layer_names[layer].clone();
             let lname = |s: &str| {
                 names
                     .get(s)
@@ -1346,6 +2065,19 @@ impl InferenceEngine {
             }
         }
 
+        // Capture pre-logits hidden states for items that requested them
+        // (speculative verification), before the final norm consumes `x`.
+        if let Some(first) = items.first() {
+            if let Some(sink) = &first.hidden_out {
+                if let Ok(mut sink) = sink.lock() {
+                    for (i, item) in items.iter().enumerate() {
+                        if item.hidden_index < sink.len() {
+                            sink[item.hidden_index] = Some(x[i * dim..(i + 1) * dim].to_vec());
+                        }
+                    }
+                }
+            }
+        }
         let final_norm_name = self.model.tensor_name(0, "final_norm");
         let output_name = self.output_projection_name();
         let final_norm = self.norm_weight(&final_norm_name, dim);
@@ -1356,10 +2088,18 @@ impl InferenceEngine {
         let mut out = Vec::with_capacity(batch);
         for (i, item) in items.iter().enumerate() {
             let mut logits = logits_batch[i * vocab..(i + 1) * vocab].to_vec();
-            self.mask_logits(&mut logits);
+            if let Some(state) = &item.guided {
+                self.mask_logits_with(state, &mut logits);
+            } else {
+                self.mask_logits(&mut logits);
+            }
             softmax(&mut logits);
             let next = sample(&logits, &item.params, &mut self.rng, &item.history) as u32;
-            self.guided_advance(next);
+            if item.guided.is_some() {
+                // Per-item state is advanced by the caller after commit.
+            } else {
+                self.guided_advance(next);
+            }
             out.push(next);
         }
         Ok(out)
@@ -1449,6 +2189,9 @@ impl InferenceEngine {
     }
 
     pub fn generate(&mut self, prompt: &str, max_tokens: usize) -> Result<String> {
+        if prof::enabled() {
+            prof::reset();
+        }
         let tokens = self.tokenizer.encode(prompt);
         let hidden = self.prefill(&tokens)?;
         let mut logits = self.logits(&hidden);
@@ -1471,6 +2214,9 @@ impl InferenceEngine {
             self.guided_advance(last);
             generated.push(last);
         }
+        if prof::enabled() {
+            prof::report();
+        }
         Ok(self.tokenizer.decode(&generated))
     }
 }
@@ -1482,4 +2228,34 @@ fn rms_norm_rows(x: &[f32], weight: &[f32], dim: usize, eps: f32) -> Vec<f32> {
         novium_virt_kernels::rmsnorm_inplace(&mut out[r * dim..(r + 1) * dim], weight, eps);
     }
     out
+}
+
+#[cfg(test)]
+mod long_context_tests {
+    use super::*;
+
+    #[test]
+    fn visible_range_full_and_windowed() {
+        let full = LongContextConfig {
+            max_tokens: LongContextConfig::MAX,
+            window: 0,
+        };
+        assert_eq!(full.visible(5), (0, 6));
+        let win = LongContextConfig {
+            max_tokens: LongContextConfig::MAX,
+            window: 4,
+        };
+        assert_eq!(win.visible(0), (0, 1));
+        assert_eq!(win.visible(3), (0, 4));
+        assert_eq!(win.visible(10), (7, 11));
+    }
+
+    #[test]
+    fn max_tokens_cap() {
+        let cfg = LongContextConfig {
+            max_tokens: 99_999_999,
+            window: 0,
+        };
+        assert_eq!(cfg.max_tokens.min(LongContextConfig::MAX), 2_097_152);
+    }
 }

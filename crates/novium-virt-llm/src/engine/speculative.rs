@@ -21,6 +21,7 @@ use super::{DecodeItem, InferenceEngine};
 use crate::graph::softmax;
 use crate::sampling::sample;
 use anyhow::{bail, Result};
+use std::collections::HashMap;
 
 #[derive(Clone, Debug)]
 pub struct SpeculativeConfig {
@@ -39,6 +40,12 @@ pub struct SpeculativeConfig {
     pub use_batched_verify: bool,
     pub max_tokens: usize,
     pub temperature: f32,
+    /// Use an n-gram drafter instead of a separate draft model. N-gram
+    /// proposals are essentially free on CPU (a hash lookup), unlike a draft
+    /// model which must run its own 150k-vocab head per token.
+    pub use_ngram: bool,
+    /// Number of previous tokens used as the n-gram key.
+    pub ngram_size: usize,
 }
 
 impl Default for SpeculativeConfig {
@@ -52,6 +59,8 @@ impl Default for SpeculativeConfig {
             use_batched_verify: true,
             max_tokens: 64,
             temperature: 0.0,
+            use_ngram: false,
+            ngram_size: 3,
         }
     }
 }
@@ -117,6 +126,7 @@ pub fn stats(ema: f32, accepted: u64, proposed: u64, rounds: u64) -> Speculative
 fn prefill_prompt(engine: &mut InferenceEngine, tokens: &[u32]) -> Result<Vec<f32>> {
     let req_id = engine.req_id;
     engine.kv_store.reset_request(req_id)?;
+    engine.reset_decode_caches(req_id);
     let dim = engine.model.config().embedding_dim;
     let mut hidden = vec![0.0f32; dim];
     for (pos, &tok) in tokens.iter().enumerate() {
@@ -133,21 +143,23 @@ fn sample_from_hidden(engine: &mut InferenceEngine, hidden: &[f32], history: &[u
 }
 
 /// Have `engine` propose up to `gamma` tokens starting at `base_pos`.
-/// `last_hidden` is the hidden state at `base_pos - 1`.
+/// `last_hidden` is the hidden state at `base_pos - 1`. Returns each token
+/// together with the hidden state produced by forwarding it, so the caller can
+/// resume after an accepted prefix without re-running those forward passes.
 fn propose(
     engine: &mut InferenceEngine,
     last_hidden: &[f32],
     base_pos: usize,
     gamma: usize,
     history: &[u32],
-) -> Result<Vec<u32>> {
+) -> Result<Vec<(u32, Vec<f32>)>> {
     let mut hidden = last_hidden.to_vec();
     let mut out = Vec::with_capacity(gamma);
     let req_id = engine.req_id;
     for i in 0..gamma {
         let tok = sample_from_hidden(engine, &hidden, history);
-        out.push(tok);
         hidden = engine.forward_transformer(tok, base_pos + i, req_id)?;
+        out.push((tok, hidden.clone()));
     }
     Ok(out)
 }
@@ -160,7 +172,10 @@ pub fn draft_tokens(
     gamma: usize,
 ) -> Result<Vec<u32>> {
     let hidden = prefill_prompt(engine, prompt)?;
-    propose(engine, &hidden, prompt.len(), gamma, prompt)
+    Ok(propose(engine, &hidden, prompt.len(), gamma, prompt)?
+        .into_iter()
+        .map(|(tok, _)| tok)
+        .collect())
 }
 
 pub fn acceptance_stats(accepted: usize, proposed: usize) -> f32 {
@@ -168,6 +183,195 @@ pub fn acceptance_stats(accepted: usize, proposed: usize) -> f32 {
         0.0
     } else {
         accepted.min(proposed) as f32 / proposed as f32
+    }
+}
+
+/// Lightweight n-gram drafter: maps a context of the last `n` token IDs to the
+/// tokens that historically followed it. Built from the prompt and all
+/// committed output — no separate model, no hidden states, no GPU/NPU kernels.
+#[derive(Debug)]
+pub struct NgramDrafter {
+    n: usize,
+    table: HashMap<u64, Vec<u32>>,
+    cursors: HashMap<u64, usize>,
+    seen: usize,
+}
+
+impl NgramDrafter {
+    pub fn new(n: usize) -> Self {
+        Self {
+            n: n.max(1),
+            table: HashMap::new(),
+            cursors: HashMap::new(),
+            seen: 0,
+        }
+    }
+
+    /// Stable FNV-1a hash of a token slice (same across processes).
+    fn hash(tokens: &[u32]) -> u64 {
+        let mut h = 0xcbf29ce484222325u64;
+        for &t in tokens {
+            h ^= t as u64;
+            h = h.wrapping_mul(0x100000001b3);
+        }
+        h
+    }
+
+    /// Feed a token sequence, recording every `(last n tokens) -> next` pair.
+    pub fn observe(&mut self, tokens: &[u32]) {
+        for w in tokens.windows(self.n + 1) {
+            let key = Self::hash(&w[..self.n]);
+            let next = w[self.n];
+            let entry = self.table.entry(key).or_default();
+            if !entry.contains(&next) {
+                entry.push(next);
+            }
+        }
+        self.seen += tokens.len();
+    }
+
+    /// Propose up to `gamma` continuations for the current history. Multiple
+    /// known continuations are cycled round-robin across rounds so the target
+    /// gets a chance to accept each one.
+    pub fn propose(&mut self, history: &[u32], gamma: usize) -> Vec<u32> {
+        if history.len() < self.n {
+            return Vec::new();
+        }
+        let key = Self::hash(&history[history.len() - self.n..]);
+        let Some(options) = self.table.get(&key) else {
+            return Vec::new();
+        };
+        if options.is_empty() {
+            return Vec::new();
+        }
+        let cursor = self.cursors.entry(key).or_insert(0);
+        let start = *cursor % options.len();
+        let mut out = Vec::with_capacity(gamma);
+        for i in 0..gamma {
+            out.push(options[(start + i) % options.len()]);
+        }
+        *cursor = cursor.wrapping_add(1);
+        out
+    }
+
+    pub fn entries(&self) -> usize {
+        self.table.len()
+    }
+    pub fn seen(&self) -> usize {
+        self.seen
+    }
+}
+
+/// N-gram speculative decoding. Uses no draft model: proposals come from an
+/// [`NgramDrafter`], verification uses the target exactly as in the draft-model
+/// path. When there is no n-gram match, one token is sampled directly from the
+/// target (so the method always makes progress).
+pub fn ngram_speculative_decode_with_stats(
+    target: &mut InferenceEngine,
+    prompt: &[u32],
+    config: &SpeculativeConfig,
+) -> Result<(Vec<u32>, SpeculativeStats)> {
+    target.params.temperature = config.temperature;
+    let req = target.req_id;
+    let mut target_hidden = prefill_prompt(target, prompt)?;
+    let mut prefix: Vec<u32> = prompt.to_vec();
+    let mut generated: Vec<u32> = Vec::new();
+
+    let mut drafter = NgramDrafter::new(config.ngram_size);
+    drafter.observe(prompt);
+
+    let mut gamma = clamp_gamma(config.gamma, config);
+    let mut ema = config.acceptance_target.clamp(0.0, 1.0);
+    let mut proposed_total = 0u64;
+    let mut accepted_total = 0u64;
+    let mut rounds = 0u64;
+
+    while generated.len() < config.max_tokens {
+        let base_pos = prefix.len();
+        let drafted = drafter.propose(&prefix, gamma);
+
+        if drafted.is_empty() {
+            // Cold start / no match: sample one token straight from the target.
+            let tok = sample_from_hidden(target, &target_hidden, &prefix);
+            target_hidden = target.forward_transformer(tok, base_pos, req)?;
+            prefix.push(tok);
+            generated.push(tok);
+            drafter.observe(&prefix);
+            if target.tokenizer.is_special(tok) {
+                break;
+            }
+            continue;
+        }
+
+        let (emitted, accepted, hidden) = if config.use_batched_verify && drafted.len() > 1 {
+            match verify_batched(target, &target_hidden, &drafted, base_pos, req, &prefix) {
+                Ok(v) => v,
+                Err(_) => {
+                    let _ = target.kv_store.truncate_request(req, base_pos);
+                    target.reset_decode_caches(req);
+                    verify_sequential(target, &target_hidden, &drafted, base_pos, req, &prefix)?
+                }
+            }
+        } else {
+            verify_sequential(target, &target_hidden, &drafted, base_pos, req, &prefix)?
+        };
+
+        rounds += 1;
+        proposed_total += drafted.len() as u64;
+        accepted_total += accepted as u64;
+        ema = update_ema(ema, acceptance_stats(accepted, drafted.len()));
+        gamma = update_gamma(gamma, ema, config);
+
+        let mut stop = false;
+        for tok in &emitted {
+            if generated.len() >= config.max_tokens {
+                break;
+            }
+            generated.push(*tok);
+            prefix.push(*tok);
+            if target.tokenizer.is_special(*tok) {
+                stop = true;
+                break;
+            }
+        }
+        let committed_len = prefix.len();
+        target.kv_store.truncate_request(req, committed_len)?;
+        target.reset_decode_caches(req);
+
+        let mut th = hidden;
+        for pos in (base_pos + accepted)..committed_len {
+            th = target.forward_transformer(prefix[pos], pos, req)?;
+        }
+        target_hidden = th;
+        drafter.observe(&prefix);
+        if stop {
+            break;
+        }
+    }
+
+    Ok((
+        generated,
+        SpeculativeStats {
+            proposed: proposed_total,
+            accepted: accepted_total,
+            rounds,
+            ema_acceptance: ema,
+        },
+    ))
+}
+
+/// Auto-select the drafter based on `config.use_ngram`. This is the entry point
+/// callers should use for hybrid speculation.
+pub fn speculative_decode_auto(
+    target: &mut InferenceEngine,
+    draft: &mut InferenceEngine,
+    prompt: &[u32],
+    config: &SpeculativeConfig,
+) -> Result<(Vec<u32>, SpeculativeStats)> {
+    if config.use_ngram {
+        ngram_speculative_decode_with_stats(target, prompt, config)
+    } else {
+        speculative_decode_with_stats(target, draft, prompt, config)
     }
 }
 
@@ -232,12 +436,16 @@ fn verify_batched(
     // state at base_pos - 1; this costs no KV write.
     let first = sample_from_hidden(target, last_hidden, prefix);
 
+    let hidden_sink = std::sync::Arc::new(std::sync::Mutex::new(vec![None; n]));
     let mut items = Vec::with_capacity(n);
     for (i, &tok) in drafted.iter().enumerate() {
         items.push(DecodeItem {
             req_id,
             token: tok,
             pos: base_pos + i,
+            guided: None,
+            hidden_out: Some(hidden_sink.clone()),
+            hidden_index: i,
             // Use the committed prefix as sampling history to match the
             // sequential verifier's sampling context exactly.
             history: prefix.to_vec(),
@@ -273,13 +481,17 @@ fn verify_batched(
         emitted.push(next[n - 1]);
     }
 
-    // `decode_batch` does not expose hidden states. Recompute the hidden state
-    // at the last KV position the target wrote for the accepted draft tokens;
-    // the caller re-forwards only the unwritten committed tail from there.
-    let mut hidden = last_hidden.to_vec();
-    for i in 0..accepted {
-        hidden = target.forward_transformer(drafted[i], base_pos + i, req_id)?;
-    }
+    // Hidden states for the accepted prefix came free from `decode_batch` via
+    // the side channel — no re-forwarding of accepted tokens is needed.
+    let hidden = if accepted > 0 {
+        hidden_sink
+            .lock()
+            .ok()
+            .and_then(|sink| sink.get(accepted - 1).and_then(|h| h.clone()))
+            .unwrap_or_else(|| last_hidden.to_vec())
+    } else {
+        last_hidden.to_vec()
+    };
     Ok((emitted, accepted, hidden))
 }
 
@@ -332,8 +544,10 @@ pub fn speculative_decode_with_stats(
         debug_assert_eq!(base_pos, draft_pos);
 
         // The draft writes all γ proposals (including soon-to-be-rejected ones)
-        // into its KV table at base_pos..base_pos+γ.
-        let drafted = propose(draft, &draft_hidden, draft_pos, gamma, &prefix)?;
+        // into its KV table at base_pos..base_pos+γ, and returns the hidden state
+        // after each one so accepted prefixes never need re-forwarding.
+        let draft_proposals = propose(draft, &draft_hidden, draft_pos, gamma, &prefix)?;
+        let drafted: Vec<u32> = draft_proposals.iter().map(|(t, _)| *t).collect();
         if std::env::var_os("NVE_SPEC_DEBUG").is_some() {
             eprintln!(
                 "SPEC round={} base={} gamma={} drafted={:?}",
@@ -357,6 +571,7 @@ pub fn speculative_decode_with_stats(
                     // A failed decode_batch may have left speculative K/V behind;
                     // drop it before falling back to the sequential verifier.
                     let _ = target.kv_store.truncate_request(target_req, base_pos);
+                    target.reset_decode_caches(target_req);
                     verify_sequential(
                         target,
                         &target_hidden,
@@ -394,7 +609,8 @@ pub fn speculative_decode_with_stats(
 
         // Commit as many emitted tokens as the budget / EOS allows.
         let mut stop = false;
-        for tok in emitted {
+        for tok in &emitted {
+            let tok = *tok;
             if generated.len() >= config.max_tokens {
                 break;
             }
@@ -415,7 +631,9 @@ pub fn speculative_decode_with_stats(
         target
             .kv_store
             .truncate_request(target_req, committed_len)?;
+        target.reset_decode_caches(target_req);
         draft.kv_store.truncate_request(draft_req, committed_len)?;
+        draft.reset_decode_caches(draft_req);
         target_pos = committed_len;
         draft_pos = committed_len;
 
@@ -431,9 +649,17 @@ pub fn speculative_decode_with_stats(
         }
         target_hidden = th;
 
-        let mut dh = draft_hidden;
-        for pos in base_pos..committed_len {
-            dh = draft.forward_transformer(prefix[pos], pos, draft_req)?;
+        // The draft already forwarded every accepted token in `propose`; its
+        // hidden state after the last accepted one is cached in `draft_proposals`.
+        // Only the single correction/bonus token at base_pos+accepted is new.
+        let mut dh = if accepted > 0 {
+            draft_proposals[accepted - 1].1.clone()
+        } else {
+            draft_hidden
+        };
+        if committed_len > base_pos + accepted {
+            let emit = emitted[accepted];
+            dh = draft.forward_transformer(emit, base_pos + accepted, draft_req)?;
         }
         draft_hidden = dh;
 
@@ -481,6 +707,23 @@ mod tests {
         assert!((acceptance_stats(3, 4) - 0.75).abs() < 1e-6);
         assert!((acceptance_stats(4, 4) - 1.0).abs() < 1e-6);
         assert!((acceptance_stats(0, 4) - 0.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn ngram_drafter_learns_and_proposes() {
+        let mut d = NgramDrafter::new(2);
+        // Teach it that [1,2] is followed by 3 and 4.
+        d.observe(&[1, 2, 3]);
+        d.observe(&[1, 2, 4]);
+        assert_eq!(d.entries(), 1);
+        let first = d.propose(&[9, 1, 2], 4);
+        assert_eq!(first.len(), 4);
+        assert!(first.iter().all(|&t| t == 3 || t == 4));
+        // Round-robin advances to the next continuation.
+        let second = d.propose(&[9, 1, 2], 4);
+        assert_ne!(first, second);
+        // Unseen context yields no proposal.
+        assert!(d.propose(&[7, 8], 4).is_empty());
     }
 
     #[test]

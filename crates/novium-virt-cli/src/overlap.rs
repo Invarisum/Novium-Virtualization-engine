@@ -117,8 +117,8 @@ pub fn run(model: &str, prefill_tokens: usize, decode_tokens: usize) -> Result<(
     }
 
     println!("\noverlap summary:");
-    println!("  short first token: {:?}", short_first.unwrap());
-    println!("  long first token : {:?}", long_first.unwrap());
+    println!("  short first token: {:?}", short_first.unwrap_or_default());
+    println!("  long first token : {:?}", long_first.unwrap_or_default());
     println!("  ticks to finish  : {ticks}");
     if let (Some(s), Some(l)) = (short_first, long_first) {
         if s <= l {

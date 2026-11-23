@@ -99,6 +99,23 @@ fn arg(args: &[String], flag: &str, default: &str) -> String {
         .unwrap_or_else(|| default.to_string())
 }
 
+fn optional(args: &[String], flag: &str) -> Option<String> {
+    args.iter()
+        .position(|a| a == flag)
+        .and_then(|i| args.get(i + 1))
+        .cloned()
+}
+
+fn flag_bool(args: &[String], on: &str, off: &str) -> Option<bool> {
+    if args.iter().any(|a| a == on) {
+        Some(true)
+    } else if args.iter().any(|a| a == off) {
+        Some(false)
+    } else {
+        None
+    }
+}
+
 fn load_engine(
     path: &str,
     tiered: bool,
@@ -242,6 +259,22 @@ async fn main() -> Result<()> {
             let decode: usize = arg(&args, "--decode-tokens", "8").parse()?;
             overlap::run(&model_path, prefill, decode)?;
         }
+        "spec-bench" => {
+            let target = arg(&args, "--model", "");
+            let draft = arg(&args, "--draft", "");
+            if target.is_empty() || draft.is_empty() {
+                return Err(anyhow!("spec-bench requires --model and --draft"));
+            }
+            let prompt = arg(&args, "--prompt", "The capital of France is");
+            let decode: usize = arg(&args, "--decode-tokens", "32").parse()?;
+            let gamma: usize = arg(&args, "--gamma", "4").parse()?;
+            let runs: usize = arg(&args, "--runs", "2").parse()?;
+            let batched = !args.iter().any(|a| a == "--sequential");
+            let ngram = args.iter().any(|a| a == "--ngram");
+            bench::spec_bench(
+                &target, &draft, &prompt, decode, gamma, runs, batched, ngram,
+            )?;
+        }
         "bench" => {
             let model_path = arg(&args, "--model", "");
             if model_path.is_empty() {
@@ -253,6 +286,66 @@ async fn main() -> Result<()> {
             let runs: usize = arg(&args, "--runs", "3").parse()?;
             let compare = args.iter().any(|a| a == "--compare");
             bench::run(&model_path, &prompt, prefill, decode, runs, compare)?;
+        }
+        "speed-check" => {
+            let model_path = arg(&args, "--model", "Qwen3-0.6B-IQ4_NL.gguf");
+            let threads: usize = arg(&args, "--threads", "6").parse()?;
+            let runs: usize = arg(&args, "--runs", "5").parse()?;
+            bench::speed_check(&model_path, threads, runs, &args)?;
+        }
+        "control" => {
+            let model_path = arg(&args, "--model", "");
+            if model_path.is_empty() {
+                return Err(anyhow!("--model <file.gguf> required"));
+            }
+            let mut engine = load_engine(&model_path, false, 2048, None)?;
+            let control = novium_virt_serve::EngineControl {
+                temperature: optional(&args, "--temperature")
+                    .map(|s| s.parse())
+                    .transpose()?,
+                kv_quantized: flag_bool(&args, "--kv-quant", "--no-kv-quant"),
+                fused_qkv: flag_bool(&args, "--fused-qkv", "--no-fused-qkv"),
+                fusion_enabled: flag_bool(&args, "--fusion", "--no-fusion"),
+                gpu_attention: flag_bool(&args, "--gpu-attention", ""),
+                tensor_parallel: optional(&args, "--tensor-parallel")
+                    .map(|s| s.parse())
+                    .transpose()?,
+                cpu_priority: optional(&args, "--cpu-priority")
+                    .map(|s| s.parse())
+                    .transpose()?,
+                max_tokens: optional(&args, "--max-tokens")
+                    .map(|s| s.parse())
+                    .transpose()?,
+                attention_window: optional(&args, "--attn-window")
+                    .map(|s| s.parse())
+                    .transpose()?,
+                compact_budget_tokens: optional(&args, "--compact-budget")
+                    .map(|s| s.parse())
+                    .transpose()?,
+                compact_keep_first: optional(&args, "--compact-keep-first")
+                    .map(|s| s.parse())
+                    .transpose()?,
+                compact_keep_recent: optional(&args, "--compact-keep-recent")
+                    .map(|s| s.parse())
+                    .transpose()?,
+                compact_trigger_ratio: optional(&args, "--compact-trigger-ratio")
+                    .map(|s| s.parse())
+                    .transpose()?,
+                compact_score_decay: optional(&args, "--compact-score-decay")
+                    .map(|s| s.parse())
+                    .transpose()?,
+                speculative: None,
+            };
+            engine.apply_control(&control)?;
+            println!(
+                "control: temperature={} kv_quantized={} fused_qkv={} fusion={} tensor_parallel={} cpu_priority={}",
+                engine.params.temperature,
+                engine.kv_quantized,
+                engine.fused_qkv,
+                engine.fusion_enabled,
+                engine.tensor_parallel,
+                engine.cpu_priority,
+            );
         }
         "feature-check" => {
             let model_path = arg(&args, "--model", "");
@@ -275,16 +368,16 @@ async fn main() -> Result<()> {
                 .iter()
                 .enumerate()
                 .max_by(|a, b| a.1.total_cmp(b.1))
-                .unwrap()
-                .0 as u32;
+                .map(|(i, _)| i as u32)
+                .unwrap_or(0);
             let h1 = engine.forward_transformer(t0, ids.len(), engine.req_id)?;
             let l1 = engine.logits(&h1);
             let t1 = l1
                 .iter()
                 .enumerate()
                 .max_by(|a, b| a.1.total_cmp(b.1))
-                .unwrap()
-                .0 as u32;
+                .map(|(i, _)| i as u32)
+                .unwrap_or(0);
             println!("sequential t0={} t1={}", t0, t1);
 
             let mut eng2 = load_engine(&model_path, false, 2048, None)?;
@@ -296,6 +389,9 @@ async fn main() -> Result<()> {
                 pos: ids.len(),
                 history: ids.clone(),
                 params: eng2.params.clone(),
+                guided: None,
+                hidden_out: None,
+                hidden_index: 0,
             }];
             let out = eng2.decode_batch(&mut items)?;
             println!("batch     t0={} t1={}", t0, out[0]);
@@ -303,7 +399,7 @@ async fn main() -> Result<()> {
             let w = engine
                 .model
                 .tensor_f32("blk.0.attn_q.weight")
-                .unwrap()
+                .ok_or_else(|| anyhow!("missing blk.0.attn_q.weight"))?
                 .into_owned();
             let xv = vec![0.5f32; 1024];
             let a = novium_virt_llm::graph::attention::matvec(&xv, &w, 1024, 2048);
@@ -410,7 +506,7 @@ async fn main() -> Result<()> {
             let xn = novium_virt_llm::graph::rms_norm(&e, &norm, cfg.rms_norm_eps);
             let w = model
                 .tensor_f32(&format!("blk.{}.attn_q.weight", layer))
-                .expect("q weight")
+                .ok_or_else(|| anyhow!("missing q weight for layer {layer}"))?
                 .into_owned();
             let out_dim = cfg.num_heads * cfg.head_dim;
             let q = novium_virt_llm::graph::attention::matvec(&xn, &w, dim, out_dim);
@@ -562,6 +658,38 @@ async fn main() -> Result<()> {
                 edge,
             )?;
             engine.params.temperature = temperature;
+            if let Some(budget) = optional(&args, "--compact-budget") {
+                let control = novium_virt_serve::EngineControl {
+                    compact_budget_tokens: Some(budget.parse()?),
+                    compact_keep_first: optional(&args, "--compact-keep-first")
+                        .map(|s| s.parse())
+                        .transpose()?,
+                    compact_keep_recent: optional(&args, "--compact-keep-recent")
+                        .map(|s| s.parse())
+                        .transpose()?,
+                    ..Default::default()
+                };
+                engine.apply_control(&control)?;
+            }
+            // Extended samplers (KoboldCpp / Aphrodite-style).
+            let dry = arg(&args, "--dry-multiplier", "0")
+                .parse::<f32>()
+                .unwrap_or(0.0);
+            engine.params.dry_multiplier = dry;
+            engine.params.dry_penalty_last_n = if dry > 0.0 { 256 } else { 0 };
+            engine.params.xtc_probability =
+                arg(&args, "--xtc-probability", "0").parse().unwrap_or(0.0);
+            engine.params.xtc_threshold =
+                arg(&args, "--xtc-threshold", "0.1").parse().unwrap_or(0.1);
+            engine.params.mirostat = arg(&args, "--mirostat", "0").parse().unwrap_or(0);
+            engine.params.mirostat_tau = arg(&args, "--mirostat-tau", "5").parse().unwrap_or(5.0);
+            engine.params.mirostat_eta = arg(&args, "--mirostat-eta", "0.1").parse().unwrap_or(0.1);
+            engine.params.top_a = arg(&args, "--top-a", "0").parse().unwrap_or(0.0);
+            engine.params.dynatemp_min = arg(&args, "--dynatemp-min", "0").parse().unwrap_or(0.0);
+            engine.params.dynatemp_max = arg(&args, "--dynatemp-max", "1").parse().unwrap_or(1.0);
+            engine.params.dynatemp_exponent = arg(&args, "--dynatemp-exponent", "1")
+                .parse()
+                .unwrap_or(1.0);
             let guided_json = arg(&args, "--guided-json", "");
             let guided_regex = arg(&args, "--guided-regex", "");
             let guided_file = arg(&args, "--guided-json-file", "");
@@ -578,6 +706,13 @@ async fn main() -> Result<()> {
                 engine.set_guided(Some(&novium_virt_llm::sampling::guided::GuidedMode::Regex(
                     guided_regex,
                 )))?;
+            } else {
+                let guided_ebnf = arg(&args, "--guided-ebnf", "");
+                if !guided_ebnf.is_empty() {
+                    engine.set_guided(Some(
+                        &novium_virt_llm::sampling::guided::GuidedMode::Ebnf(guided_ebnf),
+                    ))?;
+                }
             }
             if !args.iter().any(|a| a == "--edge") {
                 engine.tensor_parallel = arg(&args, "--tensor-parallel", "1").parse()?;
@@ -606,6 +741,10 @@ async fn main() -> Result<()> {
                 };
                 let out = engine.speculative_decode(&mut draft, &tokens, &cfg)?;
                 println!("{}", engine.tokenizer.decode(&out));
+            }
+            if engine.compactor.enabled() {
+                let (len, removed) = engine.compactor.stats(engine.req_id);
+                eprintln!("compact: retained={len} removed_logical={removed}");
             }
         }
         "serve" => {

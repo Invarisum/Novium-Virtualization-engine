@@ -9,6 +9,8 @@
 //! packed Q8_0 bytes; use [`PagedKvStore::get_kv_f32`] / [`PagedKvStore::put_kv_f32`]
 //! to access values as f32.
 
+pub mod warm;
+
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::time::Instant;

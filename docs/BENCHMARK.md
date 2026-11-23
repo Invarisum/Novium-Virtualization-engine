@@ -6,6 +6,28 @@ Release build on Intel i5-8500 (6 cores, AVX2/FMA/F16C). Reproduce with:
 nve bench --model Qwen3-0.6B-IQ4_NL.gguf --prefill-tokens 128 --decode-tokens 16 --runs 2 --compare
 ```
 
+## CPU lever A/B ledger (clean host, 64 decode tokens)
+
+Every remaining CPU optimization was implemented behind a flag and A/B tested
+rather than assumed. Timings include model load (~10 s), so differences are
+conservative.
+
+| Lever | Flag | 64-token time | Verdict |
+|---|---|---:|---|
+| f16 weight cache + 6 threads (default) | — | 12.3–12.7 s | **baseline** |
+| Native quantized matvec (Q4_K/IQ4) | `NVE_NATIVE_QUANT=1` | 15.9 s | **slower** — per-token dequant costs more than the 2× bandwidth saving. Kept for memory-constrained hosts. |
+| Cache-set row padding (stride +32 f16) | `NVE_WEIGHT_PAD=1` | 12.9 s | **no win** (~2% slower) |
+| Fused norm+matvec | `--fusion` | 12.6 s | **no win** (~2% slower) |
+| Attention-guided compaction | `--compact-budget` | 23.1 s / 128 tok | **free** (23.4 s uncompacted) |
+| Exact i16 batch-invariant | `NVE_BATCH_INVARIANT=1` | 11.7 s / 48 tok | **win for determinism**: 2-thread and 6-thread outputs byte-identical; only ~7% slower than normal (was ~1.6× with the old 1-thread fallback) |
+
+Also added an AVX-512 VNNI `dot_i16` path (`_mm512_dpwssd_epi32`) — compiles
+but cannot be measured on this Coffee Lake host (no AVX-512).
+
+**Conclusion:** on this CPU the f16 cache + 6 threads is genuinely near the
+floor for the measured workload. The remaining flags are kept as opt-in
+capabilities for other hardware, not claimed as wins here.
+
 ## Current results
 
 128-token prompt, 16 generated tokens, 2 runs (median):
@@ -54,29 +76,37 @@ The original path did ~0.15–0.62 tok/s decode and ~1.3 tok/s prefill. Key fixe
    Microbenchmark: 15 → 142 GMAC/s (~9.5x).
 
 Output remains correct: all four GGUFs match llama.cpp b12359 logits
-(cosine 0.9987–0.99999, argmax `12095` `" Paris"`), and the full 32-check
+(cosine 0.9987–0.99999, argmax `12095` `" Paris"`), and the full 36-check
 feature audit passes.
 
 ## Memory-bandwidth analysis (decode)
 
-At ~1.15 GB of f16 weights per token (840 MB layers + 311 MB head), dual-channel
-DDR4-2666 (~34 GB/s realistic) implies a ~25–30 tok/s ceiling. Measured:
+**Correction:** the earlier "head 25 GB/s vs layers 7 GB/s" figures were
+measurement artifacts from a host loaded with a VM, browsers and a game. On a
+clean host (9% background load), the `NVE_BENCH_MICRO=1` kernel microbenchmark
+shows the *same* f16 matvec kernel reaching similar bandwidth at both sizes:
 
-- **Head projection**: 311 MB in ~12 ms ⇒ **~25 GB/s** — essentially at the
-  memory ceiling.
-- **28 transformer layers**: 840 MB in ~115 ms ⇒ **~7 GB/s** — only ~20% of
-  available bandwidth.
+| Shape | Threads | Bandwidth |
+|---|---:|---:|
+| q (1024×2048) | 6 | ~51 GB/s |
+| head (1024×151936) | 6 | ~27 GB/s |
 
-The gap is dispatch granularity: each layer issues 7 matvecs × 6 worker jobs,
-so ~1176 small pool jobs per token; each worker streams only 0.3–3 MB per job.
-A fused Q/K/V and gate/up dispatch (3 matvecs per pool round) was tried and
-made decode *worse* (~6.4 vs 8.0 tok/s), apparently from cache thrashing across
-three concurrent weight working sets. Single-threaded layers were also slower.
+Head and layers are within a factor of ~2, both close to this host's effective
+memory ceiling. The real bottleneck is **thread count**: 6 workers gives ~1.5×
+the bandwidth of 3 for both shapes. `matvec_threads()` now defaults to detected
+cores capped at 6 (was fixed at 3). Clean-host decode throughput improved from
+~13.7 to **~16 tok/s** (BF16, 32-token generation).
 
-Reaching the theoretical 20+ tok/s needs a deeper redesign (fused per-layer
-kernels or multi-token verification), not just SIMD tuning. Note also that the
-measurement host runs a competing `qemu-system-x86_64` VM and browsers, so
-short-run numbers vary substantially (4–8 tok/s observed).
+The original narrative below is retained for context but the "gap" it describes
+was not reproducible:
+
+- ~~Head projection: 311 MB in ~12 ms ⇒ ~25 GB/s — at the memory ceiling.~~
+- ~~28 transformer layers: 840 MB in ~115 ms ⇒ ~7 GB/s — only ~20% of bandwidth.~~
+
+Earlier attempts to "fix the gap" with fused Q/K/V buffers and software
+prefetch were based on those loaded-host numbers and were correctly reverted
+(they measured slower). The actionable finding was simply the worker count;
+memory bandwidth itself is near its ceiling on this host.
 
 ### Structural experiments
 
@@ -107,3 +137,37 @@ short-run numbers vary substantially (4–8 tok/s observed).
   queues both kinds of work, then asserts urgent jobs run first. On an idle
   host performance matches the old fixed-pool scheduler; under mixed load the
   priority lanes prevent decode starvation.
+
+## Late CPU optimizations (f16 batched decode, per-phase threads)
+
+- **Batched decode f16 path:** `parallel_linear` now uses the f16 weight cache
+  via a new `linear_batch_f16` GEMM (F16C + AVX2). Previously batched decode
+  (used by the HTTP server) ran the old f32 GEMM while only single-token decode
+  used f16.
+- **Per-phase thread counts:** `NVE_THREADS` (default 3) controls single-token
+  decode GEMV; `NVE_BATCH_THREADS` (default: detected cores, capped at 6)
+  controls prefill/batched GEMM. GEMM scales with cores; GEMV is memory-bound
+  and prefers fewer workers.
+- **`silu_mul_into`** AVX2 kernel is now used in `decode_batch` (was inline scalar).
+
+## Speculative decoding: measured, not faster on this host
+
+```
+nve spec-bench --model Qwen3-0.6B-BF16.gguf --draft Qwen3-0.6B-UD-Q4_K_XL.gguf \
+  --prompt "The capital of France is" --decode-tokens 32 --gamma 4 --runs 3
+```
+
+Target BF16 (1200 MB), draft UD-Q4_K_XL (405 MB) — acceptance **84%**, yet
+speculative was **2–3× slower** than greedy (greedy 9–11 tok/s vs spec 3–4 tok/s).
+Two structural inefficiencies were found and fixed:
+- the draft re-forwarded every accepted token after `propose` had already
+  computed those hidden states (now cached via `propose`'s return value);
+- `verify_batched` re-forwarded the accepted prefix because `decode_batch`
+  didn't expose hidden states (now captured via a side channel in `DecodeItem`).
+
+After the fixes spec improved from ~2.4 to ~3.7 tok/s but still loses to greedy:
+the draft is only 3× smaller and shares the same 151936-token output head
+(~311 MB f16), so drafting costs nearly as much as the target work it saves.
+A genuinely tiny draft model (few layers, small vocab) is required for CPU
+speculation to pay off. `--sequential` verification was also tested and was
+not better.

@@ -24,8 +24,8 @@ use crate::{
     build_prompt, build_prompt_with_tools, extract_tool_calls, next_request_id, tool_prompt,
     ApiError, AppState, ChatCompletionRequest, ChatMessageResponse, Choice, CompletionRequest,
     CompletionResponse, EmbeddingData, EmbeddingRequest, EmbeddingResponse, EmbeddingUsage,
-    GenParams, MessagesContent, MessagesRequest, MessagesResponse, MessagesUsage, Metrics,
-    ModelInfo, ModelList, ReasoningParser, RerankRequest, RerankResponse, RerankResult,
+    EngineControl, GenParams, MessagesContent, MessagesRequest, MessagesResponse, MessagesUsage,
+    Metrics, ModelInfo, ModelList, ReasoningParser, RerankRequest, RerankResponse, RerankResult,
     ServerLimits, StreamEvent, Usage,
 };
 
@@ -743,6 +743,7 @@ async fn dispatch(request: &Request, state: &Arc<AppState>, peer: &SocketAddr) -
         ("POST", "/v1/messages") => handle_messages(request, state).await,
         ("POST", "/v1/embeddings") => handle_embeddings(request, state),
         ("POST", "/v1/rerank") => handle_rerank(request, state),
+        ("POST", "/v1/engine/control") => handle_engine_control(request, state),
         ("GET", "/metrics") => Response::text(200, state.metrics.render()),
         (_, path) if is_known_path(path) => error(405, "method not allowed"),
         _ => error_coded(404, novium_errors::E_IO_NOT_FOUND, "not found"),
@@ -763,6 +764,7 @@ fn is_known_path(path: &str) -> bool {
             | "/v1/messages"
             | "/v1/embeddings"
             | "/v1/rerank"
+            | "/v1/engine/control"
             | "/metrics"
     )
 }
@@ -824,6 +826,17 @@ fn prepare_chat(request: &Request, state: &AppState) -> std::result::Result<Prep
         model,
         params: parsed.into_gen_params(),
     })
+}
+
+fn handle_engine_control(request: &Request, state: &Arc<AppState>) -> Response {
+    let control: EngineControl = match serde_json::from_slice(&request.body) {
+        Ok(control) => control,
+        Err(err) => return error(400, format!("invalid control request: {err}")),
+    };
+    match state.generator.apply_control(control) {
+        Ok(()) => Response::json(200, json!({ "status": "ok" })),
+        Err(err) => error(500, format!("control failed: {err}")),
+    }
 }
 
 fn handle_embeddings(request: &Request, state: &Arc<AppState>) -> Response {

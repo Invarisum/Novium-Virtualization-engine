@@ -10,6 +10,7 @@ pub use engine::batch::{BatchConfig, BatchEngine, Stats as BatchStats};
 
 #[cfg(feature = "python")]
 pub mod python;
+pub mod rag;
 
 pub use engine::InferenceEngine;
 pub use model::{Model, ModelConfig};

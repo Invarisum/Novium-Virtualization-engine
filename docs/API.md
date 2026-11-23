@@ -86,10 +86,24 @@ Status codes used by the server: `200 OK`, `400 Bad Request`, `404 Not Found`,
 | `GET` | `/ws` | WebSocket streaming (when enabled) |
 | TCP | binary `NVP1` | Compact framed binary protocol (separate listener) |
 
-### Guided decoding (CLI)
+### Guided decoding
 
-The HTTP API accepts a `response_format` field but does not yet wire it to
-constrained sampling. For constrained generation use the CLI:
+`response_format` on `POST /v1/chat/completions` (and `output_format` on
+`/v1/messages`) is parsed into a per-request constraint and applied during
+sampling. Supported forms:
+
+```json
+{"type": "json_object"}
+{"type": "json_schema", "json_schema": {"schema": { ... }}}
+{"type": "regex", "pattern": "[0-9]{3}-[0-9]{2}"}
+```
+
+JSON-schema output is forced to a JSON value (an object schema forces `{`);
+whitespace-only tokens are rejected. The constraint is tracked **per request**
+in the batch engine, so multiple requests with different schemas do not
+corrupt each other.
+
+Equivalent CLI flags:
 
 ```powershell
 nve generate --model model.gguf --guided-json-file schema.json \

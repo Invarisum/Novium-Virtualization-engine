@@ -72,6 +72,53 @@ pub struct GenParams {
     pub stop: Option<Vec<String>>,
     pub stream: Option<bool>,
     pub logprobs: Option<usize>,
+    /// Constrained-decoding request, translated from OpenAI `response_format`
+    /// (or the `{"type":"regex","pattern":...}` extension).
+    pub guided: Option<GuidedSpec>,
+    // --- Extended samplers (KoboldCpp / Aphrodite-style) ---
+    pub dry_multiplier: Option<f32>,
+    pub xtc_probability: Option<f32>,
+    pub xtc_threshold: Option<f32>,
+    pub mirostat: Option<u8>,
+    pub mirostat_tau: Option<f32>,
+    pub mirostat_eta: Option<f32>,
+    pub top_a: Option<f32>,
+    pub dynatemp_min: Option<f32>,
+    pub dynatemp_max: Option<f32>,
+    pub dynatemp_exponent: Option<f32>,
+}
+
+/// Transport-level description of a constrained-decoding requirement. Kept in
+/// the stateless serve crate; the LLM crate translates it to a GuidedState.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub enum GuidedSpec {
+    /// JSON Schema document (serialized object).
+    Json(String),
+    /// Regular expression pattern.
+    Regex(String),
+    /// EBNF grammar.
+    Ebnf(String),
+}
+
+/// Parse an OpenAI-style `response_format` value into a GuidedSpec.
+pub fn guided_from_response_format(value: &Value) -> Option<GuidedSpec> {
+    let ty = value.get("type")?.as_str()?;
+    match ty {
+        "json_object" => Some(GuidedSpec::Json(r#"{"type":"object"}"#.to_string())),
+        "json_schema" => value
+            .get("json_schema")
+            .and_then(|s| s.get("schema"))
+            .map(|s| GuidedSpec::Json(s.to_string())),
+        "regex" => value
+            .get("pattern")
+            .and_then(|p| p.as_str())
+            .map(|p| GuidedSpec::Regex(p.to_string())),
+        "ebnf" => value
+            .get("grammar")
+            .and_then(|p| p.as_str())
+            .map(|p| GuidedSpec::Ebnf(p.to_string())),
+        _ => None,
+    }
 }
 
 /// One incremental piece of generated text emitted by a [`TextGenerator`].
@@ -84,6 +131,37 @@ pub struct StreamEvent {
 }
 
 /// Implemented by an inference engine to feed the HTTP layer.
+/// Runtime engine controls, shared by the HTTP `/v1/engine/control` route and
+/// the CLI `nve control` command. `None` fields are left unchanged.
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct EngineControl {
+    pub temperature: Option<f32>,
+    pub kv_quantized: Option<bool>,
+    pub fused_qkv: Option<bool>,
+    pub fusion_enabled: Option<bool>,
+    pub gpu_attention: Option<bool>,
+    pub tensor_parallel: Option<usize>,
+    pub cpu_priority: Option<i32>,
+    pub max_tokens: Option<usize>,
+    pub attention_window: Option<usize>,
+    /// Attention-guided KV compaction budget (0 disables compaction).
+    pub compact_budget_tokens: Option<usize>,
+    pub compact_keep_first: Option<usize>,
+    pub compact_keep_recent: Option<usize>,
+    pub compact_trigger_ratio: Option<f32>,
+    pub compact_score_decay: Option<f32>,
+    pub speculative: Option<SpeculativeControl>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct SpeculativeControl {
+    pub enabled: Option<bool>,
+    pub use_ngram: Option<bool>,
+    pub ngram_size: Option<usize>,
+    pub gamma: Option<usize>,
+    pub max_tokens: Option<usize>,
+}
+
 pub trait TextGenerator: Send + Sync + 'static {
     fn model_name(&self) -> &str;
     fn generate_stream(
@@ -104,6 +182,12 @@ pub trait TextGenerator: Send + Sync + 'static {
     /// compiling unchanged; implementors that support embeddings can override it.
     fn embed(&self, _texts: Vec<String>) -> anyhow::Result<Vec<Vec<f32>>> {
         Err(anyhow::anyhow!("embeddings not supported"))
+    }
+
+    /// Apply runtime controls. Default: unsupported (generators that wrap an
+    /// `InferenceEngine` override this).
+    fn apply_control(&self, _control: EngineControl) -> anyhow::Result<()> {
+        Err(anyhow::anyhow!("engine control not supported"))
     }
 }
 
@@ -874,6 +958,8 @@ pub struct MessagesRequest {
     pub top_p: Option<f32>,
     pub top_k: Option<usize>,
     pub stop: Option<OneOrMany<String>>,
+    /// Anthropic-style output-format hint; parsed like OpenAI response_format.
+    pub output_format: Option<Value>,
 }
 
 impl MessagesRequest {
@@ -907,6 +993,7 @@ impl MessagesRequest {
             None,
             None,
             None,
+            self.output_format.as_ref(),
         )
     }
 }
@@ -931,6 +1018,7 @@ fn params_from(
     logprobs: Option<usize>,
     frequency_penalty: Option<f32>,
     presence_penalty: Option<f32>,
+    response_format: Option<&Value>,
 ) -> GenParams {
     GenParams {
         temperature,
@@ -945,6 +1033,19 @@ fn params_from(
         stop: stop.map(OneOrMany::into_vec),
         stream,
         logprobs,
+        guided: response_format.and_then(guided_from_response_format),
+        // Extended samplers are wired via GenParams directly (HTTP request
+        // structs currently expose the standard OpenAI knobs).
+        dry_multiplier: None,
+        xtc_probability: None,
+        xtc_threshold: None,
+        mirostat: None,
+        mirostat_tau: None,
+        mirostat_eta: None,
+        top_a: None,
+        dynatemp_min: None,
+        dynatemp_max: None,
+        dynatemp_exponent: None,
     }
 }
 
@@ -961,6 +1062,7 @@ impl CompletionRequest {
             self.logprobs,
             self.frequency_penalty,
             self.presence_penalty,
+            None,
         )
     }
 }
@@ -978,6 +1080,7 @@ impl ChatCompletionRequest {
             self.logprobs,
             self.frequency_penalty,
             self.presence_penalty,
+            self.response_format.as_ref(),
         )
     }
 }
