@@ -18,17 +18,54 @@ Use medians from repeated runs and keep the power/clock state in the report.
 
 ## Decode: bandwidth-bound ceiling
 
+### Byte budget per token
 - Weights resident as f16: 880.8 MB across 28 layers + 311.2 MB output head =
   **1.192 GB read per token**.
-- Measured effective weight rate: ~42.6 GB/s over the full step; individual
-  kernels reach 48.9 GB/s (gate/up) and 52.7 GB/s (head).
-- At 80 GB/s theoretical peak the same path would give ~14.9 ms → 67 tok/s;
-  realistically 35–37 tok/s is the ceiling for f16 streaming on this card.
-- llama.cpp CUDA reaches 63 tok/s with the original 4.5-bit IQ4_NL weights
-  (~0.36 GB/token). NVE's low-bit experiments were slower on Maxwell because
-  there is no DP4A/integer dot product; see `cxx/cuda/README.md`.
-- Attention is no longer a decode bottleneck (~2 ms at ctx 128 after the
-  four-warp split); host work is ~0.2 ms; small kernels ~1.6 ms.
+- Measured effective weight rate over a full step: ~42.6 GB/s (28.0 ms/token
+  at ctx 105 → 35.7 tok/s). Individual kernels reach 48.9 GB/s (gate/up) and
+  52.7 GB/s (output head).
+- Reaching 40 tok/s requires 25.0 ms → **47.7 GB/s effective**, i.e. ~12%
+  above current. At the advertised 80 GB/s the same path would give 14.9 ms →
+  67 tok/s, but sustained clocks under the 17 W envelope are far below peak.
+
+### Measured decode sweep (16 steps, 2 warm-up, `NVE_PROFILE=1`)
+| context | ms/token | tok/s |
+|---:|---:|---:|
+| 1 | 29.2 | 34.3 |
+| 32 | 28.5 | 35.1 |
+| 64 | 33.2 | 30.2 |
+| 105 | 30.0 | 33.3 |
+| 128 | 33.9 | 29.5 |
+
+The long-context drop is attention/KV growth, not host work. Serialized
+category timings at ctx 105: projections ~14 ms, other small kernels ~13 ms,
+attention+KV ~2 ms (four-warp shared-memory kernel), host/transfers ~0.2 ms.
+
+### Comparison with llama.cpp CUDA (same GGUF, `-ngl 99`)
+| Engine | decode t/s | weight bytes read |
+|---|---:|---:|
+| NVE (f16 resident) | 30–35 | 1.192 GB/token |
+| llama.cpp CUDA | 63.3 ± 2.4 (tg32) | ~0.36 GB/token (4.5-bit IQ4_NL) |
+| llama.cpp CPU (6 threads) | 8.4 ± 0.1 (tg128) | n/a |
+
+NVE decode is ~0.5x of llama.cpp CUDA but ~4x faster than llama.cpp CPU.
+
+### Why low-bit has not helped yet
+| GEMV format (gate/up shape 1024→3072) | latency | effective BW |
+|---|---:|---:|
+| f16 (current decode) | 0.133 ms | 47.3 GB/s |
+| repacked IQ4_NL + codebook | 0.312 ms | 6.3 GB/s |
+| expanded INT8 codebook + f16 scale | 0.382 ms | 9.3 GB/s |
+
+Maxwell has no DP4A/integer dot product, so nibble unpack and codebook lookup
+cost more than the saved bytes. A compressed KV cache would help long contexts
+but attention is only ~2 ms at ctx 128, so it is not the current limiter.
+
+### Practical conclusion
+On the current f16 streaming path, 30–37 tok/s is the hardware ceiling on this
+card. Materially better decode needs fewer bytes per token (a low-bit kernel
+that actually beats f16 here) or more tokens verified per weight read
+(speculative/MTP); see `docs/ROADMAP.md`.
 
 ## Prefill: compute-bound, solved for this target
 
