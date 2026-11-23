@@ -10,6 +10,8 @@ and this project adheres to [Semantic Versioning](docs/SEMVER.md).
 
 ### Added
 
+- `docs/GPU_HARDWARE_LIMITS.md`: measured decode bandwidth ceiling, prefill
+  throughput, thermal/power/clock limits, and llama.cpp parity comparison.
 - Full CUDA inference path: `GpuInferenceEngine` runs the entire dense GGUF
   transformer on NVIDIA GPUs (f16 weights, matvec, norms, RoPE, KV cache,
   attention, SwiGLU, head) with `--gpu-inference`.

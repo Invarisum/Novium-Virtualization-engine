@@ -108,7 +108,9 @@ is **not** used by the current engine. Measured steady-state decode on this
 experiments were slower than f16 (see `cxx/cuda/README.md`), so f16 remains the
 projection format.
 `crates/novium-virt-llm/examples/gpu_debug.rs` prints GPU top-5 logits for a
-prompt if you need to compare against the CPU path.
+prompt if you need to compare against the CPU path. Measured hardware limits,
+llama.cpp comparison and reproduction commands are in
+[docs/GPU_HARDWARE_LIMITS.md](docs/GPU_HARDWARE_LIMITS.md).
 
 ## LLM inference and HTTP serving
 
