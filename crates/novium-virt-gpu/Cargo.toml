@@ -4,6 +4,12 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+# Load a build-time fatbin with native cubins for every CUDA 12.9 GPU.
+# Requires cxx/cuda/kernels.fatbin (see cxx/cuda/Makefile). When disabled the
+# embedded sm_50 PTX is JIT-ed by the driver, which also runs on newer GPUs.
+cuda-fatbin = []
+
 [dependencies]
 novium-virt-core.workspace = true
 novium-virt-kernels.workspace = true

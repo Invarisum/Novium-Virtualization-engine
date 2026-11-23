@@ -1,0 +1,1090 @@
+//! Full CUDA inference path for dense GGUF models.
+//!
+//! Unlike `gpu_attention`, which only offloads attention, this engine keeps
+//! every transformer op — norms, projections, RoPE, KV cache, attention,
+//! SwiGLU, residual adds and the output head — on the NVIDIA GPU. Weights are
+//! dequantized once on the host, converted to f16, and uploaded to VRAM.
+//! Everything else is f32 and stays resident on the device.
+
+use anyhow::{anyhow, bail, ensure, Result};
+use novium_virt_gpu::{ComputeBackend, CudaBackend, DmaBuf};
+use std::collections::HashMap;
+
+use super::layer_tensor_names;
+use crate::model::quant::{dequantize, f32_to_f16};
+use crate::model::{Model, ModelConfig};
+
+/// Bound the device KV cache so a 2 GB Maxwell card has room for weights.
+const KV_TOKENS: usize = 1024;
+
+fn f16_to_f32(h: u16) -> f32 {
+    let sign = ((h >> 15) & 1) as u32;
+    let exp = ((h >> 10) & 0x1f) as u32;
+    let frac = (h & 0x3ff) as u32;
+    let bits = if exp == 0 {
+        if frac == 0 {
+            sign << 31
+        } else {
+            let mut e = 113i32;
+            let mut m = frac;
+            while m & 0x400 == 0 {
+                m <<= 1;
+                e -= 1;
+            }
+            (sign << 31) | ((e as u32) << 23) | ((m & 0x3ff) << 13)
+        }
+    } else if exp == 31 {
+        (sign << 31) | 0x7f80_0000 | (frac << 13)
+    } else {
+        (sign << 31) | ((exp + 112) << 23) | (frac << 13)
+    };
+    f32::from_bits(bits)
+}
+
+fn f16_bytes(values: &[f32]) -> Vec<u8> {
+    values
+        .iter()
+        .flat_map(|&v| f32_to_f16(v).to_le_bytes())
+        .collect()
+}
+
+/// Pack weights as 32-value blocks: one f16 scale followed by 16 bytes of
+/// signed 4-bit values (two per byte, low nibble first). The GEMV kernel
+/// dequantizes in registers, so decode reads ~0.56 B/weight instead of 2 B.
+fn f32_to_q4(values: &[f32]) -> Vec<u8> {
+    let blocks = values.len().div_ceil(32);
+    let mut out = Vec::with_capacity(blocks * 20);
+    let mut chunk = [0f32; 32];
+    for b in 0..blocks {
+        let n = (values.len() - b * 32).min(32);
+        chunk[..n].copy_from_slice(&values[b * 32..b * 32 + n]);
+        chunk[n..].fill(0.0);
+        let max_abs = chunk.iter().fold(0f32, |m, v| m.max(v.abs()));
+        let scale = (max_abs / 7.0).max(1e-8);
+        out.extend_from_slice(&f32_to_f16(scale).to_le_bytes());
+        out.extend_from_slice(&[0u8; 2]); // pad so nibble data is 4-byte aligned
+        let mut packed = [0u8; 16];
+        for (i, &v) in chunk.iter().enumerate() {
+            let q = (v / scale).round().clamp(-7.0, 7.0) as i8;
+            let nibble = (q & 0x0f) as u8;
+            if i % 2 == 0 {
+                packed[i / 2] = nibble;
+            } else {
+                packed[i / 2] |= nibble << 4;
+            }
+        }
+        out.extend_from_slice(&packed);
+    }
+    out
+}
+
+fn f32_bytes(values: &[f32]) -> Vec<u8> {
+    values.iter().flat_map(|&v| v.to_le_bytes()).collect()
+}
+
+/// A dense transformer executing entirely on a CUDA device.
+pub struct GpuInferenceEngine<'a> {
+    model: &'a Model,
+    cfg: ModelConfig,
+    backend: CudaBackend,
+    weights: HashMap<String, DmaBuf>,
+    embed_f16: Vec<u8>,
+    kv: Vec<(DmaBuf, DmaBuf)>,
+    table: DmaBuf,
+    scratch: HashMap<String, DmaBuf>,
+    dim: usize,
+    q_dim: usize,
+    kv_dim: usize,
+    head_dim: usize,
+    intermediate: usize,
+    vocab: usize,
+    debug: HashMap<String, Vec<f32>>,
+    /// Reusable f32 scratch for one expanded layer weight at a time.
+    gemm_scratch: DmaBuf,
+    prefill_cublas: bool,
+}
+
+impl<'a> GpuInferenceEngine<'a> {
+    /// Upload the model to device memory. Fails clearly for unsupported
+    /// (MoE / MLA / sparse) models instead of silently using the CPU.
+    pub fn new(model: &'a Model) -> Result<Self> {
+        let cfg = model.config().clone();
+        ensure!(
+            cfg.expert_count == 0,
+            "GPU inference does not support MoE models"
+        );
+        ensure!(
+            cfg.q_lora_rank == 0 && cfg.kv_lora_rank == 0,
+            "GPU inference does not support MLA"
+        );
+        ensure!(
+            cfg.sparse_top_k == 0,
+            "GPU inference does not support sparse attention"
+        );
+
+        let backend =
+            CudaBackend::new(0).map_err(|e| anyhow!("CUDA backend unavailable: {}", e))?;
+        // One sync per forward instead of one per kernel launch.
+        // NVE_GPU_SYNC_EACH is a profiling aid that restores per-launch syncs.
+        backend.set_sync_each(std::env::var_os("NVE_GPU_SYNC_EACH").is_some());
+        let dim = cfg.embedding_dim;
+        let q_dim = cfg.num_heads * cfg.head_dim;
+        let kv_dim = cfg.num_kv_heads * cfg.head_dim;
+        let head_dim = cfg.head_dim;
+        let intermediate = cfg.intermediate_size;
+        let vocab = cfg.vocab_size;
+        ensure!(
+            dim > 0 && q_dim > 0 && kv_dim > 0 && head_dim > 0 && vocab > 0,
+            "invalid model config"
+        );
+
+        let mut weights = HashMap::new();
+        let mut upload =
+            |key: String, name: &str, weights: &mut HashMap<String, DmaBuf>| -> Result<()> {
+                // Dequantize one tensor at a time and drop the f32 vector
+                // immediately: caching every f32 tensor would need ~2.4 GB of
+                // host RAM for a 0.6B model and OOM on modest Linux boxes.
+                let info = model
+                    .reader()
+                    .find_tensor(name)
+                    .ok_or_else(|| anyhow!("missing GGUF tensor {}", name))?;
+                let raw = model
+                    .tensor_owned(name)
+                    .ok_or_else(|| anyhow!("missing GGUF tensor bytes {}", name))?;
+                let f32 = dequantize(info.tensor_type, &raw, info.num_elements() as usize)?;
+                let bytes = f16_bytes(&f32);
+                drop(f32);
+                let buf = backend.alloc(bytes.len())?;
+                backend.copy_h2d(&bytes, &buf)?;
+                weights.insert(key, buf);
+                Ok(())
+            };
+
+        // RMSNorm PTX reads f32 weights; matvec PTX reads f16 weights.
+        let mut upload_f32 =
+            |key: String, name: &str, weights: &mut HashMap<String, DmaBuf>| -> Result<()> {
+                let info = model
+                    .reader()
+                    .find_tensor(name)
+                    .ok_or_else(|| anyhow!("missing GGUF tensor {}", name))?;
+                let raw = model
+                    .tensor_owned(name)
+                    .ok_or_else(|| anyhow!("missing GGUF tensor bytes {}", name))?;
+                let values = dequantize(info.tensor_type, &raw, info.num_elements() as usize)?;
+                let bytes = f32_bytes(&values);
+                let buf = backend.alloc(bytes.len())?;
+                backend.copy_h2d(&bytes, &buf)?;
+                weights.insert(key, buf);
+                Ok(())
+            };
+
+        for layer in 0..cfg.num_layers {
+            let names = layer_tensor_names(model, layer);
+            for (suffix, role) in [
+                ("attn_norm.weight", "attn_norm"),
+                ("ffn_norm.weight", "ffn_norm"),
+                ("attn_q.weight", "q"),
+                ("attn_k.weight", "k"),
+                ("attn_v.weight", "v"),
+                ("attn_output.weight", "o"),
+                ("ffn_gate.weight", "gate"),
+                ("ffn_up.weight", "up"),
+                ("ffn_down.weight", "down"),
+            ] {
+                let name = names
+                    .get(suffix)
+                    .cloned()
+                    .unwrap_or_else(|| format!("blk.{}.{}", layer, suffix));
+                let _ = role;
+                if suffix.contains("norm") {
+                    upload_f32(format!("L{}.{}", layer, suffix), &name, &mut weights)?;
+                } else {
+                    upload(format!("L{}.{}", layer, suffix), &name, &mut weights)?;
+                }
+            }
+            // Qwen per-head norms use the literal postfix `.weight` (the same
+            // names `InferenceEngine::apply_qk_norm` uses), not the registry
+            // role resolver.
+            for role in ["attn_q_norm", "attn_k_norm"] {
+                let name = format!("blk.{}.{}.weight", layer, role);
+                if model.reader().find_tensor(&name).is_some() {
+                    upload_f32(format!("L{}.{}", layer, role), &name, &mut weights)?;
+                }
+            }
+        }
+
+        let final_norm_name = model.tensor_name(0, "final_norm");
+        upload_f32("final_norm".into(), &final_norm_name, &mut weights)?;
+        let output_name = {
+            let candidate = model.tensor_name(0, "output");
+            if model.reader().find_tensor(&candidate).is_some() {
+                candidate
+            } else {
+                model.tensor_name(0, "embed")
+            }
+        };
+        upload("output".into(), &output_name, &mut weights)?;
+
+        let embed_name = model.tensor_name(0, "embed");
+        let embed_info = model
+            .reader()
+            .find_tensor(&embed_name)
+            .ok_or_else(|| anyhow!("missing embedding tensor {}", embed_name))?;
+        let embed_raw = model
+            .tensor_owned(&embed_name)
+            .ok_or_else(|| anyhow!("missing embedding tensor bytes {}", embed_name))?;
+        let embed_f32 = dequantize(
+            embed_info.tensor_type,
+            &embed_raw,
+            embed_info.num_elements() as usize,
+        )?;
+        ensure!(embed_f32.len() >= vocab * dim, "short embedding table");
+        let embed_f16 = f16_bytes(&embed_f32);
+        drop(embed_f32);
+        let embed_buf = backend.alloc(embed_f16.len())?;
+        backend.copy_h2d(&embed_f16, &embed_buf)?;
+        weights.insert("embed".into(), embed_buf);
+
+        // Identity page table: one token per block, so the paged-attention
+        // kernel indexes a contiguous per-token KV layout.
+        let table_bytes: Vec<u8> = (0..KV_TOKENS as u32)
+            .flat_map(|i| i.to_le_bytes())
+            .collect();
+        let table = backend.alloc(table_bytes.len())?;
+        backend.copy_h2d(&table_bytes, &table)?;
+
+        let kv_bytes = KV_TOKENS * kv_dim * 4;
+        let mut kv = Vec::with_capacity(cfg.num_layers);
+        for layer in 0..cfg.num_layers {
+            let k = backend.alloc(kv_bytes)?;
+            let v = backend.alloc(kv_bytes)?;
+            let _ = layer;
+            kv.push((k, v));
+        }
+
+        let mut scratch = HashMap::new();
+        let mut make =
+            |key: &str, elements: usize, scratch: &mut HashMap<String, DmaBuf>| -> Result<()> {
+                let buf = backend.alloc(elements.saturating_mul(4).max(4))?;
+                scratch.insert(key.into(), buf);
+                Ok(())
+            };
+        for (key, n) in [
+            ("x", dim),
+            ("x2", dim),
+            ("xn", dim),
+            ("proj", dim),
+            ("q", q_dim),
+            ("k", kv_dim),
+            ("v", kv_dim),
+            ("attn", q_dim),
+            ("gate", intermediate),
+            ("up", intermediate),
+            ("hidden", intermediate),
+            ("logits", vocab),
+        ] {
+            make(key, n, &mut scratch)?;
+        }
+
+        let gemm_scratch =
+            backend.alloc(intermediate.max(dim).max(q_dim) * dim.max(intermediate) * 4)?;
+        eprintln!(
+            "PREFILL_GEMM={}",
+            if std::env::var("NVE_PREFILL_GEMM").as_deref() == Ok("custom") {
+                "custom"
+            } else {
+                "cublas-sgemm"
+            }
+        );
+        Ok(Self {
+            model,
+            cfg,
+            backend,
+            weights,
+            embed_f16,
+            kv,
+            table,
+            scratch,
+            dim,
+            q_dim,
+            kv_dim,
+            head_dim,
+            intermediate,
+            vocab,
+            debug: HashMap::new(),
+            gemm_scratch,
+
+            prefill_cublas: std::env::var("NVE_PREFILL_GEMM").as_deref() != Ok("custom"),
+        })
+    }
+
+    pub fn device_name(&self) -> &str {
+        self.backend.device_name()
+    }
+
+    pub fn config(&self) -> &ModelConfig {
+        &self.cfg
+    }
+
+    fn buf(&self, key: &str) -> Result<&DmaBuf> {
+        self.scratch
+            .get(key)
+            .ok_or_else(|| anyhow!("missing scratch buffer {}", key))
+    }
+
+    fn w(&self, key: &str) -> Result<&DmaBuf> {
+        self.weights
+            .get(key)
+            .ok_or_else(|| anyhow!("missing device weight {}", key))
+    }
+
+    fn matvec(&self, weight: &str, input: &str, output: &str, rows: usize, k: usize) -> Result<()> {
+        self.backend.matvec_f16_f32(
+            self.w(weight)?,
+            self.buf(input)?,
+            self.buf(output)?,
+            rows,
+            k,
+        )
+    }
+
+    fn norm(&self, weight: &DmaBuf, input: &str, output: &str, len: usize, eps: f32) -> Result<()> {
+        self.backend
+            .rms_norm_f32(self.buf(input)?, weight, self.buf(output)?, len, eps)
+    }
+
+    fn residual(&self, a: &str, b: &str, out: &str, n: usize) -> Result<()> {
+        self.backend
+            .add_f32(self.buf(a)?, self.buf(b)?, self.buf(out)?, n)
+    }
+
+    /// Run the whole transformer for one token at `pos` and return logits.
+    pub fn forward(&mut self, token: u32, pos: usize) -> Result<Vec<f32>> {
+        ensure!(
+            pos < KV_TOKENS,
+            "GPU KV cache exhausted ({} >= {})",
+            pos,
+            KV_TOKENS
+        );
+        ensure!((token as usize) < self.vocab, "token id out of range");
+        let prof = std::env::var_os("NVE_PROFILE").is_some();
+        let t_wall = std::time::Instant::now();
+        let (mut t_proj, mut t_attn, mut t_other, mut t_host) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
+        let fine = std::env::var_os("NVE_FINE").is_some();
+        let gate_timing = std::env::var_os("NVE_GATE_EVENTS").is_some();
+        let fwd_events = if std::env::var_os("NVE_FWD_EVENTS").is_some() {
+            (self.backend.event_create()?, self.backend.event_create()?)
+        } else {
+            (0, 0)
+        };
+        if fwd_events.0 != 0 {
+            self.backend.event_record(fwd_events.0)?;
+        }
+        let mut gate_ms = 0f32;
+        let (mut t_qk, mut t_silu, mut t_res, mut t_ffn_norm) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
+        let mut tk = std::time::Instant::now();
+
+        // Embedding row: f16 host bytes -> f32 -> device (tiny H2D).
+        let off = token as usize * self.dim * 2;
+        let row_bytes = self
+            .embed_f16
+            .get(off..off + self.dim * 2)
+            .ok_or_else(|| anyhow!("short embedding row"))?;
+        let row: Vec<f32> = row_bytes
+            .chunks_exact(2)
+            .map(|c| f16_to_f32(u16::from_le_bytes([c[0], c[1]])))
+            .collect();
+        // The matvec reads x as f32, so upload f32 bytes (4 * dim), not the
+        // f16 bytes we used for the resident weight table.
+        self.backend.copy_h2d(&f32_bytes(&row), self.buf("x")?)?;
+        t_host += tk.elapsed().as_secs_f64();
+
+        let eps = self.cfg.rms_norm_eps;
+        let theta = self.cfg.rope_theta;
+        let half_split = self.cfg.architecture.starts_with("qwen");
+        let mut cur = "x".to_string();
+        let mut next = "x2".to_string();
+
+        for layer in 0..self.cfg.num_layers {
+            let p = |s: &str| format!("L{}.{}", layer, s);
+
+            tk = std::time::Instant::now();
+            self.norm(self.w(&p("attn_norm.weight"))?, &cur, "xn", self.dim, eps)?;
+            self.matvec(&p("attn_q.weight"), "xn", "q", self.q_dim, self.dim)?;
+            self.matvec(&p("attn_k.weight"), "xn", "k", self.kv_dim, self.dim)?;
+            self.matvec(&p("attn_v.weight"), "xn", "v", self.kv_dim, self.dim)?;
+            t_proj += tk.elapsed().as_secs_f64();
+            tk = std::time::Instant::now();
+
+            if layer == 0 && std::env::var_os("NVE_CAPTURE").is_some() {
+                self.capture(&format!("seq/p{pos}/L0/qraw"), "q")?;
+                self.capture(&format!("seq/p{pos}/L0/kraw"), "k")?;
+            }
+            // Per-head Q/K RMSNorm (Qwen3) directly on the device.
+            for (weight, vec) in [("attn_q_norm", "q"), ("attn_k_norm", "k")] {
+                let key = p(weight);
+                if self.weights.contains_key(&key) {
+                    let w = self.w(&key)?;
+                    let n = if vec == "q" { self.q_dim } else { self.kv_dim };
+                    self.backend
+                        .rms_norm_f32(self.buf(vec)?, w, self.buf(vec)?, n, eps)?;
+                }
+            }
+
+            if fine {
+                t_qk += tk.elapsed().as_secs_f64();
+            }
+            t_other += tk.elapsed().as_secs_f64();
+            tk = std::time::Instant::now();
+            if layer == 0 && std::env::var_os("NVE_CAPTURE").is_some() {
+                self.capture(&format!("seq/p{pos}/L0/qnorm"), "q")?;
+                self.capture(&format!("seq/p{pos}/L0/knorm"), "k")?;
+            }
+            if half_split {
+                self.backend.rope_half_split_f32(
+                    self.buf("q")?,
+                    pos,
+                    self.head_dim,
+                    self.cfg.num_heads,
+                    theta,
+                )?;
+                self.backend.rope_half_split_f32(
+                    self.buf("k")?,
+                    pos,
+                    self.head_dim,
+                    self.cfg.num_kv_heads,
+                    theta,
+                )?;
+            } else {
+                bail!("GPU inference currently supports Qwen-style RoPE only");
+            }
+
+            if layer == 0 && std::env::var_os("NVE_CAPTURE").is_some() {
+                self.capture(&format!("seq/p{pos}/L0/q"), "q")?;
+                self.capture(&format!("seq/p{pos}/L0/k"), "k")?;
+            }
+            // Append K/V to the device KV cache with a device-to-device copy;
+            // a host round-trip here forced a sync twice per layer.
+            for (vec, cache) in [("k", 0usize), ("v", 1usize)] {
+                let (kc, vc) = &self.kv[layer];
+                let target = if cache == 0 { kc } else { vc };
+                self.backend.copy_d2d_offset(
+                    self.buf(vec)?,
+                    0,
+                    target,
+                    pos * self.kv_dim * 4,
+                    self.kv_dim * 4,
+                )?;
+            }
+
+            let (kc, vc) = &self.kv[layer];
+            self.backend.paged_attention_f32(
+                self.buf("q")?,
+                kc,
+                vc,
+                &self.table,
+                self.buf("attn")?,
+                1,
+                self.kv_dim,
+                self.head_dim,
+                self.cfg.num_heads,
+                self.cfg.num_kv_heads,
+                pos,
+            )?;
+
+            t_attn += tk.elapsed().as_secs_f64();
+            tk = std::time::Instant::now();
+            if layer == 0 && std::env::var_os("NVE_CAPTURE").is_some() {
+                self.capture(&format!("seq/p{pos}/L0/attn"), "attn")?;
+            }
+            self.matvec(
+                &p("attn_output.weight"),
+                "attn",
+                "proj",
+                self.dim,
+                self.q_dim,
+            )?;
+
+            t_proj += tk.elapsed().as_secs_f64();
+            tk = std::time::Instant::now();
+            self.residual(&cur, "proj", &next, self.dim)?;
+            std::mem::swap(&mut cur, &mut next);
+            let tf = std::time::Instant::now();
+            if layer == 0 && std::env::var_os("NVE_CAPTURE").is_some() {
+                self.capture(&format!("seq/p{pos}/L0/proj"), "proj")?;
+            }
+            self.norm(self.w(&p("ffn_norm.weight"))?, &cur, "xn", self.dim, eps)?;
+            if fine {
+                t_ffn_norm += tf.elapsed().as_secs_f64();
+            }
+            let (ga, gb) = if gate_timing {
+                (self.backend.event_create()?, self.backend.event_create()?)
+            } else {
+                (0, 0)
+            };
+            if gate_timing {
+                self.backend.event_record(ga)?;
+            }
+            self.matvec(
+                &p("ffn_gate.weight"),
+                "xn",
+                "gate",
+                self.intermediate,
+                self.dim,
+            )?;
+            self.matvec(&p("ffn_up.weight"), "xn", "up", self.intermediate, self.dim)?;
+            if gate_timing {
+                self.backend.event_record(gb)?;
+                self.backend.synchronize()?;
+                gate_ms += self.backend.event_elapsed_ms(ga, gb)?;
+                self.backend.event_destroy(ga)?;
+                self.backend.event_destroy(gb)?;
+            }
+            let tf = std::time::Instant::now();
+            self.backend.silu_mul_f32(
+                self.buf("gate")?,
+                self.buf("up")?,
+                self.buf("hidden")?,
+                self.intermediate,
+            )?;
+            if fine {
+                t_silu += tf.elapsed().as_secs_f64();
+            }
+            if layer == 0 && std::env::var_os("NVE_CAPTURE").is_some() {
+                self.capture(&format!("seq/p{pos}/L0/hidden"), "hidden")?;
+            }
+            self.matvec(
+                &p("ffn_down.weight"),
+                "hidden",
+                "proj",
+                self.dim,
+                self.intermediate,
+            )?;
+            t_other += tk.elapsed().as_secs_f64();
+            let tf = std::time::Instant::now();
+            self.residual(&cur, "proj", &next, self.dim)?;
+            std::mem::swap(&mut cur, &mut next);
+            if fine {
+                t_res += tf.elapsed().as_secs_f64();
+            }
+        }
+
+        tk = std::time::Instant::now();
+        self.norm(self.w("final_norm")?, &cur, "xn", self.dim, eps)?;
+        self.backend.matvec_f16_f32(
+            self.w("output")?,
+            self.buf("xn")?,
+            self.buf("logits")?,
+            self.vocab,
+            self.dim,
+        )?;
+        t_proj += tk.elapsed().as_secs_f64();
+        tk = std::time::Instant::now();
+        let mut logits = vec![0u8; self.vocab * 4];
+        self.backend.copy_d2h(self.buf("logits")?, &mut logits)?;
+        self.backend.synchronize()?;
+        t_host += tk.elapsed().as_secs_f64();
+        if gate_timing {
+            eprintln!("GATE_EVENT pos={pos} ms={gate_ms:.6}");
+        }
+        if fwd_events.0 != 0 {
+            self.backend.event_record(fwd_events.1)?;
+            self.backend.synchronize()?;
+            let ms = self.backend.event_elapsed_ms(fwd_events.0, fwd_events.1)?;
+            self.backend.event_destroy(fwd_events.0)?;
+            self.backend.event_destroy(fwd_events.1)?;
+            eprintln!("FWD_EVENT pos={pos} ms={ms:.6}");
+        }
+        if prof {
+            if fine {
+                eprintln!("FINE pos={pos} qk={t_qk:.6} silu={t_silu:.6} resid={t_res:.6} ffn_norm={t_ffn_norm:.6}");
+            }
+            eprintln!("PROFILE pos={pos} proj={t_proj:.6} attn={t_attn:.6} other={t_other:.6} host={t_host:.6} wall={:.6}", t_wall.elapsed().as_secs_f64());
+        }
+        Ok(logits
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect())
+    }
+
+    pub fn take_debug(&mut self) -> HashMap<String, Vec<f32>> {
+        std::mem::take(&mut self.debug)
+    }
+
+    fn capture(&mut self, key: &str, buf: &str) -> Result<()> {
+        let n = self.buf(buf)?.len() / 4;
+        let mut bytes = vec![0u8; n * 4];
+        self.backend.copy_d2h(self.buf(buf)?, &mut bytes)?;
+        let values: Vec<f32> = bytes
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect();
+        self.debug.insert(key.to_string(), values);
+        Ok(())
+    }
+
+    fn prefill_gemm(
+        &self,
+        input: &DmaBuf,
+        weight: &DmaBuf,
+        out: &DmaBuf,
+        m: usize,
+        n: usize,
+        k: usize,
+    ) -> Result<()> {
+        let dbg = std::env::var_os("NVE_GEMM_TIMING").is_some();
+        let te = std::time::Instant::now();
+        let mut expand_ms = 0f64;
+        let mut sgemm_ms = 0f64;
+        if self.prefill_cublas {
+            let r = self
+                .backend
+                .expand_f16_f32(weight, &self.gemm_scratch, n * k)
+                .and_then(|_| {
+                    if dbg {
+                        expand_ms += te.elapsed().as_secs_f64();
+                    }
+                    let ts = std::time::Instant::now();
+                    let r = self
+                        .backend
+                        .gemm_sgemm(input, &self.gemm_scratch, out, m, n, k);
+                    if dbg {
+                        sgemm_ms += ts.elapsed().as_secs_f64();
+                    }
+                    r
+                });
+            if dbg {
+                eprintln!("GEMM_TOTAL expand={expand_ms:.3}s sgemm={sgemm_ms:.3}s");
+            }
+            if r.is_ok() {
+                return Ok(());
+            }
+            if std::env::var_os("NVE_GEMM_DEBUG").is_some() {
+                eprintln!("PREFILL_GEMM_FALLBACK {:?}", r.err());
+            }
+        }
+        self.backend.gemm_f16_f32(input, weight, out, m, n, k)
+    }
+
+    /// Byte offset of a token row in a token-major device buffer.
+    /// `as_ptr()` returns `*const u8`, so element strides must be scaled by 4.
+    fn view_byte_offset(token: usize, stride_elements: usize) -> usize {
+        token * stride_elements * std::mem::size_of::<f32>()
+    }
+
+    fn ensure_scratch(&mut self, key: &str, elements: usize) -> Result<()> {
+        if !self.scratch.contains_key(key) {
+            let buf = self.backend.alloc(elements.saturating_mul(4).max(4))?;
+            self.scratch.insert(key.to_string(), buf);
+        }
+        Ok(())
+    }
+
+    /// Batched prefill: process a chunk of prompt tokens through GEMMs, write
+    /// every K/V row to the device cache, and return the final token's logits.
+    pub fn prefill(&mut self, tokens: &[u32], start_pos: usize) -> Result<Vec<f32>> {
+        ensure!(!tokens.is_empty(), "empty prefill chunk");
+        let m = tokens.len();
+        let prof = std::env::var_os("NVE_PREFILL_TIMING").is_some();
+        let t_wall = std::time::Instant::now();
+        let mut t_gemm = 0.0f64;
+        let mut t_rope = 0.0f64;
+        let mut t_attn = 0.0f64;
+        let (
+            mut t_gemm,
+            mut t_rope,
+            mut t_kv,
+            mut t_norm,
+            mut t_silu,
+            mut t_resid,
+            mut t_head,
+            mut t_copy,
+        ) = (
+            0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64,
+        );
+        ensure!(start_pos + m <= KV_TOKENS, "GPU KV cache exhausted");
+        let dim = self.dim;
+        let q_dim = self.q_dim;
+        let kv_dim = self.kv_dim;
+        let intermediate = self.intermediate;
+        let eps = self.cfg.rms_norm_eps;
+        let theta = self.cfg.rope_theta;
+        let half_split = self.cfg.architecture.starts_with("qwen");
+
+        for (key, n) in [
+            ("bx", m * dim),
+            ("bx2", m * dim),
+            ("bxn", m * dim),
+            ("bq", m * q_dim),
+            ("bk", m * kv_dim),
+            ("bv", m * kv_dim),
+            ("battn", m * q_dim),
+            ("bproj", m * dim),
+            ("bgate", m * intermediate),
+            ("bup", m * intermediate),
+            ("bhidden", m * intermediate),
+        ] {
+            self.ensure_scratch(key, n)?;
+        }
+
+        // Gather embedding rows into the batched input buffer.
+        let mut embed_bytes = Vec::with_capacity(m * dim * 4);
+        for &token in tokens {
+            let off = token as usize * dim * 2;
+            let row = self
+                .embed_f16
+                .get(off..off + dim * 2)
+                .ok_or_else(|| anyhow!("short embedding row"))?;
+            for c in row.chunks_exact(2) {
+                embed_bytes
+                    .extend_from_slice(&f16_to_f32(u16::from_le_bytes([c[0], c[1]])).to_le_bytes());
+            }
+        }
+        let __tt_copy = std::time::Instant::now();
+        self.backend.copy_h2d(&embed_bytes, self.buf("bx")?)?;
+        t_copy += __tt_copy.elapsed().as_secs_f64();
+
+        let mut cur = "bx".to_string();
+        let mut next = "bx2".to_string();
+        for layer in 0..self.cfg.num_layers {
+            let p = |s: &str| format!("L{}.{}", layer, s);
+            self.norm(self.w(&p("attn_norm.weight"))?, &cur, "bxn", m * dim, eps)?;
+            let __tt_gemm = std::time::Instant::now();
+            self.prefill_gemm(
+                self.buf("bxn")?,
+                self.w(&p("attn_q.weight"))?,
+                self.buf("bq")?,
+                m,
+                q_dim,
+                dim,
+            )?;
+            t_gemm += __tt_gemm.elapsed().as_secs_f64();
+            let __tt_gemm = std::time::Instant::now();
+            self.prefill_gemm(
+                self.buf("bxn")?,
+                self.w(&p("attn_k.weight"))?,
+                self.buf("bk")?,
+                m,
+                kv_dim,
+                dim,
+            )?;
+            t_gemm += __tt_gemm.elapsed().as_secs_f64();
+            let __tt_gemm = std::time::Instant::now();
+            self.prefill_gemm(
+                self.buf("bxn")?,
+                self.w(&p("attn_v.weight"))?,
+                self.buf("bv")?,
+                m,
+                kv_dim,
+                dim,
+            )?;
+            t_gemm += __tt_gemm.elapsed().as_secs_f64();
+
+            let tk = std::time::Instant::now();
+            if layer == 0 && std::env::var_os("NVE_CAPTURE").is_some() {
+                self.capture("bat/L0/bqraw", "bq")?;
+                self.capture("bat/L0/bkraw", "bk")?;
+            }
+            for (role, vec) in [("attn_q_norm", "bq"), ("attn_k_norm", "bk")] {
+                let key = p(role);
+                if self.weights.contains_key(&key) {
+                    let n = if vec == "bq" { m * q_dim } else { m * kv_dim };
+                    let __tt_norm = std::time::Instant::now();
+                    self.backend.rms_norm_f32(
+                        self.buf(vec)?,
+                        self.w(&key)?,
+                        self.buf(vec)?,
+                        n,
+                        eps,
+                    )?;
+                    t_norm += __tt_norm.elapsed().as_secs_f64();
+                }
+            }
+
+            t_gemm += tk.elapsed().as_secs_f64();
+            let tk = std::time::Instant::now();
+            if layer == 0 && std::env::var_os("NVE_CAPTURE").is_some() {
+                self.capture("bat/L0/bqnorm", "bq")?;
+                self.capture("bat/L0/bknorm", "bk")?;
+            }
+            // One batched RoPE launch per tensor/layer instead of one per token.
+            ensure!(half_split, "prefill requires Qwen-style half-split RoPE");
+            let __tt_rope = std::time::Instant::now();
+            let old_rope = std::env::var_os("NVE_ROPE_OLD").is_some();
+            for (vec, heads, stride) in [
+                ("bq", self.cfg.num_heads, q_dim),
+                ("bk", self.cfg.num_kv_heads, kv_dim),
+            ] {
+                if old_rope {
+                    for t in 0..m {
+                        let view = std::mem::ManuallyDrop::new(DmaBuf::new(
+                            unsafe {
+                                self.buf(vec)?
+                                    .as_ptr()
+                                    .add(Self::view_byte_offset(t, stride))
+                                    as *mut u8
+                            },
+                            stride * 4,
+                            0,
+                        ));
+                        self.backend.rope_half_split_f32(
+                            &view,
+                            start_pos + t,
+                            self.head_dim,
+                            heads,
+                            theta,
+                        )?;
+                    }
+                    continue;
+                }
+                self.backend.rope_half_split_batched_f32(
+                    self.buf(vec)?,
+                    start_pos,
+                    self.head_dim,
+                    heads,
+                    m,
+                    stride,
+                    theta,
+                )?;
+            }
+            t_rope += __tt_rope.elapsed().as_secs_f64();
+
+            t_rope += tk.elapsed().as_secs_f64();
+            let tk = std::time::Instant::now();
+            if layer == 0 && std::env::var_os("NVE_CAPTURE").is_some() {
+                self.capture("bat/L0/bq", "bq")?;
+                self.capture("bat/L0/bk", "bk")?;
+            }
+            let (kc, vc) = &self.kv[layer];
+            let __tt_kv = std::time::Instant::now();
+            self.backend.copy_d2d_offset(
+                self.buf("bk")?,
+                0,
+                kc,
+                start_pos * kv_dim * 4,
+                m * kv_dim * 4,
+            )?;
+            t_kv += __tt_kv.elapsed().as_secs_f64();
+            let __tt_kv = std::time::Instant::now();
+            self.backend.copy_d2d_offset(
+                self.buf("bv")?,
+                0,
+                vc,
+                start_pos * kv_dim * 4,
+                m * kv_dim * 4,
+            )?;
+            t_kv += __tt_kv.elapsed().as_secs_f64();
+            let __tt_attn = std::time::Instant::now();
+            self.backend.attention_prefill_f32(
+                self.buf("bq")?,
+                kc,
+                vc,
+                &self.table,
+                self.buf("battn")?,
+                1,
+                kv_dim,
+                self.head_dim,
+                self.cfg.num_heads,
+                self.cfg.num_kv_heads,
+                start_pos,
+                m,
+                q_dim,
+                q_dim,
+                KV_TOKENS,
+                KV_TOKENS * kv_dim,
+                1.0 / (self.head_dim as f32).sqrt(),
+            )?;
+            t_attn += __tt_attn.elapsed().as_secs_f64();
+
+            t_attn += tk.elapsed().as_secs_f64();
+            if layer == 0 && std::env::var_os("NVE_CAPTURE").is_some() {
+                self.capture("bat/L0/battn", "battn")?;
+            }
+            let __tt_gemm = std::time::Instant::now();
+            self.prefill_gemm(
+                self.buf("battn")?,
+                self.w(&p("attn_output.weight"))?,
+                self.buf("bproj")?,
+                m,
+                dim,
+                q_dim,
+            )?;
+            t_gemm += __tt_gemm.elapsed().as_secs_f64();
+            if layer == 0 && std::env::var_os("NVE_CAPTURE").is_some() {
+                self.capture("bat/L0/bproj", "bproj")?;
+            }
+            self.residual(&cur, "bproj", &next, m * dim)?;
+            std::mem::swap(&mut cur, &mut next);
+
+            self.norm(self.w(&p("ffn_norm.weight"))?, &cur, "bxn", m * dim, eps)?;
+            let __tt_gemm = std::time::Instant::now();
+            self.prefill_gemm(
+                self.buf("bxn")?,
+                self.w(&p("ffn_gate.weight"))?,
+                self.buf("bgate")?,
+                m,
+                intermediate,
+                dim,
+            )?;
+            t_gemm += __tt_gemm.elapsed().as_secs_f64();
+            let __tt_gemm = std::time::Instant::now();
+            self.prefill_gemm(
+                self.buf("bxn")?,
+                self.w(&p("ffn_up.weight"))?,
+                self.buf("bup")?,
+                m,
+                intermediate,
+                dim,
+            )?;
+            t_gemm += __tt_gemm.elapsed().as_secs_f64();
+            let __tt_silu = std::time::Instant::now();
+            if layer == 0 && std::env::var_os("NVE_CAPTURE").is_some() {
+                self.capture("bat/L0/bgate", "bgate")?;
+            }
+            self.backend.silu_mul_f32(
+                self.buf("bgate")?,
+                self.buf("bup")?,
+                self.buf("bhidden")?,
+                m * intermediate,
+            )?;
+            if layer == 0 && std::env::var_os("NVE_CAPTURE").is_some() {
+                self.capture("bat/L0/bhidden", "bhidden")?;
+            }
+            t_silu += __tt_silu.elapsed().as_secs_f64();
+            let __tt_gemm = std::time::Instant::now();
+            self.prefill_gemm(
+                self.buf("bhidden")?,
+                self.w(&p("ffn_down.weight"))?,
+                self.buf("bproj")?,
+                m,
+                dim,
+                intermediate,
+            )?;
+            t_gemm += __tt_gemm.elapsed().as_secs_f64();
+            self.residual(&cur, "bproj", &next, m * dim)?;
+            std::mem::swap(&mut cur, &mut next);
+        }
+
+        if prof {
+            eprintln!("PREFILL_CAT gemm={t_gemm:.6} rope={t_rope:.6} attn={t_attn:.6} kv={t_kv:.6} norm={t_norm:.6} silu={t_silu:.6} resid={t_resid:.6} head={t_head:.6} copy={t_copy:.6} wall={:.6}", t_wall.elapsed().as_secs_f64());
+        }
+        let __tt_kv = std::time::Instant::now();
+        self.backend.copy_d2d_offset(
+            self.buf(&cur)?,
+            (m - 1) * dim * 4,
+            self.buf("xn")?,
+            0,
+            dim * 4,
+        )?;
+        t_kv += __tt_kv.elapsed().as_secs_f64();
+        self.norm(self.w("final_norm")?, "xn", "xn", dim, eps)?;
+        let __tt_head = std::time::Instant::now();
+        self.backend.matvec_f16_f32(
+            self.w("output")?,
+            self.buf("xn")?,
+            self.buf("logits")?,
+            self.vocab,
+            dim,
+        )?;
+        t_head += __tt_head.elapsed().as_secs_f64();
+        let mut logits = vec![0u8; self.vocab * 4];
+        let __tt_copy = std::time::Instant::now();
+        self.backend.copy_d2h(self.buf("logits")?, &mut logits)?;
+        t_copy += __tt_copy.elapsed().as_secs_f64();
+        self.backend.synchronize()?;
+        Ok(logits
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect())
+    }
+
+    /// Greedy generation from a prompt, returning generated token ids.
+    pub fn generate_greedy(&mut self, prompt: &[u32], max_new: usize) -> Result<Vec<u32>> {
+        ensure!(!prompt.is_empty(), "empty prompt");
+        let argmax = |logits: &[f32]| -> u32 {
+            logits
+                .iter()
+                .enumerate()
+                .max_by(|a, b| a.1.total_cmp(b.1))
+                .map(|(i, _)| i as u32)
+                .unwrap_or(0)
+        };
+        let timing = std::env::var_os("NVE_GPU_TIMING").is_some();
+        let t0 = std::time::Instant::now();
+        // Batched prefill: one GEMM per projection instead of one GEMV per token.
+        let trace = std::env::var_os("NVE_LOGIT_TRACE").is_some();
+        let mut logits = self.prefill(prompt, 0)?;
+        if trace {
+            let mut idx: Vec<usize> = (0..logits.len()).collect();
+            idx.sort_by(|a, b| logits[*b].total_cmp(&logits[*a]));
+            eprintln!(
+                "STEP prefill top5 {:?}",
+                idx[..5].iter().map(|&i| (i, logits[i])).collect::<Vec<_>>()
+            );
+        }
+        let mut next = argmax(&logits);
+        let t1 = std::time::Instant::now();
+        let mut out = Vec::with_capacity(max_new);
+        out.push(next);
+        for i in 1..max_new {
+            logits = self.forward(next, prompt.len() + i - 1)?;
+            if trace {
+                let mut idx: Vec<usize> = (0..logits.len()).collect();
+                idx.sort_by(|a, b| logits[*b].total_cmp(&logits[*a]));
+                eprintln!(
+                    "STEP {i} top5 {:?}",
+                    idx[..5].iter().map(|&k| (k, logits[k])).collect::<Vec<_>>()
+                );
+            }
+            next = argmax(&logits);
+            out.push(next);
+        }
+        if timing {
+            let prefill = t1.duration_since(t0).as_secs_f64();
+            let decode = t1.elapsed().as_secs_f64();
+            eprintln!(
+                "GPU prefill: {} tok in {:.3}s = {:.1} tok/s | decode: {} tok in {:.3}s = {:.1} tok/s",
+                prompt.len(), prefill, prompt.len() as f64 / prefill,
+                out.len(), decode, out.len() as f64 / decode
+            );
+        }
+        Ok(out)
+    }
+
+    /// Keep the model borrow alive for callers that need the tokenizer.
+    pub fn model(&self) -> &'a Model {
+        self.model
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn view_byte_offsets_are_in_bytes_not_elements() {
+        // Qwen3-0.6B: q_dim=2048 elements -> 8192 B/token; kv_dim=1024 -> 4096 B.
+        assert_eq!(GpuInferenceEngine::view_byte_offset(1, 2048), 8192);
+        assert_eq!(GpuInferenceEngine::view_byte_offset(1, 1024), 4096);
+        assert_eq!(GpuInferenceEngine::view_byte_offset(0, 2048), 0);
+        assert_eq!(GpuInferenceEngine::view_byte_offset(2, 2048), 16384);
+        // The old bug produced these element-count offsets; they must differ.
+        assert_ne!(GpuInferenceEngine::view_byte_offset(1, 2048), 2048);
+        assert_ne!(GpuInferenceEngine::view_byte_offset(1, 1024), 1024);
+    }
+
+    #[test]
+    fn f16_roundtrip_preserves_typical_weights() {
+        for v in [0.0f32, 1.0, -1.0, 0.5, -0.125, 3.5, 1024.0] {
+            let bytes = f16_bytes(&[v]);
+            let h = u16::from_le_bytes([bytes[0], bytes[1]]);
+            let back = f16_to_f32(h);
+            assert!(
+                (back - v).abs() <= f32::EPSILON.max(v.abs() * 1e-3),
+                "{} -> {}",
+                v,
+                back
+            );
+        }
+    }
+}

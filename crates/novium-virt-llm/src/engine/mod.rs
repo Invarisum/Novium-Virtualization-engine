@@ -11,7 +11,9 @@ pub mod expert_parallel;
 pub mod experts;
 pub mod fusion;
 pub mod gpu_attention;
+pub mod gpu_inference;
 pub mod lora;
+pub mod ngram;
 pub mod out_of_order;
 pub mod pipeline;
 pub mod sliding;
@@ -381,7 +383,7 @@ fn kv_block_bytes(cfg: &AttentionConfig) -> usize {
 /// legacy suffix used at the call sites (e.g. `attn_q.weight`). Building this
 /// owned map first means the closure below never borrows `self`, so it can be
 /// used freely alongside mutable weight/KV access.
-fn layer_tensor_names(model: &Model, layer: usize) -> HashMap<String, String> {
+pub(crate) fn layer_tensor_names(model: &Model, layer: usize) -> HashMap<String, String> {
     const ROLES: &[(&str, &str)] = &[
         ("attn_norm.weight", "attn_norm"),
         ("ffn_norm.weight", "ffn_norm"),

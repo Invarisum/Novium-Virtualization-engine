@@ -21,9 +21,11 @@ commit-signing / DCO requirements.
   $env:PATH = "C:\msys64\ucrt64\bin;$env:PATH"
   ```
 
-- **Optional accelerator SDKs** — CUDA / ROCm / Metal / oneAPI toolkits are
-  not required: every native backend has a verified host fallback. Hardware
-  validation is recommended when changing a device backend.
+- **Optional accelerator SDKs** — CUDA / ROCm / Metal / oneAPI toolkits are not
+  required: backends load their libraries at runtime and have verified host
+  fallbacks. Install CUDA 12.9 only when building the multi-arch fatbin
+  (`make -C cxx/cuda`) or changing device kernels. Hardware validation on the
+  corresponding accelerator is recommended for backend changes.
 
 Clone and verify the setup:
 

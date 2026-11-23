@@ -19,6 +19,13 @@ and this project adheres to [Semantic Versioning](docs/SEMVER.md).
 - HTTP guided decoding: `response_format` on chat/completions and
   `output_format` on messages are parsed into per-request JSON-Schema/regex
   constraints; each batch request tracks its own `GuidedState`.
+- `docs/GPU_HARDWARE_LIMITS.md`: measured decode bandwidth ceiling, prefill
+  throughput, thermal/power/clock limits, and llama.cpp parity comparison.
+- Full CUDA inference path: `GpuInferenceEngine` runs the entire dense GGUF
+  transformer on NVIDIA GPUs (f16 weights, matvec, norms, RoPE, KV cache,
+  attention, SwiGLU, head) with `--gpu-inference`.
+- Multi-architecture CUDA fatbin (`cxx/cuda`) with native cubins for every
+  CUDA 12.9 GPU plus a `compute_50` PTX fallback; opt-in `cuda-fatbin` feature.
 - Repository foundation: security policy, contribution guide, API /
   architecture / semver documentation, container and Kubernetes deployment
   manifests, systemd unit, installer scripts, and release automation.
@@ -33,6 +40,12 @@ and this project adheres to [Semantic Versioning](docs/SEMVER.md).
 
 ### Fixed
 
+- Device RoPE rotated only head 0 on CUDA/HIP/Metal/oneAPI: pair count now
+  covers all heads and the frequency index wraps within each head. Added
+  Qwen3 half-split RoPE to `ComputeBackend` with a verified host fallback.
+- Clamped `len` in CUDA/ROCm `rms_norm_f32` device paths to the buffer sizes.
+- `paged_attention_f32` is now part of `ComputeBackend` and `GpuAttentionBridge`
+  selects backends via the registry instead of hardcoding CUDA device 0.
 - Qwen3 real-model inference: GQA head mapping (`h / kv_mul`, not `h % n_kv`),
   per-head Q/K RMSNorm, half-split RoPE applied to every head, GGUF batched
   weight layout, byte-level tokenizer, tied-embedding fallback.
@@ -54,6 +67,9 @@ and this project adheres to [Semantic Versioning](docs/SEMVER.md).
 
 ### Changed
 
+- CUDA is now the validated full-device accelerator path; ROCm/Metal/oneAPI/ASIC
+  backends are retained for when that hardware is wired up. Fixed stale `cfg`
+  library-name functions that broke Linux builds.
 - Prefill now uses the batched GEMM path; GEMM rewritten with L2-friendly loop
   order and fused 4/8-output AVX2 kernels (~15 → 142 GMAC/s).
 - f16 weight cache with AVX2/F16C matvec for all quant formats (IQ4_NL included).

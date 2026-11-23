@@ -95,7 +95,8 @@ __kernel void rope_f32(
     if (pair >= pairs) return;
 
     int i = pair * 2;
-    float angle = (float)pos * pow(theta, -(float)i / (float)head_dim);
+    int freq_i = i % head_dim;
+    float angle = (float)pos * pow(theta, -(float)freq_i / (float)head_dim);
     float c = cos(angle);
     float s = sin(angle);
     float x0 = x[i];
@@ -769,7 +770,8 @@ impl OneApiBackend {
             return Ok(());
         }
         let x_len = input.len() / 4;
-        let pairs = head_dim.min(x_len) / 2;
+        // x is [num_heads, head_dim]: rotate every head, not only head 0.
+        let pairs = x_len / 2;
         if pairs == 0 {
             return Ok(());
         }
@@ -1155,6 +1157,11 @@ fn opencl_lib_name() -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rope_source_rotates_every_head() {
+        assert!(CL_SOURCE_ROPE.contains("int freq_i = i % head_dim"));
+    }
 
     #[test]
     fn test_oneapi_backend_creation() {

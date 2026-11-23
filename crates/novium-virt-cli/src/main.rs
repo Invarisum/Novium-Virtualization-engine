@@ -6,6 +6,7 @@ mod overlap;
 use anyhow::{anyhow, Result};
 use novium_virt_core::edge::EdgeProfile;
 use novium_virt_core::{Affinity, Arch, DeviceMesh, DeviceSpec, PhaseSpec, Workload};
+use novium_virt_llm::engine::gpu_inference::GpuInferenceEngine;
 use novium_virt_llm::engine::speculative::SpeculativeConfig;
 use novium_virt_llm::model::gguf::TokenizerSpec;
 use novium_virt_llm::model::Model;
@@ -148,6 +149,27 @@ fn load_engine(
         engine.set_kv_quantized(p.quantize_kv)?;
     }
     Ok(engine)
+}
+
+/// Run the full transformer on an NVIDIA GPU (no CPU fallback).
+fn run_gpu_inference(path: &str, prompt: &str, max_tokens: usize) -> Result<()> {
+    let model = Model::load(path)?;
+    let tokenizer = match TokenizerSpec::from_metadata(model.metadata()) {
+        Ok(spec) => Tokenizer::from_spec(&spec)?,
+        Err(_) => Tokenizer::new(
+            (0..model.config().vocab_size)
+                .map(|i| format!("<{}>", i))
+                .collect(),
+            vec![0.0; model.config().vocab_size],
+            0,
+            1,
+        ),
+    };
+    let mut gpu = GpuInferenceEngine::new(&model)?;
+    let tokens = tokenizer.encode(prompt);
+    let out = gpu.generate_greedy(&tokens, max_tokens)?;
+    println!("{}", tokenizer.decode(&out));
+    Ok(())
 }
 
 #[tokio::main]
@@ -645,6 +667,9 @@ async fn main() -> Result<()> {
             }
             let prompt = arg(&args, "--prompt", "Hello");
             let max_tokens: usize = arg(&args, "--max-tokens", "64").parse()?;
+            if args.iter().any(|a| a == "--gpu-inference") {
+                return run_gpu_inference(&model_path, &prompt, max_tokens);
+            }
             let temperature: f32 = arg(&args, "--temperature", "0.8").parse()?;
             let edge = if args.iter().any(|a| a == "--edge") {
                 Some(EdgeProfile::default())
@@ -735,10 +760,15 @@ async fn main() -> Result<()> {
             } else {
                 let mut draft = load_engine(&draft_path, false, 2048, None)?;
                 let tokens = engine.tokenizer.encode(&prompt);
-                let cfg = SpeculativeConfig {
+                let mut cfg = SpeculativeConfig {
                     max_tokens,
                     ..SpeculativeConfig::default()
                 };
+                cfg.entropy_gate = !args.iter().any(|a| a == "--no-entropy-gate");
+                cfg.use_ngram = args.iter().any(|a| a == "--ngram-draft");
+                if let Ok(order) = arg(&args, "--ngram-order", "3").parse() {
+                    cfg.ngram_order = order;
+                }
                 let out = engine.speculative_decode(&mut draft, &tokens, &cfg)?;
                 println!("{}", engine.tokenizer.decode(&out));
             }

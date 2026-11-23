@@ -4,16 +4,25 @@
 //! bridge uploads the gathered K/V pages and runs the device kernel.
 
 use anyhow::{anyhow, Result};
-use novium_virt_gpu::cuda::CudaBackend;
-use novium_virt_gpu::ComputeBackend;
+use novium_virt_gpu::{BackendRegistry, BackendType, ComputeBackend};
+use std::sync::Arc;
 
 pub struct GpuAttentionBridge {
-    backend: CudaBackend,
+    backend: Arc<dyn ComputeBackend>,
 }
 
 impl GpuAttentionBridge {
+    /// Select the CUDA backend through the registry. Other backends can be
+    /// plugged in via `with_backend`; their `paged_attention_f32` returns `Err`
+    /// and the caller falls back to host attention.
     pub fn try_new() -> Option<Self> {
-        CudaBackend::new(0).ok().map(|backend| Self { backend })
+        Self::with_backend(BackendType::Cuda)
+    }
+
+    pub fn with_backend(kind: BackendType) -> Option<Self> {
+        BackendRegistry::new()
+            .get(kind)
+            .map(|backend| Self { backend })
     }
 
     pub fn device_name(&self) -> &str {
