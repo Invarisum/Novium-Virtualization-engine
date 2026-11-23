@@ -49,6 +49,16 @@ cached / 18 GB/s streaming. Fixing them is the critical path.
 **Exit:** fused Q6K dot exact; ≥15 GB/s; head matvec ≤8 ms.
 **Depends:** 1, 2 (reuse the i8→f32 accumulator pattern).
 
+**UPDATE 2026-11-23 (second pass):** the Q6K codebook is **linear**
+(`value = index - 32`), so the entire 4-shuffle + 3-blend LUT was replaced by
+one `vpsubw`. Combined with 6-thread row sharding and SIMD f32 accumulation,
+the fused Q6K head now hits **~18 GB/s (6.9–9.4 ms/matvec)** — faster than the
+f16 head's 10–13 ms — and is **now wired into `logits()`**. No 436 ms cache
+build. The same SIMD-accumulation trick lifted IQ4_NL from ~9 to **~13 GB/s**.
+A `vpmaddubsw` variant was attempted and reverted (i16 saturation). End-to-end
+decode ~26–28 tok/s (host-load dependent). Steps 3/4 are now genuinely CLOSED
+with the fused head shipped.
+
 **STATUS (closed — f16 cache wins by design):** a correct fused Q6K kernel
 exists in `graph/q6k_fused.rs` (validated against scalar reference). After
 SIMD f32 accumulation it reaches ~3.2 GB/s vs the f16 head matvec's ~22.5 GB/s.

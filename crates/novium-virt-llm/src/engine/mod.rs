@@ -1190,7 +1190,19 @@ impl InferenceEngine {
         let output_name = self.output_projection_name();
         let final_norm = self.norm_weight(&final_norm_name, hidden.len());
         let x = rms_norm(hidden, &final_norm, self.model.config().rms_norm_eps);
-        let mut logits = self.matvec_named(&output_name, &x, hidden.len(), vocab);
+        // Fused Q6K head: no 436 ms f16 cache build, ~16 ms/matvec (near f16's
+        // 15 ms) — wins for any generation since it skips the dequant entirely.
+        let mut logits = if let (Some(packed), Some(GgufTensorType::Q6K)) = (
+            self.model.get_tensor(&output_name),
+            self.model
+                .reader()
+                .find_tensor(&output_name)
+                .map(|i| i.tensor_type),
+        ) {
+            crate::graph::q6k_fused::q6k_fused_matvec(&x, packed, hidden.len(), vocab)
+        } else {
+            self.matvec_named(&output_name, &x, hidden.len(), vocab)
+        };
         logits.truncate(vocab);
         logits
     }

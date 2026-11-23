@@ -40,7 +40,13 @@ unsafe fn lut16(idx: __m128i, luta: __m256i, lutb: __m256i) -> __m128i {
 }
 
 #[target_feature(enable = "avx2")]
-unsafe fn q6k_madd_matvec(x: &[f32], packed: &[u8], in_dim: usize, out_dim: usize) -> Vec<f32> {
+unsafe fn q6k_madd_matvec(
+    x: &[f32],
+    packed: &[u8],
+    in_dim: usize,
+    start: usize,
+    end: usize,
+) -> Vec<f32> {
     let luta = _mm256_loadu_si256(KV6[0..16].as_ptr() as *const __m256i);
     // Build 256-bit LUTs with each 16-entry quadrant duplicated across lanes.
     let mk16 = |a: usize| {
@@ -105,8 +111,8 @@ unsafe fn q6k_madd_matvec(x: &[f32], packed: &[u8], in_dim: usize, out_dim: usiz
     let mask0f = _mm_set1_epi8(0x0f);
     let mask03 = _mm_set1_epi8(0x03);
     let row_bytes = in_dim / 256 * 210;
-    let mut out = vec![0.0f32; out_dim];
-    for r in 0..out_dim {
+    let mut out = vec![0.0f32; end - start];
+    for r in start..end {
         let rowp = packed.as_ptr().add(r * row_bytes);
         if r * row_bytes + row_bytes > packed.len() {
             break;
@@ -145,8 +151,9 @@ unsafe fn q6k_madd_matvec(x: &[f32], packed: &[u8], in_dim: usize, out_dim: usiz
                             _ => _mm_and_si128(_mm_srli_epi16(hb, 6), mask03),
                         };
                         let idx = _mm_or_si128(nib, _mm_slli_epi16(hv, 4));
-                        let kv = lut16(idx, luta, lutb);
-                        let kvlo = _mm256_cvtepi8_epi16(kv);
+                        // Q6_K codebook is linear: value = index - 32. No LUT.
+                        let kvlo =
+                            _mm256_sub_epi16(_mm256_cvtepu8_epi16(idx), _mm256_set1_epi16(32));
                         let xv = _mm256_loadu_si256(xi.as_ptr().add(base + off) as *const __m256i);
                         let prod_i = _mm256_madd_epi16(kvlo, xv);
                         let prod_f = _mm256_cvtepi32_ps(prod_i);
@@ -161,23 +168,56 @@ unsafe fn q6k_madd_matvec(x: &[f32], packed: &[u8], in_dim: usize, out_dim: usiz
         }
         let mut b = [0.0f32; 8];
         _mm256_storeu_ps(b.as_mut_ptr(), vacc);
-        out[r] = (b.iter().sum::<f32>()) * inv;
+        out[r - start] = (b.iter().sum::<f32>()) * inv;
     }
     out
 }
 
-/// Fused Q6_K matvec (AVX2) with scalar fallback.
+/// Fused Q6_K matvec with row sharding across 6 CPU workers.
 pub fn q6k_fused_matvec(x: &[f32], packed: &[u8], in_dim: usize, out_dim: usize) -> Vec<f32> {
+    let threads = 6usize.min(out_dim.max(1));
+    if threads <= 1 {
+        return q6k_chunk(x, packed, in_dim, 0, out_dim);
+    }
+    let mut out = vec![0.0f32; out_dim];
+    let chunk = (out_dim + threads - 1) / threads;
+    let out_ptr = out.as_mut_ptr();
+    let pack_ptr = packed.as_ptr();
+    let x_ptr = x.as_ptr();
+    let pack_len = packed.len();
+    let mut jobs = Vec::with_capacity(threads);
+    for t in 0..threads {
+        let start = t * chunk;
+        let end = (start + chunk).min(out_dim);
+        if start >= end {
+            break;
+        }
+        let op = novium_virt_kernels::parallel::SendPtr::new(unsafe { out_ptr.add(start) });
+        let pp = novium_virt_kernels::parallel::SendConstPtr::new(pack_ptr);
+        let xp = novium_virt_kernels::parallel::SendConstPtr::new(x_ptr);
+        jobs.push(move || {
+            let dst = unsafe { std::slice::from_raw_parts_mut(op.get(), end - start) };
+            let pk = unsafe { std::slice::from_raw_parts(pp.get(), pack_len) };
+            let xv = unsafe { std::slice::from_raw_parts(xp.get(), in_dim) };
+            let part = q6k_chunk(xv, pk, in_dim, start, end);
+            dst.copy_from_slice(&part);
+        });
+    }
+    novium_virt_kernels::parallel::parallel_run(threads, 0, jobs);
+    out
+}
+
+fn q6k_chunk(x: &[f32], packed: &[u8], in_dim: usize, start: usize, end: usize) -> Vec<f32> {
     #[cfg(target_arch = "x86_64")]
     {
         if is_x86_feature_detected!("avx2") {
             unsafe {
-                return q6k_madd_matvec(x, packed, in_dim, out_dim);
+                return q6k_madd_matvec(x, packed, in_dim, start, end);
             }
         }
     }
     let row_bytes = in_dim / 256 * 210;
-    (0..out_dim)
+    (start..end)
         .map(|r| {
             let s = r * row_bytes;
             let e = (s + row_bytes).min(packed.len());

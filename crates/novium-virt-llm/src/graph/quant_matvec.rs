@@ -267,7 +267,9 @@ unsafe fn iq4_nl_madd_matvec(
     let mut out = vec![0.0f32; out_dim];
     for r in 0..out_dim {
         let rowp = packed.as_ptr().add(r * row_bytes);
-        let mut acc = 0.0f32;
+        // SIMD f32 accumulator: fold block scale into each 32-value group,
+        // one horizontal sum per row instead of one per block.
+        let mut vacc = _mm256_setzero_ps();
         let mut q = 0usize;
         let mut bp = 0usize;
         while q + 32 <= in_dim {
@@ -282,16 +284,19 @@ unsafe fn iq4_nl_madd_matvec(
             let khi = _mm256_cvtepi8_epi16(_mm256_extracti128_si256(vals, 1));
             let xlo = _mm256_loadu_si256(xi.as_ptr().add(q) as *const __m256i);
             let xhi = _mm256_loadu_si256(xi.as_ptr().add(q + 16) as *const __m256i);
-            let p1 = _mm256_madd_epi16(klo, xlo);
-            let p2 = _mm256_madd_epi16(khi, xhi);
-            let mut b = [0i32; 8];
-            _mm256_storeu_si256(b.as_mut_ptr() as *mut __m256i, _mm256_add_epi32(p1, p2));
-            let sum: i32 = b.iter().sum();
-            acc += sum as f32 * scale;
+            let p1 = _mm256_cvtepi32_ps(_mm256_madd_epi16(klo, xlo));
+            let p2 = _mm256_cvtepi32_ps(_mm256_madd_epi16(khi, xhi));
+            let sv = _mm256_set1_ps(scale);
+            vacc = _mm256_add_ps(
+                vacc,
+                _mm256_add_ps(_mm256_mul_ps(p1, sv), _mm256_mul_ps(p2, sv)),
+            );
             q += 32;
             bp += 18;
         }
-        out[r] = acc * inv_xscale;
+        let mut b = [0.0f32; 8];
+        _mm256_storeu_ps(b.as_mut_ptr(), vacc);
+        out[r] = b.iter().sum::<f32>() * inv_xscale;
     }
     out
 }
