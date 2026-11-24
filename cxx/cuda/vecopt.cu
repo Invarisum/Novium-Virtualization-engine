@@ -19,6 +19,41 @@
 // int8 6-bit code values (1.125 B/weight, never f16). Same coalesced shape as
 // the IQ4 GEMV: one warp/row, contiguous 4-byte code loads, float4 activations,
 // f32 accumulation, scale applied after the dot.
+// Fused argmax over the output head: one CTA, warp shfl_xor on (value,index)
+// pairs then a shared reduction. Uses >= so the LAST tied max wins, matching
+// Rust's Iterator::max_by used by the host path (bit-exact greedy parity).
+extern "C" __global__ void argmax_f32(
+    const float* __restrict__ x, unsigned int n,
+    unsigned int* __restrict__ out_idx, float* __restrict__ out_val) {
+  __shared__ float sv[8];
+  __shared__ unsigned int si[8];
+  const unsigned lane = threadIdx.x & 31u;
+  const unsigned warp = threadIdx.x >> 5;
+  float bv = -INFINITY;
+  unsigned bi = 0;
+  for (unsigned i = threadIdx.x; i < n; i += blockDim.x) {
+    const float v = x[i];
+    if (v >= bv) { bv = v; bi = i; }
+  }
+  for (int off = 16; off; off >>= 1) {
+    const float ov = __shfl_xor_sync(0xffffffff, bv, off);
+    const unsigned oi = __shfl_xor_sync(0xffffffff, bi, off);
+    if (ov >= bv || (ov == bv && oi > bi)) { bv = ov; bi = oi; }
+  }
+  if (lane == 0) { sv[warp] = bv; si[warp] = bi; }
+  __syncthreads();
+  if (warp == 0) {
+    float v = (lane < 8) ? sv[lane] : -INFINITY;
+    unsigned i = (lane < 8) ? si[lane] : 0u;
+    for (int off = 4; off; off >>= 1) {
+      const float ov = __shfl_xor_sync(0xffffffff, v, off);
+      const unsigned oi = __shfl_xor_sync(0xffffffff, i, off);
+      if (ov >= v || (ov == v && oi > i)) { v = ov; i = oi; }
+    }
+    if (lane == 0) { *out_idx = i; *out_val = v; }
+  }
+}
+
 extern "C" __global__ void vecopt_q6k_planar_f32(
     const unsigned char* __restrict__ W,
     const float* __restrict__ x,

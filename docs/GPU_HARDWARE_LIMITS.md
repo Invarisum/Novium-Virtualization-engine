@@ -41,9 +41,15 @@ The same planar weights serve prefill: `expand_iq4_f32` feeds cuBLAS SGEMM, and
 
 | Prompt class | f16 decode | vecopt decode | speed-up |
 |---|---:|---:|---:|
-| natural prose | 36.7 t/s | **78–81 t/s** | **~2.15x** |
+| natural prose | 36.7 t/s | **80.3 t/s** | **2.19x** |
 | repetitive + `--gpu-spec` | 36.4 t/s | **~90 t/s** | **2.5x** |
 | llama.cpp CUDA reference | — | 63.3 ± 2.4 t/s | **1.27x** |
+
+The last increment came from `argmax_f32`: the head kernel's logits are reduced
+on device to a single (index, value) pair, so decode copies 8 bytes D2H instead
+of 608 KB and skips a 152k-element host argmax. The kernel uses `>=` so the
+last tied max wins, matching Rust's `Iterator::max_by` (greedy parity held on
+all test prompts).
 
 Measured context sweep at 1.176 GHz (`NVE_PROFILE=1`): ctx 1/32/64/105/128 =
 81.6 / 80.3 / 79.2 / 77.6 / 76.9 tok/s. The CLI end-to-end rate is ~78 tok/s

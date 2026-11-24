@@ -390,6 +390,8 @@ impl<'a> GpuInferenceEngine<'a> {
             ("hidden", intermediate),
             ("logits", vocab),
             ("balllogits", 8 * vocab),
+            ("argidx", 64),
+            ("argval", 64),
         ] {
             make(key, n, &mut scratch)?;
         }
@@ -490,6 +492,17 @@ impl<'a> GpuInferenceEngine<'a> {
 
     /// Run the whole transformer for one token at `pos` and return logits.
     pub fn forward(&mut self, token: u32, pos: usize) -> Result<Vec<f32>> {
+        self.forward_inner(token, pos, false)
+    }
+
+    /// Like `forward`, but computes argmax on device and returns only the
+    /// winning token id — avoiding a 608 KB D2H copy of all logits per step.
+    pub fn forward_argmax(&mut self, token: u32, pos: usize) -> Result<u32> {
+        let v = self.forward_inner(token, pos, true)?;
+        Ok(v[0] as u32)
+    }
+
+    fn forward_inner(&mut self, token: u32, pos: usize, want_argmax: bool) -> Result<Vec<f32>> {
         ensure!(
             pos < KV_TOKENS,
             "GPU KV cache exhausted ({} >= {})",
@@ -745,9 +758,22 @@ impl<'a> GpuInferenceEngine<'a> {
         t_proj += tk.elapsed().as_secs_f64();
         if !sec_ev.is_empty() { self.backend.event_record(sec_ev[4])?; }
         tk = std::time::Instant::now();
-        let mut logits = vec![0u8; self.vocab * 4];
-        self.backend.copy_d2h(self.buf("logits")?, &mut logits)?;
-        self.backend.synchronize()?;
+        let result = if want_argmax {
+            self.backend.argmax_f32(
+                self.buf("logits")?, self.buf("argidx")?, self.buf("argval")?, self.vocab)?;
+            let mut ib = vec![0u8; 256];
+            self.backend.copy_d2h(self.buf("argidx")?, &mut ib)?;
+            self.backend.synchronize()?;
+            vec![u32::from_le_bytes([ib[0], ib[1], ib[2], ib[3]]) as f32]
+        } else {
+            let mut logits = vec![0u8; self.vocab * 4];
+            self.backend.copy_d2h(self.buf("logits")?, &mut logits)?;
+            self.backend.synchronize()?;
+            logits
+                .chunks_exact(4)
+                .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                .collect()
+        };
         t_host += tk.elapsed().as_secs_f64();
         if !sec_ev.is_empty() {
             self.backend.event_record(sec_ev[5])?;
@@ -778,10 +804,7 @@ impl<'a> GpuInferenceEngine<'a> {
             }
             eprintln!("PROFILE pos={pos} proj={t_proj:.6} attn={t_attn:.6} other={t_other:.6} host={t_host:.6} wall={:.6}", t_wall.elapsed().as_secs_f64());
         }
-        Ok(logits
-            .chunks_exact(4)
-            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-            .collect())
+        Ok(result)
     }
 
     pub fn take_debug(&mut self) -> HashMap<String, Vec<f32>> {
@@ -1305,16 +1328,19 @@ impl<'a> GpuInferenceEngine<'a> {
         let mut out = Vec::with_capacity(max_new);
         out.push(next);
         for i in 1..max_new {
-            logits = self.forward(next, prompt.len() + i - 1)?;
+            let pos = prompt.len() + i - 1;
             if trace {
+                logits = self.forward(next, pos)?;
                 let mut idx: Vec<usize> = (0..logits.len()).collect();
                 idx.sort_by(|a, b| logits[*b].total_cmp(&logits[*a]));
                 eprintln!(
                     "STEP {i} top5 {:?}",
                     idx[..5].iter().map(|&k| (k, logits[k])).collect::<Vec<_>>()
                 );
+                next = argmax(&logits);
+            } else {
+                next = self.forward_argmax(next, pos)?;
             }
-            next = argmax(&logits);
             out.push(next);
         }
         if timing {
