@@ -47,6 +47,44 @@ pub fn repack_iq4nl_planar(raw: &[u8], num_elements: usize) -> Result<Vec<u8>> {
     Ok(out)
 }
 
+/// Repack one GGUF Q6K tensor into a decode-friendly planar layout: fp16
+/// per-16 sub-block scales followed by flat int8 6-bit code values. Stays
+/// quantized (1.125 B/weight) — never expanded to f16 for the decode path.
+/// Q6K block: ql[0..128] low nibbles, qh[128..192] high 2-bit planes,
+/// sc[192..208] signed sub-block scales, fp16 d at byte 208.
+pub fn repack_q6k_planar(raw: &[u8], num_elements: usize) -> Result<Vec<u8>> {
+    ensure!(num_elements % 256 == 0, "Q6K tensor not a multiple of 256");
+    let blocks = num_elements / 256;
+    ensure!(raw.len() >= blocks * 210, "short Q6K tensor");
+    let scale_bytes = blocks * 16 * 2;
+    let code_off = (scale_bytes + 3) & !3;
+    let mut out = vec![0u8; code_off + num_elements];
+    for b in 0..blocks {
+        let blk = &raw[b * 210..(b + 1) * 210];
+        let d = f16_to_f32(u16::from_le_bytes([blk[208], blk[209]]));
+        for j in 0..16usize {
+            let s = d * (blk[192 + j] as i8) as f32;
+            out[b * 32 + j * 2..b * 32 + j * 2 + 2]
+                .copy_from_slice(&f32_to_f16(s).to_le_bytes());
+        }
+        for n in 0..2usize {
+            for l in 0..32usize {
+                let is = l / 16;
+                for g in 0..4usize {
+                    let ql = n * 64 + l + if g & 1 == 1 { 32 } else { 0 };
+                    let qh = 128 + n * 32 + l;
+                    let lo = if g >= 2 { blk[ql] >> 4 } else { blk[ql] & 15 };
+                    let hi = (blk[qh] >> (2 * g)) & 3;
+                    let code = (lo | (hi << 4)) as i32 - 32;
+                    let idx = b * 256 + n * 128 + g * 32 + l;
+                    out[code_off + idx] = code as i8 as u8;
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
 pub fn f16_to_f32(h: u16) -> f32 {
     let sign = ((h >> 15) & 1) as u32;
     let exp = ((h >> 10) & 0x1f) as u32;
@@ -120,6 +158,8 @@ pub struct GpuInferenceEngine<'a> {
     weights: HashMap<String, DmaBuf>,
     /// vecopt planar IQ4_NL weights for decode (f16 copies stay for prefill).
     weights_iq4: HashMap<String, DmaBuf>,
+    /// Raw GGUF Q6K weights (tied output head) for the direct head GEMV.
+    weights_q6k: HashMap<String, DmaBuf>,
     embed_f16: Vec<u8>,
     kv: Vec<(DmaBuf, DmaBuf)>,
     table: DmaBuf,
@@ -172,11 +212,13 @@ impl<'a> GpuInferenceEngine<'a> {
 
         let mut weights = HashMap::new();
         let mut weights_iq4 = HashMap::new();
+        let mut weights_q6k = HashMap::new();
         let mut upload =
             |key: String,
              name: &str,
              weights: &mut HashMap<String, DmaBuf>,
-             iq4: &mut HashMap<String, DmaBuf>|
+             iq4: &mut HashMap<String, DmaBuf>,
+             q6k: &mut HashMap<String, DmaBuf>|
              -> Result<()> {
                 // Dequantize one tensor at a time and drop the f32 vector
                 // immediately: caching every f32 tensor would need ~2.4 GB of
@@ -188,14 +230,24 @@ impl<'a> GpuInferenceEngine<'a> {
                 let raw = model
                     .tensor_owned(name)
                     .ok_or_else(|| anyhow!("missing GGUF tensor bytes {}", name))?;
+                if info.tensor_type == GgufTensorType::Q6K {
+                    // Keep the tied head quantized for decode (planar int8
+                    // derived from Q6K, never f16); the f16 copy below stays
+                    // only for prefill's multi-row/cuBLAS paths.
+                    let repacked = repack_q6k_planar(&raw, info.num_elements() as usize)?;
+                    let rb = backend.alloc(repacked.len())?;
+                    backend.copy_h2d(&repacked, &rb)?;
+                    q6k.insert(key.clone(), rb);
+                }
                 if info.tensor_type == GgufTensorType::IQ4Nl {
                     // Single weight set for both phases: decode GEMV reads the
                     // planar codes directly, prefill expands them to f32.
                     let repacked = repack_iq4nl_planar(&raw, info.num_elements() as usize)?;
                     let ib = backend.alloc(repacked.len())?;
                     backend.copy_h2d(&repacked, &ib)?;
-                    iq4.insert(key, ib);
-                } else {
+                    iq4.insert(key.clone(), ib);
+                }
+                if info.tensor_type != GgufTensorType::IQ4Nl {
                     let f32 = dequantize(info.tensor_type, &raw, info.num_elements() as usize)?;
                     let bytes = f16_bytes(&f32);
                     drop(f32);
@@ -250,6 +302,7 @@ impl<'a> GpuInferenceEngine<'a> {
                         &name,
                         &mut weights,
                         &mut weights_iq4,
+                        &mut weights_q6k,
                     )?;
                 }
             }
@@ -274,7 +327,13 @@ impl<'a> GpuInferenceEngine<'a> {
                 model.tensor_name(0, "embed")
             }
         };
-        upload("output".into(), &output_name, &mut weights, &mut weights_iq4)?;
+        upload(
+            "output".into(),
+            &output_name,
+            &mut weights,
+            &mut weights_iq4,
+            &mut weights_q6k,
+        )?;
 
         let embed_name = model.tensor_name(0, "embed");
         let embed_info = model
@@ -292,9 +351,6 @@ impl<'a> GpuInferenceEngine<'a> {
         ensure!(embed_f32.len() >= vocab * dim, "short embedding table");
         let embed_f16 = f16_bytes(&embed_f32);
         drop(embed_f32);
-        let embed_buf = backend.alloc(embed_f16.len())?;
-        backend.copy_h2d(&embed_f16, &embed_buf)?;
-        weights.insert("embed".into(), embed_buf);
 
         // Identity page table: one token per block, so the paged-attention
         // kernel indexes a contiguous per-token KV layout.
@@ -354,6 +410,7 @@ impl<'a> GpuInferenceEngine<'a> {
             backend,
             weights,
             weights_iq4,
+            weights_q6k,
             embed_f16,
             kv,
             table,
@@ -411,7 +468,10 @@ impl<'a> GpuInferenceEngine<'a> {
         rows: usize,
         k: usize,
     ) -> Result<()> {
-        if let Some(w) = self.weights_iq4.get(weight) {
+        if let Some(w) = self.weights_q6k.get(weight) {
+            self.backend
+                .matvec_q6k_planar_f32(w, self.buf(input)?, self.buf(output)?, rows, k)
+        } else if let Some(w) = self.weights_iq4.get(weight) {
             self.backend.matvec_iq4nl_f32(w, self.buf(input)?, self.buf(output)?, rows, k)
         } else {
             self.matvec(weight, input, output, rows, k)
@@ -1089,7 +1149,16 @@ impl<'a> GpuInferenceEngine<'a> {
         // 311 MB head is streamed once instead of once per drafted token.
         if all_logits && m <= 8 && std::env::var("NVE_PREFILL_SMALLM").as_deref() != Ok("0") {
             self.norm(self.w("final_norm")?, &cur, "bxn", m * dim, eps)?;
-            if let Some(iw) = self.weights_iq4.get("output") {
+            if let Some(qw) = self.weights_q6k.get("output") {
+                self.backend.gemm_q6k_smallm(
+                    qw,
+                    self.buf("bxn")?,
+                    self.buf("balllogits")?,
+                    m,
+                    self.vocab,
+                    dim,
+                )?;
+            } else if let Some(iw) = self.weights_iq4.get("output") {
                 self.backend.gemm_iq4_smallm(
                     iw,
                     self.buf("bxn")?,
@@ -1129,7 +1198,15 @@ impl<'a> GpuInferenceEngine<'a> {
             t_kv += __tt_kv.elapsed().as_secs_f64();
             self.norm(self.w("final_norm")?, "xn", "xn", dim, eps)?;
             let __tt_head = std::time::Instant::now();
-            self.matvec_iq4("output", "xn", "logits", self.vocab, dim)?;
+            // Prefill keeps the f16 head: cuBLAS/multi-row paths expect f16
+            // weights, while decode uses the raw Q6K head via vecopt.
+            self.backend.matvec_f16_f32(
+                self.w("output")?,
+                self.buf("xn")?,
+                self.buf("logits")?,
+                self.vocab,
+                dim,
+            )?;
             t_head += __tt_head.elapsed().as_secs_f64();
             let mut logits = vec![0u8; self.vocab * 4];
             let __tt_copy = std::time::Instant::now();

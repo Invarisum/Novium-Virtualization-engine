@@ -1,5 +1,6 @@
 use anyhow::Result;
 use novium_virt_gpu::{ComputeBackend, CudaBackend};
+use novium_virt_llm::model::gguf::GgufTensorType;
 
 const KQ: [i8; 16] = [
     -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113,
@@ -123,5 +124,39 @@ fn main() -> Result<()> {
     }
     println!("REAL repack max_err={maxe} sample rep={:?} dq={:?}",
         (0..4).map(|i| rep[code_off+i] as i8 as f32).collect::<Vec<_>>(), &dq[..4]);
+
+    // Q6K planar head probe against the CPU dequantizer on real bytes.
+    let hname = model.tensor_name(0, "embed");
+    let hraw = model.tensor_owned(&hname).unwrap();
+    let hrows = 4usize;
+    let hk = 1024usize;
+    let hbytes = hrows * (hk / 256) * 210;
+    let rep = novium_virt_llm::engine::gpu_inference::repack_q6k_planar(&hraw[..hbytes], hrows*hk)?;
+    let hb = b.alloc(rep.len())?;
+    b.copy_h2d(&rep, &hb)?;
+    let hx = vec![0.25f32; hk];
+    let hxb: Vec<u8> = hx.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let hxb_dev = b.alloc(hxb.len())?;
+    b.copy_h2d(&hxb, &hxb_dev)?;
+    let hyb = b.alloc(hrows * 4)?;
+    b.matvec_q6k_planar_f32(&hb, &hxb_dev, &hyb, hrows, hk)?;
+    let mut hyout = vec![0u8; hrows * 4];
+    b.copy_d2h(&hyb, &mut hyout)?;
+    b.synchronize()?;
+    let hy: Vec<f32> = hyout.chunks_exact(4).map(|c| f32::from_le_bytes([c[0],c[1],c[2],c[3]])).collect();
+    let hdq = novium_virt_llm::model::quant::dequantize(GgufTensorType::Q6K, &hraw[..hbytes], hrows*hk)?;
+    let hco = 512usize;
+    let mut qerr = 0f32;
+    for i in 0..16 {
+        let sc = u16::from_le_bytes([rep[(i/16)*2], rep[(i/16)*2+1]]);
+        let d = novium_virt_llm::engine::gpu_inference::f16_to_f32(sc);
+        let v = d * (rep[hco+i] as i8) as f32;
+        qerr = qerr.max((v - hdq[i]).abs());
+    }
+
+    let mut hexp = vec![0f32; hrows];
+    for r in 0..hrows { for i in 0..hk { hexp[r] += hdq[r*hk+i]*hx[i]; } }
+    println!("Q6K repack err={qerr} rep_codes={:?} dq={:?}", (0..4).map(|i| rep[hco+i] as i8).collect::<Vec<_>>(), &hdq[..4]);
+    println!("Q6K planar GPU {:?} EXP {:?}", &hy[..4], &hexp[..4]);
     Ok(())
 }

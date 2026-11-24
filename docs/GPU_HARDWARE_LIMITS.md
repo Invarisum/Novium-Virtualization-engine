@@ -30,24 +30,29 @@ row, coalesced 4-byte code / float4 activation loads, f32 accumulation, block
 scale applied after the dot, warp reduction via `__shfl_down_sync`. No dp4a
 (unavailable on sm_50).
 
+The tied output head (`token_embd.weight`, Q6K) is also kept quantized: it is
+repacked once into a planar layout of fp16 per-16 sub-block scales + int8 6-bit
+code values (1.125 B/weight, **never f16**), and read by `vecopt_q6k_planar_f32`.
+Its f16 copy is retained only for prefill's multi-row/cuBLAS paths; the unused
+device embed buffer was removed. Decode weight bytes are now ~0.64 GB/token.
+
 The same planar weights serve prefill: `expand_iq4_f32` feeds cuBLAS SGEMM, and
-`gemm_iq4_smallm` covers speculative verification windows. This keeps a single
-weight set in VRAM and cuts per-token weight bytes from 1.192 GB to ~0.78 GB.
+`gemm_iq4_smallm` / `gemm_q6k_smallm` cover speculative verification windows.
 
 | Prompt class | f16 decode | vecopt decode | speed-up |
 |---|---:|---:|---:|
-| natural prose | 36.7 t/s | **55.1 t/s** | **1.50x** |
-| repetitive | 36.4 t/s | **55.0 t/s** | **1.51x** |
-| llama.cpp CUDA reference | — | 63.3 ± 2.4 t/s | 0.87x |
+| natural prose | 36.7 t/s | **64.3 t/s** | **1.75x** |
+| repetitive | 36.4 t/s | **64.3 t/s** | **1.77x** |
+| llama.cpp CUDA reference | — | 63.3 ± 2.4 t/s | **1.02x** |
 
-Measured decode sweep with vecopt (`NVE_PROFILE=1`): ctx 1/32/64/105/128 =
-56.2 / 56.1 / 55.1 / 53.9 / 53.2 tok/s. The gain is unconditional (no drafter
-acceptance required); `--gpu-spec` now adds only ~4% on repetitive text.
+With `--gpu-spec` on a repetitive prompt the small-M kernels (now coalesced)
+verify ~5 tokens per weight read: **~91 t/s**. The unconditional gain needs no
+drafter acceptance.
 
 Parity: `cxx/cuda/vecopt_bench.cu` checks the GEMV against f16 weights
 (max abs error 6.7e-4); `examples/iq4_probe.rs` checks the GEMV, expansion and
-small-M GEMM on synthetic and **real model tensors** (repack max error 0 vs
-`dequantize`); `cargo test --workspace` passes.
+both small-M GEMMs on synthetic and **real model tensors** (IQ4_NL and Q6K
+repack max error 0 vs `dequantize`); `cargo test --workspace` passes.
 
 ### Byte budget per token (f16 baseline, superseded)
 - Weights resident as f16: 880.8 MB across 28 layers + 311.2 MB output head =
@@ -75,7 +80,8 @@ attention+KV ~2 ms (four-warp shared-memory kernel), host/transfers ~0.2 ms.
 ### Comparison with llama.cpp CUDA (same GGUF, `-ngl 99`)
 | Engine | decode t/s | weight bytes read |
 |---|---:|---:|
-| NVE (f16 resident) | 30–35 | 1.192 GB/token |
+| NVE (f16 resident, legacy) | 30–35 | 1.192 GB/token |
+| NVE (vecopt, current) | 64.3 | ~0.64 GB/token (IQ4_NL + Q6K planar) |
 | llama.cpp CUDA | 63.3 ± 2.4 (tg32) | ~0.36 GB/token (4.5-bit IQ4_NL) |
 | llama.cpp CPU (6 threads) | 8.4 ± 0.1 (tg128) | n/a |
 
@@ -96,11 +102,11 @@ GB/s it reads ~1.9x fewer bytes, so it wins on time. Coalescing matters: a
 lane-per-36-byte-block layout was 5x slower than the planar layout used now.
 
 ### Practical conclusion
-The f16 streaming ceiling was 30–37 tok/s. With the original vecopt IQ4 path
-the unconditional rate is ~55 tok/s, close to llama.cpp CUDA's 63 tok/s on the
-same model. Further gains need compressing the tied Q6K output head (still
-311 MB f16, ~40% of remaining bytes) or more tokens per weight read; see
-`docs/ROADMAP.md`.
+The f16 streaming ceiling was 30–37 tok/s. With vecopt IQ4_NL plus the
+Q6K-derived planar head, the unconditional rate is ~64 tok/s, slightly ahead
+of llama.cpp CUDA's 63 tok/s on the same model, and ~91 tok/s with speculative
+windows on repetitive text. The remaining levers are CUDA graphs (launch
+overhead) and further format work; see `docs/ROADMAP.md`.
 
 ## Speculative GPU decode (implemented)
 
