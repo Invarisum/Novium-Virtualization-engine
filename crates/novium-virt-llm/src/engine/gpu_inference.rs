@@ -512,6 +512,16 @@ impl<'a> GpuInferenceEngine<'a> {
         }
         let mut gate_ms = 0f32;
         let (mut t_qk, mut t_silu, mut t_res, mut t_ffn_norm) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
+        let sec_ev = if std::env::var_os("NVE_SECTION_EVENTS").is_some() {
+            (0..6)
+                .map(|_| self.backend.event_create())
+                .collect::<Result<Vec<_>>>()?
+        } else {
+            Vec::new()
+        };
+        if !sec_ev.is_empty() {
+            self.backend.event_record(sec_ev[0])?;
+        }
         let mut tk = std::time::Instant::now();
 
         // Embedding row: f16 host bytes -> f32 -> device (tiny H2D).
@@ -528,6 +538,7 @@ impl<'a> GpuInferenceEngine<'a> {
         // f16 bytes we used for the resident weight table.
         self.backend.copy_h2d(&f32_bytes(&row), self.buf("x")?)?;
         t_host += tk.elapsed().as_secs_f64();
+        if !sec_ev.is_empty() { self.backend.event_record(sec_ev[1])?; }
 
         let eps = self.cfg.rms_norm_eps;
         let theta = self.cfg.rope_theta;
@@ -540,9 +551,25 @@ impl<'a> GpuInferenceEngine<'a> {
 
             tk = std::time::Instant::now();
             self.norm(self.w(&p("attn_norm.weight"))?, &cur, "xn", self.dim, eps)?;
-            self.matvec_iq4(&p("attn_q.weight"), "xn", "q", self.q_dim, self.dim)?;
-            self.matvec_iq4(&p("attn_k.weight"), "xn", "k", self.kv_dim, self.dim)?;
-            self.matvec_iq4(&p("attn_v.weight"), "xn", "v", self.kv_dim, self.dim)?;
+            let qk = p("attn_q.weight");
+            let kk = p("attn_k.weight");
+            let vk = p("attn_v.weight");
+            if let (Some(wiq), Some(wik), Some(wiv)) = (
+                self.weights_iq4.get(&qk),
+                self.weights_iq4.get(&kk),
+                self.weights_iq4.get(&vk),
+            ) {
+                self.backend.matvec_iq4nl_qkv_f32(
+                    wiq, wik, wiv,
+                    self.buf("xn")?,
+                    self.buf("q")?, self.buf("k")?, self.buf("v")?,
+                    self.q_dim, self.kv_dim, self.kv_dim, self.dim,
+                )?;
+            } else {
+                self.matvec_iq4(&qk, "xn", "q", self.q_dim, self.dim)?;
+                self.matvec_iq4(&kk, "xn", "k", self.kv_dim, self.dim)?;
+                self.matvec_iq4(&vk, "xn", "v", self.kv_dim, self.dim)?;
+            }
             t_proj += tk.elapsed().as_secs_f64();
             tk = std::time::Instant::now();
 
@@ -623,6 +650,7 @@ impl<'a> GpuInferenceEngine<'a> {
             )?;
 
             t_attn += tk.elapsed().as_secs_f64();
+            if !sec_ev.is_empty() && layer + 1 == self.cfg.num_layers { self.backend.event_record(sec_ev[2])?; }
             tk = std::time::Instant::now();
             if layer == 0 && std::env::var_os("NVE_CAPTURE").is_some() {
                 self.capture(&format!("seq/p{pos}/L0/attn"), "attn")?;
@@ -655,14 +683,35 @@ impl<'a> GpuInferenceEngine<'a> {
             if gate_timing {
                 self.backend.event_record(ga)?;
             }
-            self.matvec_iq4(
-                &p("ffn_gate.weight"),
-                "xn",
-                "gate",
-                self.intermediate,
-                self.dim,
-            )?;
-            self.matvec_iq4(&p("ffn_up.weight"), "xn", "up", self.intermediate, self.dim)?;
+            let gk = p("ffn_gate.weight");
+            let uk = p("ffn_up.weight");
+            let fused = match (
+                self.weights_iq4.get(&gk),
+                self.weights_iq4.get(&uk),
+            ) {
+                (Some(gw), Some(uw)) => {
+                    self.backend.matvec_iq4nl_gateup_f32(
+                        gw,
+                        uw,
+                        self.buf("xn")?,
+                        self.buf("hidden")?,
+                        self.intermediate,
+                        self.dim,
+                    )?;
+                    true
+                }
+                _ => false,
+            };
+            if !fused {
+                self.matvec_iq4(&gk, "xn", "gate", self.intermediate, self.dim)?;
+                self.matvec_iq4(&uk, "xn", "up", self.intermediate, self.dim)?;
+                self.backend.silu_mul_f32(
+                    self.buf("gate")?,
+                    self.buf("up")?,
+                    self.buf("hidden")?,
+                    self.intermediate,
+                )?;
+            }
             if gate_timing {
                 self.backend.event_record(gb)?;
                 self.backend.synchronize()?;
@@ -670,16 +719,7 @@ impl<'a> GpuInferenceEngine<'a> {
                 self.backend.event_destroy(ga)?;
                 self.backend.event_destroy(gb)?;
             }
-            let tf = std::time::Instant::now();
-            self.backend.silu_mul_f32(
-                self.buf("gate")?,
-                self.buf("up")?,
-                self.buf("hidden")?,
-                self.intermediate,
-            )?;
-            if fine {
-                t_silu += tf.elapsed().as_secs_f64();
-            }
+            if !sec_ev.is_empty() && layer + 1 == self.cfg.num_layers { self.backend.event_record(sec_ev[3])?; }
             if layer == 0 && std::env::var_os("NVE_CAPTURE").is_some() {
                 self.capture(&format!("seq/p{pos}/L0/hidden"), "hidden")?;
             }
@@ -703,11 +743,24 @@ impl<'a> GpuInferenceEngine<'a> {
         self.norm(self.w("final_norm")?, &cur, "xn", self.dim, eps)?;
         self.matvec_iq4("output", "xn", "logits", self.vocab, self.dim)?;
         t_proj += tk.elapsed().as_secs_f64();
+        if !sec_ev.is_empty() { self.backend.event_record(sec_ev[4])?; }
         tk = std::time::Instant::now();
         let mut logits = vec![0u8; self.vocab * 4];
         self.backend.copy_d2h(self.buf("logits")?, &mut logits)?;
         self.backend.synchronize()?;
         t_host += tk.elapsed().as_secs_f64();
+        if !sec_ev.is_empty() {
+            self.backend.event_record(sec_ev[5])?;
+            self.backend.synchronize()?;
+            let names = ["embed", "qkv_attn", "ffn", "head", "tail"];
+            let mut line = format!("SECTION pos={pos}");
+            for i in 0..5 {
+                line.push_str(&format!(" {}={:.3}ms", names[i],
+                    self.backend.event_elapsed_ms(sec_ev[i], sec_ev[i+1])?));
+            }
+            eprintln!("{line}");
+            for e in &sec_ev { self.backend.event_destroy(*e)?; }
+        }
         if gate_timing {
             eprintln!("GATE_EVENT pos={pos} ms={gate_ms:.6}");
         }

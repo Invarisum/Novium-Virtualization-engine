@@ -34,19 +34,126 @@ extern "C" __global__ void vecopt_q6k_planar_f32(
   const unsigned char* rs = W + row * subs * 2u;
   const unsigned char* rc = W + code_base + (size_t)row * K;
   float acc = 0.0f;
-  for (unsigned int k = lane * 4u; k < K; k += 128u) {
-    const unsigned int c = *reinterpret_cast<const unsigned int*>(rc + k);
+  for (unsigned int k = lane * 8u; k < K; k += 256u) {
+    const uint2 cc = *reinterpret_cast<const uint2*>(rc + k);
     const float d = __half2float(*reinterpret_cast<const __half*>(rs + (k >> 4) * 2u));
-    const float4 xv = *reinterpret_cast<const float4*>(x + k);
-    float bs = fmaf((float)(int8_t)(c       ), xv.x, 0.0f);
-    bs = fmaf((float)(int8_t)(c >>  8), xv.y, bs);
-    bs = fmaf((float)(int8_t)(c >> 16), xv.z, bs);
-    bs = fmaf((float)(int8_t)(c >> 24), xv.w, bs);
+    const float4 x0 = *reinterpret_cast<const float4*>(x + k);
+    const float4 x1 = *reinterpret_cast<const float4*>(x + k + 4u);
+    float bs = fmaf((float)(int8_t)(cc.x       ), x0.x, 0.0f);
+    bs = fmaf((float)(int8_t)(cc.x >>  8), x0.y, bs);
+    bs = fmaf((float)(int8_t)(cc.x >> 16), x0.z, bs);
+    bs = fmaf((float)(int8_t)(cc.x >> 24), x0.w, bs);
+    bs = fmaf((float)(int8_t)(cc.y       ), x1.x, bs);
+    bs = fmaf((float)(int8_t)(cc.y >>  8), x1.y, bs);
+    bs = fmaf((float)(int8_t)(cc.y >> 16), x1.z, bs);
+    bs = fmaf((float)(int8_t)(cc.y >> 24), x1.w, bs);
     acc = fmaf(bs, d, acc);
   }
 #pragma unroll
   for (int off = 16; off; off >>= 1) acc += __shfl_down_sync(0xffffffff, acc, off);
   if (lane == 0) y[row] = acc;
+}
+
+// Fused Q/K/V GEMV: three projections in one launch. One warp per output row
+// across the concatenated Q/K/V row space; input is the already-normalised
+// activation buffer. Removes two GEMV launches per layer.
+extern "C" __global__ void vecopt_iq4nl_qkv_f32(
+    const unsigned char* __restrict__ Wq,
+    const unsigned char* __restrict__ Wk,
+    const unsigned char* __restrict__ Wv,
+    const float* __restrict__ x,
+    float* __restrict__ q,
+    float* __restrict__ k,
+    float* __restrict__ v,
+    unsigned int nq, unsigned int nk, unsigned int nv,
+    unsigned int K) {
+  const unsigned int lane = threadIdx.x & 31u;
+  const unsigned int warp = threadIdx.x >> 5;
+  const unsigned int row = blockIdx.x * (blockDim.x >> 5) + warp;
+  const unsigned int total = nq + nk + nv;
+  if (row >= total) return;
+  const unsigned char* W; unsigned int rows, local; float* out;
+  if (row < nq) { W = Wq; rows = nq; local = row; out = q; }
+  else if (row < nq + nk) { W = Wk; rows = nk; local = row - nq; out = k; }
+  else { W = Wv; rows = nv; local = row - nq - nk; out = v; }
+  const unsigned int blocks = K >> 5;
+  const unsigned int co = ((rows * blocks * 2u) + 3u) & ~3u;
+  const unsigned char* rs = W + local * blocks * 2u;
+  const unsigned char* rc = W + co + (size_t)local * K;
+  float acc = 0.f;
+  for (unsigned int kk = lane * 8u; kk < K; kk += 256u) {
+    const uint2 cc = *reinterpret_cast<const uint2*>(rc + kk);
+    const float d = __half2float(*reinterpret_cast<const __half*>(rs + (kk >> 5) * 2u));
+    const float4 x0 = *reinterpret_cast<const float4*>(x + kk);
+    const float4 x1 = *reinterpret_cast<const float4*>(x + kk + 4u);
+    float bs = fmaf((float)(int8_t)(cc.x       ), x0.x, 0.f);
+    bs = fmaf((float)(int8_t)(cc.x >>  8), x0.y, bs);
+    bs = fmaf((float)(int8_t)(cc.x >> 16), x0.z, bs);
+    bs = fmaf((float)(int8_t)(cc.x >> 24), x0.w, bs);
+    bs = fmaf((float)(int8_t)(cc.y       ), x1.x, bs);
+    bs = fmaf((float)(int8_t)(cc.y >>  8), x1.y, bs);
+    bs = fmaf((float)(int8_t)(cc.y >> 16), x1.z, bs);
+    bs = fmaf((float)(int8_t)(cc.y >> 24), x1.w, bs);
+    acc = fmaf(bs, d, acc);
+  }
+  for (int off = 16; off; off >>= 1) acc += __shfl_down_sync(0xffffffff, acc, off);
+  if (lane == 0) out[local] = acc;
+}
+
+// Fused gate + up GEMV with SwiGLU epilogue (doc 10B.6 #5): one warp per
+// output row reads both planar IQ4_NL matrices in lockstep, accumulates two
+// dot products, and writes silu(gate)*up directly. Removes two GEMV launches
+// plus the silu_mul launch and both activation round trips.
+extern "C" __global__ void vecopt_iq4nl_gateup_f32(
+    const unsigned char* __restrict__ Wg,
+    const unsigned char* __restrict__ Wu,
+    const float* __restrict__ x,
+    float* __restrict__ y,
+    unsigned int rows,
+    unsigned int K) {
+  const unsigned int lane = threadIdx.x & 31u;
+  const unsigned int warp = threadIdx.x >> 5;
+  const unsigned int row = blockIdx.x * (blockDim.x >> 5) + warp;
+  if (row >= rows) return;
+  const unsigned int blocks = K >> 5;
+  const unsigned int code_off = ((rows * blocks * 2u) + 3u) & ~3u;
+  const unsigned char* rg = Wg + row * blocks * 2u;
+  const unsigned char* ru = Wu + row * blocks * 2u;
+  const unsigned char* cg = Wg + code_off + (size_t)row * K;
+  const unsigned char* cu = Wu + code_off + (size_t)row * K;
+  float ag = 0.0f, au = 0.0f;
+  for (unsigned int k = lane * 8u; k < K; k += 256u) {
+    const uint2 wg = *reinterpret_cast<const uint2*>(cg + k);
+    const uint2 wu = *reinterpret_cast<const uint2*>(cu + k);
+    const float dg = __half2float(*reinterpret_cast<const __half*>(rg + (k >> 5) * 2u));
+    const float du = __half2float(*reinterpret_cast<const __half*>(ru + (k >> 5) * 2u));
+    const float4 x0 = *reinterpret_cast<const float4*>(x + k);
+    const float4 x1 = *reinterpret_cast<const float4*>(x + k + 4u);
+    float bg = fmaf((float)(int8_t)(wg.x       ), x0.x, 0.0f);
+    bg = fmaf((float)(int8_t)(wg.x >>  8), x0.y, bg);
+    bg = fmaf((float)(int8_t)(wg.x >> 16), x0.z, bg);
+    bg = fmaf((float)(int8_t)(wg.x >> 24), x0.w, bg);
+    bg = fmaf((float)(int8_t)(wg.y       ), x1.x, bg);
+    bg = fmaf((float)(int8_t)(wg.y >>  8), x1.y, bg);
+    bg = fmaf((float)(int8_t)(wg.y >> 16), x1.z, bg);
+    bg = fmaf((float)(int8_t)(wg.y >> 24), x1.w, bg);
+    float bu = fmaf((float)(int8_t)(wu.x       ), x0.x, 0.0f);
+    bu = fmaf((float)(int8_t)(wu.x >>  8), x0.y, bu);
+    bu = fmaf((float)(int8_t)(wu.x >> 16), x0.z, bu);
+    bu = fmaf((float)(int8_t)(wu.x >> 24), x0.w, bu);
+    bu = fmaf((float)(int8_t)(wu.y       ), x1.x, bu);
+    bu = fmaf((float)(int8_t)(wu.y >>  8), x1.y, bu);
+    bu = fmaf((float)(int8_t)(wu.y >> 16), x1.z, bu);
+    bu = fmaf((float)(int8_t)(wu.y >> 24), x1.w, bu);
+    ag = fmaf(bg, dg, ag);
+    au = fmaf(bu, du, au);
+  }
+#pragma unroll
+  for (int off = 16; off; off >>= 1) {
+    ag += __shfl_down_sync(0xffffffff, ag, off);
+    au += __shfl_down_sync(0xffffffff, au, off);
+  }
+  if (lane == 0) y[row] = (ag / (1.0f + expf(-ag))) * au;
 }
 
 // Small-M GEMM over Q6K-derived planar weights (fp16 per-16 scales + int8
@@ -175,14 +282,19 @@ extern "C" __global__ void vecopt_iq4nl_f32(
   const unsigned char* rc = W + code_base + (size_t)row * K;
   float acc = 0.0f;
 
-  for (unsigned int k = lane * 4u; k < K; k += 128u) {
-    const unsigned int c = *reinterpret_cast<const unsigned int*>(rc + k);
+  for (unsigned int k = lane * 8u; k < K; k += 256u) {
+    const uint2 cc = *reinterpret_cast<const uint2*>(rc + k);
     const float d = __half2float(*reinterpret_cast<const __half*>(rs + (k >> 5) * 2u));
-    const float4 xv = *reinterpret_cast<const float4*>(x + k);
-    float bs = fmaf((float)(int8_t)(c       ), xv.x, 0.0f);
-    bs = fmaf((float)(int8_t)(c >>  8), xv.y, bs);
-    bs = fmaf((float)(int8_t)(c >> 16), xv.z, bs);
-    bs = fmaf((float)(int8_t)(c >> 24), xv.w, bs);
+    const float4 x0 = *reinterpret_cast<const float4*>(x + k);
+    const float4 x1 = *reinterpret_cast<const float4*>(x + k + 4u);
+    float bs = fmaf((float)(int8_t)(cc.x       ), x0.x, 0.0f);
+    bs = fmaf((float)(int8_t)(cc.x >>  8), x0.y, bs);
+    bs = fmaf((float)(int8_t)(cc.x >> 16), x0.z, bs);
+    bs = fmaf((float)(int8_t)(cc.x >> 24), x0.w, bs);
+    bs = fmaf((float)(int8_t)(cc.y       ), x1.x, bs);
+    bs = fmaf((float)(int8_t)(cc.y >>  8), x1.y, bs);
+    bs = fmaf((float)(int8_t)(cc.y >> 16), x1.z, bs);
+    bs = fmaf((float)(int8_t)(cc.y >> 24), x1.w, bs);
     acc = fmaf(bs, d, acc);
   }
 #pragma unroll

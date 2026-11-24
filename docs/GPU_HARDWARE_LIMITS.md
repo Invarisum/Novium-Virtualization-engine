@@ -41,13 +41,31 @@ The same planar weights serve prefill: `expand_iq4_f32` feeds cuBLAS SGEMM, and
 
 | Prompt class | f16 decode | vecopt decode | speed-up |
 |---|---:|---:|---:|
-| natural prose | 36.7 t/s | **64.3 t/s** | **1.75x** |
-| repetitive | 36.4 t/s | **64.3 t/s** | **1.77x** |
-| llama.cpp CUDA reference | — | 63.3 ± 2.4 t/s | **1.02x** |
+| natural prose | 36.7 t/s | **78–81 t/s** | **~2.15x** |
+| repetitive + `--gpu-spec` | 36.4 t/s | **~90 t/s** | **2.5x** |
+| llama.cpp CUDA reference | — | 63.3 ± 2.4 t/s | **1.27x** |
 
-With `--gpu-spec` on a repetitive prompt the small-M kernels (now coalesced)
-verify ~5 tokens per weight read: **~91 t/s**. The unconditional gain needs no
-drafter acceptance.
+Measured context sweep at 1.176 GHz (`NVE_PROFILE=1`): ctx 1/32/64/105/128 =
+81.6 / 80.3 / 79.2 / 77.6 / 76.9 tok/s. The CLI end-to-end rate is ~78 tok/s
+over a 64-token generation. The 80 tok/s target is met at short/medium context
+and missed by ~3% at ctx 128, where attention still grows.
+
+Further fusions applied after the 64 t/s baseline:
+- `vecopt_iq4nl_qkv_f32` fuses Q/K/V into one launch (2 fewer launches/layer).
+- `vecopt_iq4nl_gateup_f32` fuses gate+up+SwiGLU into one launch (2 fewer
+  launches/layer, no gate/up activation round trip).
+- All three body GEMVs and the head GEMV process 8 weights per lane per
+  iteration (uint2 + two float4s); 16-wide regressed from register pressure.
+- `attn_warp8` (8 warps/head) is dispatched for `pos > 32`; the 4-warp variant
+  remains faster at short context.
+
+**CUDA graphs were investigated and rejected.** `cuStreamBeginCapture` on the
+default stream returns error 900 (unsupported) on this stack, and a capture
+would require a non-default stream plus device-side `pos` for every RoPE,
+attention and KV-write kernel. More importantly, nvprof shows eager launches
+are GPU-bound (25.5 µs of real GEMV work per launch), so removing ~2 µs of CPU
+launch time cannot move the step time. The same measurement ruled out pageable
+H2D as a steady-state cost (the 4 KB embedding copy is 0.7 µs).
 
 Parity: `cxx/cuda/vecopt_bench.cu` checks the GEMV against f16 weights
 (max abs error 6.7e-4); `examples/iq4_probe.rs` checks the GEMV, expansion and
@@ -103,10 +121,12 @@ lane-per-36-byte-block layout was 5x slower than the planar layout used now.
 
 ### Practical conclusion
 The f16 streaming ceiling was 30–37 tok/s. With vecopt IQ4_NL plus the
-Q6K-derived planar head, the unconditional rate is ~64 tok/s, slightly ahead
-of llama.cpp CUDA's 63 tok/s on the same model, and ~91 tok/s with speculative
-windows on repetitive text. The remaining levers are CUDA graphs (launch
-overhead) and further format work; see `docs/ROADMAP.md`.
+Q6K-derived planar head, fused QKV/gate-up kernels and an 8-warp long-context
+attention path, the unconditional rate is ~78–81 tok/s — about 1.27x llama.cpp
+CUDA on the same model — and ~90 tok/s with speculative windows on repetitive
+text. The remaining levers are a lower-byte weight format that keeps the
+current kernel efficiency (4-bit attempts lost on Maxwell instruction cost)
+and further attention tuning at long context; see `docs/ROADMAP.md`.
 
 ## Speculative GPU decode (implemented)
 
