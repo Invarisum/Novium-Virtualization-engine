@@ -11,6 +11,7 @@ use novium_virt_gpu::{ComputeBackend, CudaBackend, DmaBuf};
 use std::collections::HashMap;
 
 use super::layer_tensor_names;
+use super::ngram::NgramTable;
 use crate::model::quant::{dequantize, f32_to_f16};
 use crate::model::{Model, ModelConfig};
 
@@ -282,6 +283,7 @@ impl<'a> GpuInferenceEngine<'a> {
             ("up", intermediate),
             ("hidden", intermediate),
             ("logits", vocab),
+            ("balllogits", 8 * vocab),
         ] {
             make(key, n, &mut scratch)?;
         }
@@ -636,6 +638,11 @@ impl<'a> GpuInferenceEngine<'a> {
         let te = std::time::Instant::now();
         let mut expand_ms = 0f64;
         let mut sgemm_ms = 0f64;
+        // For tiny windows (speculative verification, short prompts) the
+        // f16->f32 expansion dominates SGEMM. Read f16 weights once instead.
+        if m <= 8 && std::env::var("NVE_PREFILL_SMALLM").as_deref() != Ok("0") {
+            return self.backend.gemm_f16_smallm(input, weight, out, m, n, k);
+        }
         if self.prefill_cublas {
             let r = self
                 .backend
@@ -681,8 +688,31 @@ impl<'a> GpuInferenceEngine<'a> {
     }
 
     /// Batched prefill: process a chunk of prompt tokens through GEMMs, write
-    /// every K/V row to the device cache, and return the final token's logits.
+    /// Batched prefill; returns only the final token's logits (the common case).
     pub fn prefill(&mut self, tokens: &[u32], start_pos: usize) -> Result<Vec<f32>> {
+        let mut rows = self.prefill_impl(tokens, start_pos, false)?;
+        Ok(rows.pop().unwrap_or_default())
+    }
+
+    /// Batched prefill returning logits for **every** token in `tokens`.
+    ///
+    /// Used by speculative verification: one weight-streaming pass produces the
+    /// logits needed to check a whole window of drafted tokens. The transformer
+    /// body is identical to `prefill`; only the output-head loop differs.
+    pub fn prefill_logits_all(
+        &mut self,
+        tokens: &[u32],
+        start_pos: usize,
+    ) -> Result<Vec<Vec<f32>>> {
+        self.prefill_impl(tokens, start_pos, true)
+    }
+
+    fn prefill_impl(
+        &mut self,
+        tokens: &[u32],
+        start_pos: usize,
+        all_logits: bool,
+    ) -> Result<Vec<Vec<f32>>> {
         ensure!(!tokens.is_empty(), "empty prefill chunk");
         let m = tokens.len();
         let prof = std::env::var_os("NVE_PREFILL_TIMING").is_some();
@@ -968,34 +998,61 @@ impl<'a> GpuInferenceEngine<'a> {
         if prof {
             eprintln!("PREFILL_CAT gemm={t_gemm:.6} rope={t_rope:.6} attn={t_attn:.6} kv={t_kv:.6} norm={t_norm:.6} silu={t_silu:.6} resid={t_resid:.6} head={t_head:.6} copy={t_copy:.6} wall={:.6}", t_wall.elapsed().as_secs_f64());
         }
-        let __tt_kv = std::time::Instant::now();
-        self.backend.copy_d2d_offset(
-            self.buf(&cur)?,
-            (m - 1) * dim * 4,
-            self.buf("xn")?,
-            0,
-            dim * 4,
-        )?;
-        t_kv += __tt_kv.elapsed().as_secs_f64();
-        self.norm(self.w("final_norm")?, "xn", "xn", dim, eps)?;
-        let __tt_head = std::time::Instant::now();
-        self.backend.matvec_f16_f32(
-            self.w("output")?,
-            self.buf("xn")?,
-            self.buf("logits")?,
-            self.vocab,
-            dim,
-        )?;
-        t_head += __tt_head.elapsed().as_secs_f64();
-        let mut logits = vec![0u8; self.vocab * 4];
-        let __tt_copy = std::time::Instant::now();
-        self.backend.copy_d2h(self.buf("logits")?, &mut logits)?;
-        t_copy += __tt_copy.elapsed().as_secs_f64();
+        // Output head. `cur` holds the m x dim post-residual hidden states.
+        // For small windows compute all logits with one f16-weight GEMM so the
+        // 311 MB head is streamed once instead of once per drafted token.
+        if all_logits && m <= 8 && std::env::var("NVE_PREFILL_SMALLM").as_deref() != Ok("0") {
+            self.norm(self.w("final_norm")?, &cur, "bxn", m * dim, eps)?;
+            self.backend.gemm_f16_smallm(
+                self.buf("bxn")?,
+                self.w("output")?,
+                self.buf("balllogits")?,
+                m,
+                self.vocab,
+                dim,
+            )?;
+            let mut bytes = vec![0u8; m * self.vocab * 4];
+            self.backend.copy_d2h(self.buf("balllogits")?, &mut bytes)?;
+            self.backend.synchronize()?;
+            let flat: Vec<f32> = bytes
+                .chunks_exact(4)
+                .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                .collect();
+            return Ok(flat.chunks(self.vocab).map(|c| c.to_vec()).collect());
+        }
+        let positions: Vec<usize> = if all_logits {
+            (0..m).collect()
+        } else {
+            vec![m - 1]
+        };
+        let mut rows: Vec<Vec<f32>> = Vec::with_capacity(positions.len());
+        for j in positions {
+            let __tt_kv = std::time::Instant::now();
+            self.backend.copy_d2d_offset(self.buf(&cur)?, j * dim * 4, self.buf("xn")?, 0, dim * 4)?;
+            t_kv += __tt_kv.elapsed().as_secs_f64();
+            self.norm(self.w("final_norm")?, "xn", "xn", dim, eps)?;
+            let __tt_head = std::time::Instant::now();
+            self.backend.matvec_f16_f32(
+                self.w("output")?,
+                self.buf("xn")?,
+                self.buf("logits")?,
+                self.vocab,
+                dim,
+            )?;
+            t_head += __tt_head.elapsed().as_secs_f64();
+            let mut logits = vec![0u8; self.vocab * 4];
+            let __tt_copy = std::time::Instant::now();
+            self.backend.copy_d2h(self.buf("logits")?, &mut logits)?;
+            t_copy += __tt_copy.elapsed().as_secs_f64();
+            rows.push(
+                logits
+                    .chunks_exact(4)
+                    .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                    .collect(),
+            );
+        }
         self.backend.synchronize()?;
-        Ok(logits
-            .chunks_exact(4)
-            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-            .collect())
+        Ok(rows)
     }
 
     /// Greedy generation from a prompt, returning generated token ids.
@@ -1046,6 +1103,183 @@ impl<'a> GpuInferenceEngine<'a> {
                 "GPU prefill: {} tok in {:.3}s = {:.1} tok/s | decode: {} tok in {:.3}s = {:.1} tok/s",
                 prompt.len(), prefill, prompt.len() as f64 / prefill,
                 out.len(), decode, out.len() as f64 / decode
+            );
+        }
+        Ok(out)
+    }
+
+    /// Speculative greedy decoding: verify a window of n-gram drafts in ONE
+    /// batched prefill pass, so several tokens share a single weight read.
+    ///
+    /// The emitted sequence is identical to `generate_greedy`: a draft is
+    /// accepted only when it equals the argmax of the target's logits at that
+    /// position; the first mismatch is replaced by the target's own argmax.
+    /// The last committed token's logits are never discarded — when a window
+    /// ends, that token is replayed as row 0 of the next window, so rejection
+    /// costs no extra decode step.
+    pub fn generate_speculative(
+        &mut self,
+        prompt: &[u32],
+        max_new: usize,
+        gamma: usize,
+    ) -> Result<Vec<u32>> {
+        ensure!(!prompt.is_empty(), "empty prompt");
+        ensure!(max_new > 0, "max_new must be positive");
+        let argmax = |logits: &[f32]| -> u32 {
+            logits
+                .iter()
+                .enumerate()
+                .max_by(|a, b| a.1.total_cmp(b.1))
+                .map(|(i, _)| i as u32)
+                .unwrap_or(0)
+        };
+        // Suffix n-gram backoff: try longer contexts first, fall back to
+        // shorter ones so drafting still fires early in a short prompt.
+        let mut ngrams: Vec<NgramTable> = (1..=4).map(|o| NgramTable::build(prompt, o)).collect();
+        let mut prefix = prompt.to_vec();
+        let mut out: Vec<u32> = Vec::with_capacity(max_new);
+        // `None` means the last committed token's logits are not computed yet;
+        // that token is replayed as the first row of the next prefill window.
+        let mut logits: Option<Vec<f32>> = Some(self.prefill(prompt, 0)?);
+        let mut pos = prompt.len();
+        let g = gamma.max(1);
+        // Acceptance-EMA gate (as in the CPU speculative engine): when the
+        // n-gram is unreliable, plain decode is cheaper than a verification
+        // window. Probe periodically so a drafter can recover.
+        let mut ema = 0.0f32;
+        let mut since_probe = 64usize;
+        let mut proposed = 0usize;
+        let mut accepted = 0usize;
+        let mut rounds = 0usize;
+        let t0 = std::time::Instant::now();
+
+        while out.len() < max_new {
+            let probing = ema < 0.2 && since_probe >= 64;
+            let use_spec = ema >= 0.2 || probing;
+            let want = if probing {
+                g.max(4).min(max_new - out.len())
+            } else {
+                let a = (1.0 + ema * (g.saturating_sub(1)) as f32).round() as usize;
+                a.clamp(1, g).min(max_new - out.len())
+            };
+            let mut drafts = Vec::new();
+            if use_spec {
+                // Chain one-step n-gram continuations into a run of up to
+                // `want` tokens: a suffix table stores what followed a suffix,
+                // so extending the suffix after each step drafts a whole run.
+                let mut dprefix = prefix.clone();
+                for _ in 0..want {
+                    let mut next = None;
+                    for table in ngrams.iter().rev() {
+                        if let Some(&t) = table.propose(&dprefix, 1).first() {
+                            next = Some(t);
+                            break;
+                        }
+                    }
+                    match next {
+                        Some(t) => {
+                            drafts.push(t);
+                            dprefix.push(t);
+                        }
+                        None => break,
+                    }
+                }
+            }
+            let has_pending = logits.is_none();
+            let start = if has_pending { pos - 1 } else { pos };
+
+            if drafts.is_empty() {
+                // No window to verify. If a token is pending, run a single
+                // decode step to obtain its logits; otherwise reuse the ones
+                // we already have. Either way the emitted token becomes the
+                // pending token for the next round.
+                let l = if has_pending {
+                    self.forward(prefix[prefix.len() - 1], start)?
+                } else {
+                    logits.take().unwrap()
+                };
+                let tok = argmax(&l);
+                for t in &mut ngrams {
+                    t.observe(&prefix, tok);
+                }
+                prefix.push(tok);
+                out.push(tok);
+                pos += 1;
+                logits = None;
+                if use_spec {
+                    ema = 0.0; // a probe with no usable drafts counts as a miss
+                    since_probe = 0;
+                } else {
+                    since_probe += 1;
+                }
+                continue;
+            }
+
+            rounds += 1;
+            proposed += drafts.len();
+            // Window = [pending token if any] + drafted tokens.
+            let mut window = Vec::with_capacity(drafts.len() + 1);
+            if has_pending {
+                window.push(prefix[prefix.len() - 1]);
+            }
+            window.extend_from_slice(&drafts);
+            let rows = self.prefill_logits_all(&window, start)?;
+
+            let base = if has_pending { 1 } else { 0 };
+            let mut check = if has_pending {
+                rows[0].clone()
+            } else {
+                logits.take().unwrap()
+            };
+            let mut n = 0usize;
+            for (i, &d) in drafts.iter().enumerate() {
+                if argmax(&check) == d {
+                    n += 1;
+                    check = rows[base + i].clone();
+                } else {
+                    break;
+                }
+            }
+            accepted += n;
+            let rate = n as f32 / drafts.len() as f32;
+            ema = 0.8 * ema + 0.2 * rate;
+            if rate >= 0.8 {
+                ema = ema.max(0.8); // a reliable drafter stays enabled
+            }
+            if probing {
+                since_probe = 0;
+            }
+            for &d in &drafts[..n] {
+                for t in &mut ngrams {
+                    t.observe(&prefix, d);
+                }
+                prefix.push(d);
+                out.push(d);
+                pos += 1;
+                if out.len() >= max_new {
+                    break;
+                }
+            }
+            if out.len() >= max_new {
+                break;
+            }
+            // First mismatch (or the bonus token after all drafts matched).
+            let tok = argmax(&check);
+            for t in &mut ngrams {
+                t.observe(&prefix, tok);
+            }
+            prefix.push(tok);
+            out.push(tok);
+            pos += 1;
+            logits = None;
+        }
+        let elapsed = t0.elapsed().as_secs_f64();
+        if std::env::var_os("NVE_GPU_SPEC_STATS").is_some() {
+            let rate = if proposed == 0 { 0.0 } else { accepted as f64 / proposed as f64 };
+            eprintln!(
+                "GPU_SPEC_STATS rounds={rounds} proposed={proposed} accepted={accepted} rate={rate:.3} tokens/round={:.2} decode={:.1} tok/s",
+                out.len() as f64 / rounds.max(1) as f64,
+                out.len() as f64 / elapsed.max(1e-9),
             );
         }
         Ok(out)

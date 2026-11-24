@@ -67,6 +67,47 @@ card. Materially better decode needs fewer bytes per token (a low-bit kernel
 that actually beats f16 here) or more tokens verified per weight read
 (speculative/MTP); see `docs/ROADMAP.md`.
 
+## Speculative GPU decode (implemented)
+
+Enabled with `--gpu-spec` (or `NVE_GPU_SPEC=1`); `NVE_GPU_SPEC_GAMMA` sets the
+draft window (default 4). A suffix n-gram table (suffixes of length 1–4, chained
+into a run) proposes tokens; the target verifies the whole window in **one**
+batched prefill pass, so 1 weight read produces up to γ+1 tokens. Verification
+is exact greedy: a draft is accepted only if it equals the target's argmax, and
+the first mismatch is replaced by the target's own argmax. The last committed
+token is replayed as row 0 of the next window, so rejection costs no extra
+decode step.
+
+Two kernels were required to make this win on Maxwell:
+- `cxx/cuda/gemm_smallm.cu`: one warp per output column, all M dot products in
+  registers, so f16 weights are read **once** for the whole window. The cuBLAS
+  path expands f16→f32 on every call and is ~33× slower at M≈3.
+- The 311 MB output head uses the same GEMM (M rows, 151936 columns) instead of
+  M separate 311 MB matvecs.
+
+An acceptance-EMA gate (`ema < 0.2` → plain decode, probe every 64 steps)
+prevents regressions: natural text has no sustained n-gram match and falls
+back after a single probe.
+
+| Prompt class | greedy | `--gpu-spec` | speed-up |
+|---|---:|---:|---:|
+| repetitive (24-token repeated phrase) | 36.4 t/s | **60.1 t/s** | **1.65×** |
+| natural prose / code | 36.9 t/s | 36.9 t/s | 1.0× (no regression) |
+
+Reproduce:
+
+```bash
+./target/release/nve generate --model Qwen3-0.6B-IQ4_NL.gguf \
+  --prompt "<repetitive prompt>" --max-tokens 64 --temperature 0 \
+  --gpu-inference --gpu-spec
+NVE_GPU_SPEC_STATS=1 ...   # rounds/proposed/accepted/rate/tokens-per-round
+```
+
+Token-for-token identity against `--gpu-inference` without `--gpu-spec` was
+verified on five prompts (natural prose, code, repetitive). `cargo test
+--workspace` passes. `NVE_PREFILL_SMALLM=0` restores the cuBLAS path for
+windows with M≤8.
+
 ## Prefill: compute-bound, solved for this target
 
 - Seven projections per layer use GPU f16→f32 expansion into one reusable

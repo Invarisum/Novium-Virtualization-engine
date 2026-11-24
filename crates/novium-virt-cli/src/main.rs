@@ -152,7 +152,7 @@ fn load_engine(
 }
 
 /// Run the full transformer on an NVIDIA GPU (no CPU fallback).
-fn run_gpu_inference(path: &str, prompt: &str, max_tokens: usize) -> Result<()> {
+fn run_gpu_inference(path: &str, prompt: &str, max_tokens: usize, spec: bool) -> Result<()> {
     let model = Model::load(path)?;
     let tokenizer = match TokenizerSpec::from_metadata(model.metadata()) {
         Ok(spec) => Tokenizer::from_spec(&spec)?,
@@ -167,7 +167,15 @@ fn run_gpu_inference(path: &str, prompt: &str, max_tokens: usize) -> Result<()> 
     };
     let mut gpu = GpuInferenceEngine::new(&model)?;
     let tokens = tokenizer.encode(prompt);
-    let out = gpu.generate_greedy(&tokens, max_tokens)?;
+    let out = if spec {
+        let gamma: usize = std::env::var("NVE_GPU_SPEC_GAMMA")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(4);
+        gpu.generate_speculative(&tokens, max_tokens, gamma)?
+    } else {
+        gpu.generate_greedy(&tokens, max_tokens)?
+    };
     println!("{}", tokenizer.decode(&out));
     Ok(())
 }
@@ -668,7 +676,9 @@ async fn main() -> Result<()> {
             let prompt = arg(&args, "--prompt", "Hello");
             let max_tokens: usize = arg(&args, "--max-tokens", "64").parse()?;
             if args.iter().any(|a| a == "--gpu-inference") {
-                return run_gpu_inference(&model_path, &prompt, max_tokens);
+                let spec = args.iter().any(|a| a == "--gpu-spec")
+                    || std::env::var_os("NVE_GPU_SPEC").is_some();
+                return run_gpu_inference(&model_path, &prompt, max_tokens, spec);
             }
             let temperature: f32 = arg(&args, "--temperature", "0.8").parse()?;
             let edge = if args.iter().any(|a| a == "--edge") {
