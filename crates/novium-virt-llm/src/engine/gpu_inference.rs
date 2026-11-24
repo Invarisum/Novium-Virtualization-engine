@@ -12,13 +12,42 @@ use std::collections::HashMap;
 
 use super::layer_tensor_names;
 use super::ngram::NgramTable;
+use crate::model::gguf::GgufTensorType;
 use crate::model::quant::{dequantize, f32_to_f16};
 use crate::model::{Model, ModelConfig};
 
 /// Bound the device KV cache so a 2 GB Maxwell card has room for weights.
 const KV_TOKENS: usize = 1024;
 
-fn f16_to_f32(h: u16) -> f32 {
+const IQ4NL_CODEBOOK: [i8; 16] = [
+    -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113,
+];
+
+/// Repack one GGUF IQ4_NL tensor into vecopt's planar layout: an fp16 scale
+/// plane followed by a flat int8 codebook-value plane (one byte per weight).
+/// Done once at load; keeps the hot GEMV loop free of nibble unpack and any
+/// codebook memory access. Low nibble maps to values 0..15, high to 16..31.
+pub fn repack_iq4nl_planar(raw: &[u8], num_elements: usize) -> Result<Vec<u8>> {
+    ensure!(num_elements % 32 == 0, "IQ4_NL tensor not a multiple of 32");
+    let blocks = num_elements / 32;
+    ensure!(raw.len() >= blocks * 18, "short IQ4_NL tensor");
+    let code_off = (blocks * 2 + 3) & !3;
+    let mut out = vec![0u8; code_off + num_elements];
+    for b in 0..blocks {
+        out[b * 2..b * 2 + 2].copy_from_slice(&raw[b * 18..b * 18 + 2]);
+        let base = code_off + b * 32;
+        for j in 0..16 {
+            let q = raw[b * 18 + 2 + j];
+            // GGUF layout: byte j holds values j (low nibble) and j+16
+            // (high nibble) — NOT consecutive values 2j and 2j+1.
+            out[base + j] = IQ4NL_CODEBOOK[(q & 0x0f) as usize] as u8;
+            out[base + 16 + j] = IQ4NL_CODEBOOK[(q >> 4) as usize] as u8;
+        }
+    }
+    Ok(out)
+}
+
+pub fn f16_to_f32(h: u16) -> f32 {
     let sign = ((h >> 15) & 1) as u32;
     let exp = ((h >> 10) & 0x1f) as u32;
     let frac = (h & 0x3ff) as u32;
@@ -89,6 +118,8 @@ pub struct GpuInferenceEngine<'a> {
     cfg: ModelConfig,
     backend: CudaBackend,
     weights: HashMap<String, DmaBuf>,
+    /// vecopt planar IQ4_NL weights for decode (f16 copies stay for prefill).
+    weights_iq4: HashMap<String, DmaBuf>,
     embed_f16: Vec<u8>,
     kv: Vec<(DmaBuf, DmaBuf)>,
     table: DmaBuf,
@@ -140,8 +171,13 @@ impl<'a> GpuInferenceEngine<'a> {
         );
 
         let mut weights = HashMap::new();
+        let mut weights_iq4 = HashMap::new();
         let mut upload =
-            |key: String, name: &str, weights: &mut HashMap<String, DmaBuf>| -> Result<()> {
+            |key: String,
+             name: &str,
+             weights: &mut HashMap<String, DmaBuf>,
+             iq4: &mut HashMap<String, DmaBuf>|
+             -> Result<()> {
                 // Dequantize one tensor at a time and drop the f32 vector
                 // immediately: caching every f32 tensor would need ~2.4 GB of
                 // host RAM for a 0.6B model and OOM on modest Linux boxes.
@@ -152,12 +188,21 @@ impl<'a> GpuInferenceEngine<'a> {
                 let raw = model
                     .tensor_owned(name)
                     .ok_or_else(|| anyhow!("missing GGUF tensor bytes {}", name))?;
-                let f32 = dequantize(info.tensor_type, &raw, info.num_elements() as usize)?;
-                let bytes = f16_bytes(&f32);
-                drop(f32);
-                let buf = backend.alloc(bytes.len())?;
-                backend.copy_h2d(&bytes, &buf)?;
-                weights.insert(key, buf);
+                if info.tensor_type == GgufTensorType::IQ4Nl {
+                    // Single weight set for both phases: decode GEMV reads the
+                    // planar codes directly, prefill expands them to f32.
+                    let repacked = repack_iq4nl_planar(&raw, info.num_elements() as usize)?;
+                    let ib = backend.alloc(repacked.len())?;
+                    backend.copy_h2d(&repacked, &ib)?;
+                    iq4.insert(key, ib);
+                } else {
+                    let f32 = dequantize(info.tensor_type, &raw, info.num_elements() as usize)?;
+                    let bytes = f16_bytes(&f32);
+                    drop(f32);
+                    let buf = backend.alloc(bytes.len())?;
+                    backend.copy_h2d(&bytes, &buf)?;
+                    weights.insert(key, buf);
+                }
                 Ok(())
             };
 
@@ -200,7 +245,12 @@ impl<'a> GpuInferenceEngine<'a> {
                 if suffix.contains("norm") {
                     upload_f32(format!("L{}.{}", layer, suffix), &name, &mut weights)?;
                 } else {
-                    upload(format!("L{}.{}", layer, suffix), &name, &mut weights)?;
+                    upload(
+                        format!("L{}.{}", layer, suffix),
+                        &name,
+                        &mut weights,
+                        &mut weights_iq4,
+                    )?;
                 }
             }
             // Qwen per-head norms use the literal postfix `.weight` (the same
@@ -224,7 +274,7 @@ impl<'a> GpuInferenceEngine<'a> {
                 model.tensor_name(0, "embed")
             }
         };
-        upload("output".into(), &output_name, &mut weights)?;
+        upload("output".into(), &output_name, &mut weights, &mut weights_iq4)?;
 
         let embed_name = model.tensor_name(0, "embed");
         let embed_info = model
@@ -303,6 +353,7 @@ impl<'a> GpuInferenceEngine<'a> {
             cfg,
             backend,
             weights,
+            weights_iq4,
             embed_f16,
             kv,
             table,
@@ -348,6 +399,23 @@ impl<'a> GpuInferenceEngine<'a> {
             rows,
             k,
         )
+    }
+
+    /// Decode matvec: prefer the original vecopt IQ4_NL kernel (fewer bytes),
+    /// fall back to f16 for tensors that were not stored as IQ4_NL.
+    fn matvec_iq4(
+        &self,
+        weight: &str,
+        input: &str,
+        output: &str,
+        rows: usize,
+        k: usize,
+    ) -> Result<()> {
+        if let Some(w) = self.weights_iq4.get(weight) {
+            self.backend.matvec_iq4nl_f32(w, self.buf(input)?, self.buf(output)?, rows, k)
+        } else {
+            self.matvec(weight, input, output, rows, k)
+        }
     }
 
     fn norm(&self, weight: &DmaBuf, input: &str, output: &str, len: usize, eps: f32) -> Result<()> {
@@ -412,9 +480,9 @@ impl<'a> GpuInferenceEngine<'a> {
 
             tk = std::time::Instant::now();
             self.norm(self.w(&p("attn_norm.weight"))?, &cur, "xn", self.dim, eps)?;
-            self.matvec(&p("attn_q.weight"), "xn", "q", self.q_dim, self.dim)?;
-            self.matvec(&p("attn_k.weight"), "xn", "k", self.kv_dim, self.dim)?;
-            self.matvec(&p("attn_v.weight"), "xn", "v", self.kv_dim, self.dim)?;
+            self.matvec_iq4(&p("attn_q.weight"), "xn", "q", self.q_dim, self.dim)?;
+            self.matvec_iq4(&p("attn_k.weight"), "xn", "k", self.kv_dim, self.dim)?;
+            self.matvec_iq4(&p("attn_v.weight"), "xn", "v", self.kv_dim, self.dim)?;
             t_proj += tk.elapsed().as_secs_f64();
             tk = std::time::Instant::now();
 
@@ -499,7 +567,7 @@ impl<'a> GpuInferenceEngine<'a> {
             if layer == 0 && std::env::var_os("NVE_CAPTURE").is_some() {
                 self.capture(&format!("seq/p{pos}/L0/attn"), "attn")?;
             }
-            self.matvec(
+            self.matvec_iq4(
                 &p("attn_output.weight"),
                 "attn",
                 "proj",
@@ -527,14 +595,14 @@ impl<'a> GpuInferenceEngine<'a> {
             if gate_timing {
                 self.backend.event_record(ga)?;
             }
-            self.matvec(
+            self.matvec_iq4(
                 &p("ffn_gate.weight"),
                 "xn",
                 "gate",
                 self.intermediate,
                 self.dim,
             )?;
-            self.matvec(&p("ffn_up.weight"), "xn", "up", self.intermediate, self.dim)?;
+            self.matvec_iq4(&p("ffn_up.weight"), "xn", "up", self.intermediate, self.dim)?;
             if gate_timing {
                 self.backend.event_record(gb)?;
                 self.backend.synchronize()?;
@@ -555,7 +623,7 @@ impl<'a> GpuInferenceEngine<'a> {
             if layer == 0 && std::env::var_os("NVE_CAPTURE").is_some() {
                 self.capture(&format!("seq/p{pos}/L0/hidden"), "hidden")?;
             }
-            self.matvec(
+            self.matvec_iq4(
                 &p("ffn_down.weight"),
                 "hidden",
                 "proj",
@@ -573,13 +641,7 @@ impl<'a> GpuInferenceEngine<'a> {
 
         tk = std::time::Instant::now();
         self.norm(self.w("final_norm")?, &cur, "xn", self.dim, eps)?;
-        self.backend.matvec_f16_f32(
-            self.w("output")?,
-            self.buf("xn")?,
-            self.buf("logits")?,
-            self.vocab,
-            self.dim,
-        )?;
+        self.matvec_iq4("output", "xn", "logits", self.vocab, self.dim)?;
         t_proj += tk.elapsed().as_secs_f64();
         tk = std::time::Instant::now();
         let mut logits = vec![0u8; self.vocab * 4];
@@ -628,7 +690,7 @@ impl<'a> GpuInferenceEngine<'a> {
     fn prefill_gemm(
         &self,
         input: &DmaBuf,
-        weight: &DmaBuf,
+        weight_name: &str,
         out: &DmaBuf,
         m: usize,
         n: usize,
@@ -638,15 +700,28 @@ impl<'a> GpuInferenceEngine<'a> {
         let te = std::time::Instant::now();
         let mut expand_ms = 0f64;
         let mut sgemm_ms = 0f64;
+        let iq4 = self.weights_iq4.get(weight_name);
         // For tiny windows (speculative verification, short prompts) the
-        // f16->f32 expansion dominates SGEMM. Read f16 weights once instead.
+        // f16->f32 expansion dominates SGEMM. Read the weights once instead.
         if m <= 8 && std::env::var("NVE_PREFILL_SMALLM").as_deref() != Ok("0") {
-            return self.backend.gemm_f16_smallm(input, weight, out, m, n, k);
+            return if let Some(iw) = iq4 {
+                self.backend.gemm_iq4_smallm(iw, input, out, m, n, k)
+            } else {
+                self.backend
+                    .gemm_f16_smallm(input, self.w(weight_name)?, out, m, n, k)
+            };
         }
         if self.prefill_cublas {
-            let r = self
-                .backend
-                .expand_f16_f32(weight, &self.gemm_scratch, n * k)
+            let elements = n * k;
+            let expanded = if let Some(iw) = iq4 {
+                let code_off = ((elements / 32 * 2) + 3) & !3;
+                self.backend
+                    .expand_iq4_f32(iw, &self.gemm_scratch, elements, code_off)
+            } else {
+                self.backend
+                    .expand_f16_f32(self.w(weight_name)?, &self.gemm_scratch, elements)
+            };
+            let r = expanded
                 .and_then(|_| {
                     if dbg {
                         expand_ms += te.elapsed().as_secs_f64();
@@ -670,7 +745,18 @@ impl<'a> GpuInferenceEngine<'a> {
                 eprintln!("PREFILL_GEMM_FALLBACK {:?}", r.err());
             }
         }
-        self.backend.gemm_f16_f32(input, weight, out, m, n, k)
+        if let Some(iw) = iq4 {
+            let elements = n * k;
+            let code_off = ((elements / 32 * 2) + 3) & !3;
+            self.backend
+                .expand_iq4_f32(iw, &self.gemm_scratch, elements, code_off)?;
+            // The custom f32 GEMM reads the expanded scratch.
+            return self
+                .backend
+                .gemm_sgemm(input, &self.gemm_scratch, out, m, n, k);
+        }
+        self.backend
+            .gemm_f16_f32(input, self.w(weight_name)?, out, m, n, k)
     }
 
     /// Byte offset of a token row in a token-major device buffer.
@@ -782,7 +868,7 @@ impl<'a> GpuInferenceEngine<'a> {
             let __tt_gemm = std::time::Instant::now();
             self.prefill_gemm(
                 self.buf("bxn")?,
-                self.w(&p("attn_q.weight"))?,
+                &p("attn_q.weight"),
                 self.buf("bq")?,
                 m,
                 q_dim,
@@ -792,7 +878,7 @@ impl<'a> GpuInferenceEngine<'a> {
             let __tt_gemm = std::time::Instant::now();
             self.prefill_gemm(
                 self.buf("bxn")?,
-                self.w(&p("attn_k.weight"))?,
+                &p("attn_k.weight"),
                 self.buf("bk")?,
                 m,
                 kv_dim,
@@ -802,7 +888,7 @@ impl<'a> GpuInferenceEngine<'a> {
             let __tt_gemm = std::time::Instant::now();
             self.prefill_gemm(
                 self.buf("bxn")?,
-                self.w(&p("attn_v.weight"))?,
+                &p("attn_v.weight"),
                 self.buf("bv")?,
                 m,
                 kv_dim,
@@ -933,7 +1019,7 @@ impl<'a> GpuInferenceEngine<'a> {
             let __tt_gemm = std::time::Instant::now();
             self.prefill_gemm(
                 self.buf("battn")?,
-                self.w(&p("attn_output.weight"))?,
+                &p("attn_output.weight"),
                 self.buf("bproj")?,
                 m,
                 dim,
@@ -950,7 +1036,7 @@ impl<'a> GpuInferenceEngine<'a> {
             let __tt_gemm = std::time::Instant::now();
             self.prefill_gemm(
                 self.buf("bxn")?,
-                self.w(&p("ffn_gate.weight"))?,
+                &p("ffn_gate.weight"),
                 self.buf("bgate")?,
                 m,
                 intermediate,
@@ -960,7 +1046,7 @@ impl<'a> GpuInferenceEngine<'a> {
             let __tt_gemm = std::time::Instant::now();
             self.prefill_gemm(
                 self.buf("bxn")?,
-                self.w(&p("ffn_up.weight"))?,
+                &p("ffn_up.weight"),
                 self.buf("bup")?,
                 m,
                 intermediate,
@@ -984,7 +1070,7 @@ impl<'a> GpuInferenceEngine<'a> {
             let __tt_gemm = std::time::Instant::now();
             self.prefill_gemm(
                 self.buf("bhidden")?,
-                self.w(&p("ffn_down.weight"))?,
+                &p("ffn_down.weight"),
                 self.buf("bproj")?,
                 m,
                 dim,
@@ -1003,14 +1089,25 @@ impl<'a> GpuInferenceEngine<'a> {
         // 311 MB head is streamed once instead of once per drafted token.
         if all_logits && m <= 8 && std::env::var("NVE_PREFILL_SMALLM").as_deref() != Ok("0") {
             self.norm(self.w("final_norm")?, &cur, "bxn", m * dim, eps)?;
-            self.backend.gemm_f16_smallm(
-                self.buf("bxn")?,
-                self.w("output")?,
-                self.buf("balllogits")?,
-                m,
-                self.vocab,
-                dim,
-            )?;
+            if let Some(iw) = self.weights_iq4.get("output") {
+                self.backend.gemm_iq4_smallm(
+                    iw,
+                    self.buf("bxn")?,
+                    self.buf("balllogits")?,
+                    m,
+                    self.vocab,
+                    dim,
+                )?;
+            } else {
+                self.backend.gemm_f16_smallm(
+                    self.buf("bxn")?,
+                    self.w("output")?,
+                    self.buf("balllogits")?,
+                    m,
+                    self.vocab,
+                    dim,
+                )?;
+            }
             let mut bytes = vec![0u8; m * self.vocab * 4];
             self.backend.copy_d2h(self.buf("balllogits")?, &mut bytes)?;
             self.backend.synchronize()?;
@@ -1032,13 +1129,7 @@ impl<'a> GpuInferenceEngine<'a> {
             t_kv += __tt_kv.elapsed().as_secs_f64();
             self.norm(self.w("final_norm")?, "xn", "xn", dim, eps)?;
             let __tt_head = std::time::Instant::now();
-            self.backend.matvec_f16_f32(
-                self.w("output")?,
-                self.buf("xn")?,
-                self.buf("logits")?,
-                self.vocab,
-                dim,
-            )?;
+            self.matvec_iq4("output", "xn", "logits", self.vocab, dim)?;
             t_head += __tt_head.elapsed().as_secs_f64();
             let mut logits = vec![0u8; self.vocab * 4];
             let __tt_copy = std::time::Instant::now();
@@ -1305,6 +1396,29 @@ mod tests {
         // The old bug produced these element-count offsets; they must differ.
         assert_ne!(GpuInferenceEngine::view_byte_offset(1, 2048), 2048);
         assert_ne!(GpuInferenceEngine::view_byte_offset(1, 1024), 1024);
+    }
+
+    #[test]
+    fn iq4_repack_matches_dequantizer() {
+        let mut raw = vec![0u8; 18];
+        raw[0] = 0x00;
+        raw[1] = 0x3c; // fp16 1.0
+        for j in 0..16u8 {
+            raw[2 + j as usize] = (j << 4) | j; // nibble j low, j high
+        }
+        let rep = repack_iq4nl_planar(&raw, 32).unwrap();
+        let dq = dequantize(GgufTensorType::IQ4Nl, &raw, 32).unwrap();
+        let code_off = ((32 / 32 * 2) + 3) & !3;
+        for i in 0..32 {
+            let d = f16_to_f32(u16::from_le_bytes([rep[(i / 32) * 2], rep[(i / 32) * 2 + 1]]));
+            let c = rep[code_off + i] as i8 as f32;
+            assert!(
+                (d * c - dq[i]).abs() < 1e-3,
+                "elem {i}: repack {} vs dequant {}",
+                d * c,
+                dq[i]
+            );
+        }
     }
 
     #[test]

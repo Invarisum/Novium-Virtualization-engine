@@ -18,7 +18,38 @@ Use medians from repeated runs and keep the power/clock state in the report.
 
 ## Decode: bandwidth-bound ceiling
 
-### Byte budget per token
+### vecopt: original low-bit decode kernel (current path)
+
+`cxx/cuda/vecopt.cu` is an **original** IQ4_NL GEMV written from the
+requirements in `REVERSE_ENGINEERING.md` Part 10 — no kernel source from any
+other engine is used. GGUF IQ4_NL weights are repacked once at load into a
+planar layout (fp16 scale plane + int8 codebook-value plane, 1.0625 B/weight);
+the nonlinear codebook is applied at repack time, so the hot loop has no nibble
+unpack, no codebook lookup and no `__constant__` traffic. One warp per output
+row, coalesced 4-byte code / float4 activation loads, f32 accumulation, block
+scale applied after the dot, warp reduction via `__shfl_down_sync`. No dp4a
+(unavailable on sm_50).
+
+The same planar weights serve prefill: `expand_iq4_f32` feeds cuBLAS SGEMM, and
+`gemm_iq4_smallm` covers speculative verification windows. This keeps a single
+weight set in VRAM and cuts per-token weight bytes from 1.192 GB to ~0.78 GB.
+
+| Prompt class | f16 decode | vecopt decode | speed-up |
+|---|---:|---:|---:|
+| natural prose | 36.7 t/s | **55.1 t/s** | **1.50x** |
+| repetitive | 36.4 t/s | **55.0 t/s** | **1.51x** |
+| llama.cpp CUDA reference | — | 63.3 ± 2.4 t/s | 0.87x |
+
+Measured decode sweep with vecopt (`NVE_PROFILE=1`): ctx 1/32/64/105/128 =
+56.2 / 56.1 / 55.1 / 53.9 / 53.2 tok/s. The gain is unconditional (no drafter
+acceptance required); `--gpu-spec` now adds only ~4% on repetitive text.
+
+Parity: `cxx/cuda/vecopt_bench.cu` checks the GEMV against f16 weights
+(max abs error 6.7e-4); `examples/iq4_probe.rs` checks the GEMV, expansion and
+small-M GEMM on synthetic and **real model tensors** (repack max error 0 vs
+`dequantize`); `cargo test --workspace` passes.
+
+### Byte budget per token (f16 baseline, superseded)
 - Weights resident as f16: 880.8 MB across 28 layers + 311.2 MB output head =
   **1.192 GB read per token**.
 - Measured effective weight rate over a full step: ~42.6 GB/s (28.0 ms/token
@@ -50,22 +81,26 @@ attention+KV ~2 ms (four-warp shared-memory kernel), host/transfers ~0.2 ms.
 
 NVE decode is ~0.5x of llama.cpp CUDA but ~4x faster than llama.cpp CPU.
 
-### Why low-bit has not helped yet
+### Why earlier low-bit attempts lost (and what changed)
 | GEMV format (gate/up shape 1024→3072) | latency | effective BW |
 |---|---:|---:|
-| f16 (current decode) | 0.133 ms | 47.3 GB/s |
-| repacked IQ4_NL + codebook | 0.312 ms | 6.3 GB/s |
-| expanded INT8 codebook + f16 scale | 0.382 ms | 9.3 GB/s |
+| f16 | 0.0335 ms | 59.5 GB/s |
+| vecopt planar IQ4_NL (current) | 0.0253 ms | 42 GB/s (1.06 MB read) |
+| old repacked IQ4_NL + `__constant__` codebook | 0.312 ms | 6.3 GB/s |
+| old expanded INT8 codebook + f16 scale | 0.382 ms | 9.3 GB/s |
 
-Maxwell has no DP4A/integer dot product, so nibble unpack and codebook lookup
-cost more than the saved bytes. A compressed KV cache would help long contexts
-but attention is only ~2 ms at ctx 128, so it is not the current limiter.
+The old kernels lost because they kept the codebook in divergent `__constant__`
+/global memory and unpacked nibbles in the hot loop — the exact trap documented
+in Part 10B.1. vecopt removes both from the hot loop; despite a lower absolute
+GB/s it reads ~1.9x fewer bytes, so it wins on time. Coalescing matters: a
+lane-per-36-byte-block layout was 5x slower than the planar layout used now.
 
 ### Practical conclusion
-On the current f16 streaming path, 30–37 tok/s is the hardware ceiling on this
-card. Materially better decode needs fewer bytes per token (a low-bit kernel
-that actually beats f16 here) or more tokens verified per weight read
-(speculative/MTP); see `docs/ROADMAP.md`.
+The f16 streaming ceiling was 30–37 tok/s. With the original vecopt IQ4 path
+the unconditional rate is ~55 tok/s, close to llama.cpp CUDA's 63 tok/s on the
+same model. Further gains need compressing the tied Q6K output head (still
+311 MB f16, ~40% of remaining bytes) or more tokens per weight read; see
+`docs/ROADMAP.md`.
 
 ## Speculative GPU decode (implemented)
 
