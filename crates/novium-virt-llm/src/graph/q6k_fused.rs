@@ -175,7 +175,11 @@ unsafe fn q6k_madd_matvec(
 
 /// Fused Q6_K matvec with row sharding across 6 CPU workers.
 pub fn q6k_fused_matvec(x: &[f32], packed: &[u8], in_dim: usize, out_dim: usize) -> Vec<f32> {
-    let threads = 6usize.min(out_dim.max(1));
+    let threads = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+        .min(6)
+        .min(out_dim.max(1));
     if threads <= 1 {
         return q6k_chunk(x, packed, in_dim, 0, out_dim);
     }
