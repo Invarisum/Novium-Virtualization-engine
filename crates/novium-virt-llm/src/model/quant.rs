@@ -91,7 +91,7 @@ fn grid4(t: &[u32], idx: usize, j: usize) -> f32 {
 
 #[inline]
 fn iq_sign(signs: u8, j: usize) -> f32 {
-    if signs & KMASK_IQ2XS[j] != 0 {
+    if signs & MASK_2_SMALL[j] != 0 {
         -1.0
     } else {
         1.0
@@ -99,7 +99,7 @@ fn iq_sign(signs: u8, j: usize) -> f32 {
 }
 
 // e2m1 values, doubled (shared by MXFP4 and NVFP4).
-pub(crate) const KVALUES_FP4: [i8; 16] = [0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12];
+pub(crate) const CODEBOOK_FLOAT4: [i8; 16] = [0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12];
 
 // E8M0 scale halved to match the doubled kvalues_fp4 convention: 2^(x-128).
 #[inline]
@@ -212,7 +212,7 @@ fn dequant_q8_0(b: &[u8], d: &mut [f32], off: usize) {
 // super-block (K) quantizations
 // ---------------------------------------------------------------------------
 
-fn get_scale_min_k4(j: usize, q: &[u8]) -> (u8, u8) {
+fn unpack_super_scale_min(j: usize, q: &[u8]) -> (u8, u8) {
     if j < 4 {
         (q[j] & 63, q[j + 4] & 63)
     } else {
@@ -311,8 +311,8 @@ fn dequant_q4_k(b: &[u8], d: &mut [f32]) {
     let mut di = 0usize;
     let mut is = 0usize;
     for _j in 0..4 {
-        let (s1, m1) = get_scale_min_k4(is, scales);
-        let (s2, m2) = get_scale_min_k4(is + 1, scales);
+        let (s1, m1) = unpack_super_scale_min(is, scales);
+        let (s2, m2) = unpack_super_scale_min(is + 1, scales);
         let d1 = scale * s1 as f32;
         let mm1 = dmin * m1 as f32;
         let d2 = scale * s2 as f32;
@@ -340,8 +340,8 @@ fn dequant_q5_k(b: &[u8], d: &mut [f32]) {
     let mut u1 = 1u8;
     let mut u2 = 2u8;
     for _j in 0..4 {
-        let (s1, m1) = get_scale_min_k4(is, scales);
-        let (s2, m2) = get_scale_min_k4(is + 1, scales);
+        let (s1, m1) = unpack_super_scale_min(is, scales);
+        let (s2, m2) = unpack_super_scale_min(is + 1, scales);
         let d1 = scale * s1 as f32;
         let mm1 = dmin * m1 as f32;
         let d2 = scale * s2 as f32;
@@ -410,8 +410,8 @@ fn dequant_q8_k(b: &[u8], d: &mut [f32]) {
 fn dequant_mxfp4(b: &[u8], d: &mut [f32]) {
     let scale = e8m0_to_f32_half(b[0]);
     for j in 0..16 {
-        d[j] = KVALUES_FP4[(b[1 + j] & 0x0f) as usize] as f32 * scale;
-        d[j + 16] = KVALUES_FP4[(b[1 + j] >> 4) as usize] as f32 * scale;
+        d[j] = CODEBOOK_FLOAT4[(b[1 + j] & 0x0f) as usize] as f32 * scale;
+        d[j + 16] = CODEBOOK_FLOAT4[(b[1 + j] >> 4) as usize] as f32 * scale;
     }
 }
 
@@ -420,8 +420,8 @@ fn dequant_nvfp4(b: &[u8], d: &mut [f32]) {
         let scale = ue4m3_to_f32(b[s]);
         for j in 0..8 {
             let q = b[4 + s * 8 + j];
-            d[s * 16 + j] = KVALUES_FP4[(q & 0x0f) as usize] as f32 * scale;
-            d[s * 16 + 8 + j] = KVALUES_FP4[(q >> 4) as usize] as f32 * scale;
+            d[s * 16 + j] = CODEBOOK_FLOAT4[(q & 0x0f) as usize] as f32 * scale;
+            d[s * 16 + 8 + j] = CODEBOOK_FLOAT4[(q >> 4) as usize] as f32 * scale;
         }
     }
 }
@@ -494,9 +494,9 @@ fn dequant_iq2_xxs(b: &[u8], d: &mut [f32]) {
         let a8 = a0.to_le_bytes();
         for l in 0..4 {
             let idx = a8[l] as usize;
-            let signs = KSIGNS_IQ2XS[((a1 >> (7 * l)) & 127) as usize];
+            let signs = SIGN_BITS_2_SMALL[((a1 >> (7 * l)) & 127) as usize];
             for j in 0..8 {
-                d[ib32 * 32 + l * 8 + j] = db * grid8(&IQ2XXS_GRID, idx, j) * iq_sign(signs, j);
+                d[ib32 * 32 + l * 8 + j] = db * grid8(&GRID_2_TINY, idx, j) * iq_sign(signs, j);
             }
         }
     }
@@ -513,10 +513,10 @@ fn dequant_iq2_xs(b: &[u8], d: &mut [f32]) {
         for l in 0..4 {
             let q = u16_at(b, 2 + 2 * (4 * ib32 + l));
             let idx = (q & 511) as usize;
-            let signs = KSIGNS_IQ2XS[(q >> 9) as usize];
+            let signs = SIGN_BITS_2_SMALL[(q >> 9) as usize];
             for j in 0..8 {
                 d[ib32 * 32 + l * 8 + j] =
-                    db[l / 2] * grid8(&IQ2XS_GRID, idx, j) * iq_sign(signs, j);
+                    db[l / 2] * grid8(&GRID_2_SMALL, idx, j) * iq_sign(signs, j);
             }
         }
     }
@@ -537,7 +537,7 @@ fn dequant_iq2_s(b: &[u8], d: &mut [f32]) {
             let signs = b[2 + 32 + 4 * ib32 + l];
             for j in 0..8 {
                 d[ib32 * 32 + l * 8 + j] =
-                    db[l / 2] * grid8(&IQ2S_GRID, idx, j) * iq_sign(signs, j);
+                    db[l / 2] * grid8(&GRID_2_ALT, idx, j) * iq_sign(signs, j);
             }
         }
     }
@@ -549,13 +549,13 @@ fn dequant_iq3_xxs(b: &[u8], d: &mut [f32]) {
         let a = u32_at(b, 2 + 64 + 4 * ib32);
         let db = scale * (0.5 + (a >> 28) as f32) * 0.5;
         for l in 0..4 {
-            let signs = KSIGNS_IQ2XS[((a >> (7 * l)) & 127) as usize];
+            let signs = SIGN_BITS_2_SMALL[((a >> (7 * l)) & 127) as usize];
             let g1 = b[2 + 8 * ib32 + 2 * l] as usize;
             let g2 = b[2 + 8 * ib32 + 2 * l + 1] as usize;
             for j in 0..4 {
                 let o = ib32 * 32 + l * 8 + j;
-                d[o] = db * grid4(&IQ3XXS_GRID, g1, j) * iq_sign(signs, j);
-                d[o + 4] = db * grid4(&IQ3XXS_GRID, g2, j) * iq_sign(signs, j + 4);
+                d[o] = db * grid4(&GRID_3_TINY, g1, j) * iq_sign(signs, j);
+                d[o + 4] = db * grid4(&GRID_3_TINY, g2, j) * iq_sign(signs, j + 4);
             }
         }
     }
@@ -578,8 +578,8 @@ fn dequant_iq3_s(b: &[u8], d: &mut [f32]) {
                     | ((((h as u16) << (7 - 2 * l)) & 256) as usize);
                 let signs = b[74 + 4 * ib32 + half * 4 + l];
                 for j in 0..4 {
-                    d[di] = db * grid4(&IQ3S_GRID, i1, j) * iq_sign(signs, j);
-                    d[di + 4] = db * grid4(&IQ3S_GRID, i2, j) * iq_sign(signs, j + 4);
+                    d[di] = db * grid4(&GRID_3_SMALL, i1, j) * iq_sign(signs, j);
+                    d[di + 4] = db * grid4(&GRID_3_SMALL, i2, j) * iq_sign(signs, j + 4);
                     di += 1;
                 }
                 di += 4;
@@ -597,7 +597,7 @@ fn dequant_iq1_s(b: &[u8], d: &mut [f32]) {
         for l in 0..4 {
             let idx = b[2 + 4 * ib + l] as usize | ((((qh >> (3 * l)) & 7) as usize) << 8);
             for j in 0..8 {
-                d[ib * 32 + l * 8 + j] = dl * (grid8_signed(&IQ1S_GRID, idx, j) + delta);
+                d[ib * 32 + l * 8 + j] = dl * (grid8_signed(&GRID_1_SMALL, idx, j) + delta);
             }
         }
     }
@@ -626,12 +626,12 @@ fn dequant_iq1_m(b: &[u8], d: &mut [f32]) {
         ];
         for l in 0..2 {
             for j in 0..8 {
-                d[ib * 32 + l * 8 + j] = dl1 * (grid8_signed(&IQ1S_GRID, idx[l], j) + delta[l]);
+                d[ib * 32 + l * 8 + j] = dl1 * (grid8_signed(&GRID_1_SMALL, idx[l], j) + delta[l]);
             }
         }
         for l in 2..4 {
             for j in 0..8 {
-                d[ib * 32 + l * 8 + j] = dl2 * (grid8_signed(&IQ1S_GRID, idx[l], j) + delta[l]);
+                d[ib * 32 + l * 8 + j] = dl2 * (grid8_signed(&GRID_1_SMALL, idx[l], j) + delta[l]);
             }
         }
     }
@@ -641,8 +641,8 @@ fn dequant_iq4_nl(b: &[u8], d: &mut [f32]) {
     let scale = f16_to_f32(u16_at(b, 0));
     for j in 0..16 {
         let q = b[2 + j];
-        d[j] = scale * KVALUES_IQ4NL[(q & 0x0f) as usize] as f32;
-        d[j + 16] = scale * KVALUES_IQ4NL[(q >> 4) as usize] as f32;
+        d[j] = scale * CODEBOOK_NONLINEAR4[(q & 0x0f) as usize] as f32;
+        d[j + 16] = scale * CODEBOOK_NONLINEAR4[(q >> 4) as usize] as f32;
     }
 }
 
@@ -655,8 +655,8 @@ fn dequant_iq4_xs(b: &[u8], d: &mut [f32]) {
         let dl = scale * (ls as i32 - 32) as f32;
         for j in 0..16 {
             let q = b[8 + 16 * ib + j];
-            d[ib * 32 + j] = dl * KVALUES_IQ4NL[(q & 0x0f) as usize] as f32;
-            d[ib * 32 + 16 + j] = dl * KVALUES_IQ4NL[(q >> 4) as usize] as f32;
+            d[ib * 32 + j] = dl * CODEBOOK_NONLINEAR4[(q & 0x0f) as usize] as f32;
+            d[ib * 32 + 16 + j] = dl * CODEBOOK_NONLINEAR4[(q >> 4) as usize] as f32;
         }
     }
 }
@@ -838,9 +838,9 @@ pub fn ternary_matvec(
 
 // ---- quantization lookup tables ----
 
-const KMASK_IQ2XS: [u8; 8] = [1, 2, 4, 8, 16, 32, 64, 128];
+const MASK_2_SMALL: [u8; 8] = [1, 2, 4, 8, 16, 32, 64, 128];
 
-const KSIGNS_IQ2XS: [u8; 128] = [
+const SIGN_BITS_2_SMALL: [u8; 128] = [
     0, 129, 130, 3, 132, 5, 6, 135, 136, 9, 10, 139, 12, 141, 142, 15, 144, 17, 18, 147, 20, 149,
     150, 23, 24, 153, 154, 27, 156, 29, 30, 159, 160, 33, 34, 163, 36, 165, 166, 39, 40, 169, 170,
     43, 172, 45, 46, 175, 48, 177, 178, 51, 180, 53, 54, 183, 184, 57, 58, 187, 60, 189, 190, 63,
@@ -850,7 +850,7 @@ const KSIGNS_IQ2XS: [u8; 128] = [
     252, 125, 126, 255,
 ];
 
-const IQ2XXS_GRID: [u64; 256] = [
+const GRID_2_TINY: [u64; 256] = [
     0x0808080808080808,
     0x080808080808082b,
     0x0808080808081919,
@@ -1109,7 +1109,7 @@ const IQ2XXS_GRID: [u64; 256] = [
     0x2b2b2b1908081908,
 ];
 
-const IQ2XS_GRID: [u64; 512] = [
+const GRID_2_SMALL: [u64; 512] = [
     0x0808080808080808,
     0x080808080808082b,
     0x0808080808081919,
@@ -1624,7 +1624,7 @@ const IQ2XS_GRID: [u64; 512] = [
     0x2b2b2b2b2b2b2b2b,
 ];
 
-const IQ2S_GRID: [u64; 1024] = [
+const GRID_2_ALT: [u64; 1024] = [
     0x0808080808080808,
     0x080808080808082b,
     0x0808080808081919,
@@ -2651,7 +2651,7 @@ const IQ2S_GRID: [u64; 1024] = [
     0x2b2b2b2b2b2b2b2b,
 ];
 
-const IQ3XXS_GRID: [u32; 256] = [
+const GRID_3_TINY: [u32; 256] = [
     0x04040404, 0x04040414, 0x04040424, 0x04040c0c, 0x04040c1c, 0x04040c3e, 0x04041404, 0x04041414,
     0x04041c0c, 0x04042414, 0x04043e1c, 0x04043e2c, 0x040c040c, 0x040c041c, 0x040c0c04, 0x040c0c14,
     0x040c140c, 0x040c142c, 0x040c1c04, 0x040c1c14, 0x040c240c, 0x040c2c24, 0x040c3e04, 0x04140404,
@@ -2686,7 +2686,7 @@ const IQ3XXS_GRID: [u32; 256] = [
     0x3e1c1c1c, 0x3e1c3404, 0x3e24140c, 0x3e24240c, 0x3e2c0404, 0x3e2c0414, 0x3e2c1424, 0x3e341c04,
 ];
 
-const IQ3S_GRID: [u32; 512] = [
+const GRID_3_SMALL: [u32; 512] = [
     0x01010101, 0x01010103, 0x01010105, 0x0101010b, 0x0101010f, 0x01010301, 0x01010303, 0x01010305,
     0x01010309, 0x0101030d, 0x01010501, 0x01010503, 0x0101050b, 0x01010707, 0x01010901, 0x01010905,
     0x0101090b, 0x0101090f, 0x01010b03, 0x01010b07, 0x01010d01, 0x01010d05, 0x01010f03, 0x01010f09,
@@ -2753,7 +2753,7 @@ const IQ3S_GRID: [u32; 512] = [
     0x0f090307, 0x0f090501, 0x0f090b01, 0x0f0b0505, 0x0f0b0905, 0x0f0d0105, 0x0f0d0703, 0x0f0f0101,
 ];
 
-const IQ1S_GRID: [u64; 2048] = [
+const GRID_1_SMALL: [u64; 2048] = [
     0xffffffffffffffff,
     0xffffffffffffff01,
     0xffffffffffff0000,
@@ -4804,7 +4804,7 @@ const IQ1S_GRID: [u64; 2048] = [
     0x0101010101010101,
 ];
 
-const KVALUES_IQ4NL: [i8; 16] = [
+const CODEBOOK_NONLINEAR4: [i8; 16] = [
     -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113,
 ];
 

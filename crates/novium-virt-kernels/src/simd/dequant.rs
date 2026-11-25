@@ -56,30 +56,30 @@ fn f32_to_f16(x: f32) -> u16 {
 
 /// Fused Q8_0 dot: `packed` is a sequence of (f16 scale, 32×i8) blocks (34 B).
 /// Returns the dot product with `x` (length must be a multiple of 32).
-pub fn q8_0_fused_dot(x: &[f32], packed: &[u8]) -> f32 {
+pub fn byte8_fused_dot(x: &[f32], packed: &[u8]) -> f32 {
     #[cfg(target_arch = "x86_64")]
     {
         let f = super::features::features();
         if f.avx2 && f.fma3 {
             unsafe {
-                return q8_0_dot_avx2_fma(x, packed);
+                return byte8_dot_avx2_fma(x, packed);
             }
         }
         if f.avx2 {
             unsafe {
-                return q8_0_dot_avx2(x, packed);
+                return byte8_dot_avx2(x, packed);
             }
         }
         if f.sse41 {
             unsafe {
-                return q8_0_dot_sse2(x, packed);
+                return byte8_dot_sse2(x, packed);
             }
         }
     }
-    q8_0_dot_scalar(x, packed)
+    byte8_dot_scalar(x, packed)
 }
 
-fn q8_0_dot_scalar(x: &[f32], packed: &[u8]) -> f32 {
+fn byte8_dot_scalar(x: &[f32], packed: &[u8]) -> f32 {
     let mut total = 0.0f32;
     let mut p = 0usize;
     let mut j = 0usize;
@@ -96,7 +96,7 @@ fn q8_0_dot_scalar(x: &[f32], packed: &[u8]) -> f32 {
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
-unsafe fn q8_0_dot_avx2_fma(x: &[f32], packed: &[u8]) -> f32 {
+unsafe fn byte8_dot_avx2_fma(x: &[f32], packed: &[u8]) -> f32 {
     use std::arch::x86_64::*;
     let mut acc = _mm256_setzero_ps();
     let mut p = 0usize;
@@ -141,7 +141,7 @@ unsafe fn q8_0_dot_avx2_fma(x: &[f32], packed: &[u8]) -> f32 {
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
-unsafe fn q8_0_dot_avx2(x: &[f32], packed: &[u8]) -> f32 {
+unsafe fn byte8_dot_avx2(x: &[f32], packed: &[u8]) -> f32 {
     use std::arch::x86_64::*;
     let mut acc = _mm256_setzero_ps();
     let mut p = 0usize;
@@ -174,7 +174,7 @@ unsafe fn q8_0_dot_avx2(x: &[f32], packed: &[u8]) -> f32 {
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "sse4.1")]
-unsafe fn q8_0_dot_sse2(x: &[f32], packed: &[u8]) -> f32 {
+unsafe fn byte8_dot_sse2(x: &[f32], packed: &[u8]) -> f32 {
     use std::arch::x86_64::*;
     let mut acc = _mm_setzero_ps();
     let mut p = 0usize;
@@ -261,7 +261,7 @@ mod tests {
             packed[2 + i] = 1;
         }
         let x = vec![1.0f32; 32];
-        let got = q8_0_fused_dot(&x, &packed);
+        let got = byte8_fused_dot(&x, &packed);
         assert_eq!(got, 32.0, "simple q8_0 fused dot got {got}");
     }
 
@@ -278,8 +278,8 @@ mod tests {
             packed.extend(vals.iter().map(|&v| v as u8));
             p += 32;
         }
-        let want = q8_0_dot_scalar(&x, &packed);
-        let got = q8_0_fused_dot(&x, &packed);
+        let want = byte8_dot_scalar(&x, &packed);
+        let got = byte8_fused_dot(&x, &packed);
         assert!(
             (got - want).abs() <= want.abs() * 1e-4 + 1e-4,
             "got={got} want={want}"

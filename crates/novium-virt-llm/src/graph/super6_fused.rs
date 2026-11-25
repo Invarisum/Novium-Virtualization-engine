@@ -40,7 +40,7 @@ unsafe fn lut16(idx: __m128i, luta: __m256i, lutb: __m256i) -> __m128i {
 }
 
 #[target_feature(enable = "avx2")]
-unsafe fn q6k_madd_matvec(
+unsafe fn super6_madd_matvec(
     x: &[f32],
     packed: &[u8],
     in_dim: usize,
@@ -174,14 +174,14 @@ unsafe fn q6k_madd_matvec(
 }
 
 /// Fused Q6_K matvec with row sharding across 6 CPU workers.
-pub fn q6k_fused_matvec(x: &[f32], packed: &[u8], in_dim: usize, out_dim: usize) -> Vec<f32> {
+pub fn super6_fused_matvec(x: &[f32], packed: &[u8], in_dim: usize, out_dim: usize) -> Vec<f32> {
     let threads = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(4)
         .min(6)
         .min(out_dim.max(1));
     if threads <= 1 {
-        return q6k_chunk(x, packed, in_dim, 0, out_dim);
+        return super6_chunk(x, packed, in_dim, 0, out_dim);
     }
     let mut out = vec![0.0f32; out_dim];
     let chunk = (out_dim + threads - 1) / threads;
@@ -203,7 +203,7 @@ pub fn q6k_fused_matvec(x: &[f32], packed: &[u8], in_dim: usize, out_dim: usize)
             let dst = unsafe { std::slice::from_raw_parts_mut(op.get(), end - start) };
             let pk = unsafe { std::slice::from_raw_parts(pp.get(), pack_len) };
             let xv = unsafe { std::slice::from_raw_parts(xp.get(), in_dim) };
-            let part = q6k_chunk(xv, pk, in_dim, start, end);
+            let part = super6_chunk(xv, pk, in_dim, start, end);
             dst.copy_from_slice(&part);
         });
     }
@@ -211,12 +211,12 @@ pub fn q6k_fused_matvec(x: &[f32], packed: &[u8], in_dim: usize, out_dim: usize)
     out
 }
 
-fn q6k_chunk(x: &[f32], packed: &[u8], in_dim: usize, start: usize, end: usize) -> Vec<f32> {
+fn super6_chunk(x: &[f32], packed: &[u8], in_dim: usize, start: usize, end: usize) -> Vec<f32> {
     #[cfg(target_arch = "x86_64")]
     {
         if is_x86_feature_detected!("avx2") {
             unsafe {
-                return q6k_madd_matvec(x, packed, in_dim, start, end);
+                return super6_madd_matvec(x, packed, in_dim, start, end);
             }
         }
     }
@@ -225,12 +225,12 @@ fn q6k_chunk(x: &[f32], packed: &[u8], in_dim: usize, start: usize, end: usize) 
         .map(|r| {
             let s = r * row_bytes;
             let e = (s + row_bytes).min(packed.len());
-            q6k_scalar(x, &packed[s..e], in_dim)
+            super6_scalar(x, &packed[s..e], in_dim)
         })
         .collect()
 }
 
-fn q6k_scalar(x: &[f32], packed: &[u8], n: usize) -> f32 {
+fn super6_scalar(x: &[f32], packed: &[u8], n: usize) -> f32 {
     let mut p = 0usize;
     let mut j = 0usize;
     let mut total = 0.0f32;
@@ -271,8 +271,8 @@ fn q6k_scalar(x: &[f32], packed: &[u8], n: usize) -> f32 {
 }
 
 /// Public fused Q6_K dot (single row, reference).
-pub fn q6k_fused_dot(x: &[f32], packed: &[u8], n: usize) -> f32 {
-    q6k_scalar(x, packed, n)
+pub fn super6_fused_dot(x: &[f32], packed: &[u8], n: usize) -> f32 {
+    super6_scalar(x, packed, n)
 }
 
 #[cfg(test)]
@@ -285,7 +285,7 @@ mod tests {
         for (r, o) in out.iter_mut().enumerate() {
             let s = r * 210;
             let e = (s + 210).min(row.len());
-            *o = q6k_scalar(x, &row[s..e], n);
+            *o = super6_scalar(x, &row[s..e], n);
         }
         out
     }
@@ -307,7 +307,7 @@ mod tests {
         let x: Vec<f32> = (0..in_dim)
             .map(|i| ((i % 23) as f32 - 11.0) * 0.1)
             .collect();
-        let got = q6k_fused_matvec(&x, &packed, in_dim, out_dim);
+        let got = super6_fused_matvec(&x, &packed, in_dim, out_dim);
         let exp = reference_row(&x, &packed, in_dim);
         for (a, e) in got.iter().zip(&exp) {
             assert!(

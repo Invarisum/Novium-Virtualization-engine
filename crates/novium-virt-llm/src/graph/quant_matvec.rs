@@ -2,7 +2,7 @@
 
 use crate::model::gguf::GgufTensorType;
 use crate::model::quant::{
-    e8m0_to_f32_half, f16_to_f32, fp8_e4m3_to_f32, ue4m3_to_f32, KVALUES_FP4,
+    e8m0_to_f32_half, f16_to_f32, fp8_e4m3_to_f32, ue4m3_to_f32, CODEBOOK_FLOAT4,
 };
 
 #[cfg(target_arch = "x86_64")]
@@ -176,7 +176,7 @@ fn f16_scale_table() -> &'static [f32] {
 /// and accumulated in one pass, with no intermediate f32 row buffer.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
-unsafe fn iq4_nl_fused_dot(x: &[f32], packed: &[u8], n: usize) -> f32 {
+unsafe fn dot_nonlinear4_fused(x: &[f32], packed: &[u8], n: usize) -> f32 {
     use std::arch::x86_64::*;
     // Constant LUT (compiler emits a static load, no per-row rebuild).
     let lut = _mm256_setr_epi8(
@@ -243,7 +243,7 @@ unsafe fn iq4_nl_fused_dot(x: &[f32], packed: &[u8], n: usize) -> f32 {
 /// shuffles + two cvtepi8_epi16 + two madd_epi16 — no f32 conversions.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
-unsafe fn iq4_nl_madd_matvec(
+unsafe fn dot_nonlinear4_madd(
     input: &[f32],
     packed: &[u8],
     in_dim: usize,
@@ -315,7 +315,7 @@ unsafe fn avx_matvec(
     let x = &input[..in_dim];
     // IQ4_NL: integer vpmaddwd path quantizes activations once per call.
     if typ == GgufTensorType::IQ4Nl && in_dim % 32 == 0 {
-        return iq4_nl_madd_matvec(input, packed, in_dim, out_dim);
+        return dot_nonlinear4_madd(input, packed, in_dim, out_dim);
     }
     // F16: many GGUF models store the output head in f16 even when the body is
     // quantized. Use the F16C-native dot (vptest + vfmadd) instead of the
@@ -430,7 +430,7 @@ fn u32_at(b: &[u8], o: usize) -> u32 {
 }
 
 #[inline]
-fn get_scale_min_k4(j: usize, q: &[u8]) -> (u8, u8) {
+fn unpack_super_scale_min(j: usize, q: &[u8]) -> (u8, u8) {
     if j < 4 {
         (q[j] & 63, q[j + 4] & 63)
     } else {
@@ -516,8 +516,8 @@ fn dequant_block(typ: GgufTensorType, b: &[u8], d: &mut [f32]) {
             let mut di = 0usize;
             let mut is = 0usize;
             for _ in 0..4 {
-                let (s1, m1) = get_scale_min_k4(is, scales);
-                let (s2, m2) = get_scale_min_k4(is + 1, scales);
+                let (s1, m1) = unpack_super_scale_min(is, scales);
+                let (s2, m2) = unpack_super_scale_min(is + 1, scales);
                 let d1 = scale * s1 as f32;
                 let mm1 = dmin * m1 as f32;
                 let d2 = scale * s2 as f32;
@@ -544,8 +544,8 @@ fn dequant_block(typ: GgufTensorType, b: &[u8], d: &mut [f32]) {
             let mut u1 = 1u8;
             let mut u2 = 2u8;
             for _ in 0..4 {
-                let (s1, m1) = get_scale_min_k4(is, scales);
-                let (s2, m2) = get_scale_min_k4(is + 1, scales);
+                let (s1, m1) = unpack_super_scale_min(is, scales);
+                let (s2, m2) = unpack_super_scale_min(is + 1, scales);
                 let d1 = scale * s1 as f32;
                 let mm1 = dmin * m1 as f32;
                 let d2 = scale * s2 as f32;
@@ -605,8 +605,8 @@ fn dequant_block(typ: GgufTensorType, b: &[u8], d: &mut [f32]) {
         GgufTensorType::MXFP4 => {
             let scale = e8m0_to_f32_half(b[0]);
             for j in 0..16 {
-                d[j] = KVALUES_FP4[(b[1 + j] & 0x0f) as usize] as f32 * scale;
-                d[j + 16] = KVALUES_FP4[(b[1 + j] >> 4) as usize] as f32 * scale;
+                d[j] = CODEBOOK_FLOAT4[(b[1 + j] & 0x0f) as usize] as f32 * scale;
+                d[j + 16] = CODEBOOK_FLOAT4[(b[1 + j] >> 4) as usize] as f32 * scale;
             }
         }
         GgufTensorType::NVFP4 => {
@@ -614,8 +614,8 @@ fn dequant_block(typ: GgufTensorType, b: &[u8], d: &mut [f32]) {
                 let scale = ue4m3_to_f32(b[s]);
                 for j in 0..8 {
                     let q = b[4 + s * 8 + j];
-                    d[s * 16 + j] = KVALUES_FP4[(q & 0x0f) as usize] as f32 * scale;
-                    d[s * 16 + 8 + j] = KVALUES_FP4[(q >> 4) as usize] as f32 * scale;
+                    d[s * 16 + j] = CODEBOOK_FLOAT4[(q & 0x0f) as usize] as f32 * scale;
+                    d[s * 16 + 8 + j] = CODEBOOK_FLOAT4[(q >> 4) as usize] as f32 * scale;
                 }
             }
         }

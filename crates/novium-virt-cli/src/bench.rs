@@ -415,14 +415,14 @@ pub fn run(
         // Fused Q6K head kernel vs f16 head matvec.
         {
             use novium_virt_llm::graph::attention::matvec_parallel_f16;
-            use novium_virt_llm::graph::q6k_fused::q6k_fused_matvec;
+            use novium_virt_llm::graph::super6_fused::super6_fused_matvec;
             use novium_virt_llm::model::quant::f32_to_f16;
             let dim = 1024usize;
             let rows = 151936usize;
             let x: Vec<f32> = (0..dim).map(|i| (i % 17) as f32 * 0.01).collect();
             let q6k = vec![0x80u8; rows * dim / 256 * 210];
             let t = Instant::now();
-            let y = q6k_fused_matvec(&x, &q6k, dim, rows);
+            let y = super6_fused_matvec(&x, &q6k, dim, rows);
             let ms = t.elapsed().as_secs_f64() * 1000.0;
             std::hint::black_box(y);
             println!(

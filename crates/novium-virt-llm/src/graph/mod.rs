@@ -2,7 +2,7 @@
 
 pub mod attention;
 pub mod attention_mla;
-pub mod q6k_fused;
+pub mod super6_fused;
 pub mod quant_matvec;
 
 pub use attention::{apply_rope, matvec};

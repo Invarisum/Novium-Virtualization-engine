@@ -1201,7 +1201,7 @@ impl InferenceEngine {
                 .find_tensor(&output_name)
                 .map(|i| i.tensor_type),
         ) {
-            crate::graph::q6k_fused::q6k_fused_matvec(&x, packed, hidden.len(), vocab)
+            crate::graph::super6_fused::super6_fused_matvec(&x, packed, hidden.len(), vocab)
         } else {
             self.matvec_named(&output_name, &x, hidden.len(), vocab)
         };
