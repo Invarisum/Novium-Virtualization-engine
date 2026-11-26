@@ -24,19 +24,22 @@ session when idle.
 
 | Role | Model | GPUs | Approx Q4 weight size | Fit |
 |---|---|---|---:|---|
-| Decode / prefill A-B | DeepSeek-V2-Lite-Coder (16B total, 2.4B active MoE) | 1× T4 16 GB | ~10 GB | fits with ~6 GB KV/scratch headroom |
-| Tensor parallel | Qwen3 27B (dense) | 2× T4 16 GB | ~17 GB | row-split → ~8.5 GB/card |
+| Decode / prefill A-B | `DeepSeek-Coder-V2-Lite-Instruct-Q4_K_M` (16B total, 2.4B active, MoE + MLA) | 1× T4 16 GB | ~10 GB | fits with ~6 GB KV/scratch headroom |
+| Tensor parallel, dense | `Qwen3.8-27B-UD-Q4_K_M` (27B dense) | 2× T4 16 GB | ~17 GB+ | row-split → ~8.5 GB+/card |
+| Tensor parallel, MoE | `Qwen3.6-35B-A3B-UD-Q4_K_M` (35B total, 3B active) | 2× T4 16 GB | ~20 GB+ | row-split → ~10 GB+/card |
 
-Upload both GGUFs as Kaggle Datasets and attach them with **Add Input**, or
-download them in the notebook (needs `huggingface_hub` + token for gated repos).
-Exact filenames/quantizations are set once in `kaggle/benchmark.ipynb`.
+`UD` = Unsloth Dynamic: sensitive tensors are promoted above Q4_K_M, so actual
+files are larger than a nominal Q4 estimate. The notebook reports real sizes.
+Attach the three GGUFs as Kaggle Datasets under user `molordavaa` with **Add
+Input**, or download them with `huggingface_hub`.
 
-**Engine gaps exposed by these models** (both are hard blockers today):
-- `GpuInferenceEngine::new` rejects `expert_count != 0` — **DeepSeek-V2-Lite is
-  MoE**, so GPU decode needs expert routing + batched expert GEMV/DP4A.
+**Engine gaps exposed by these models** (hard blockers today):
+- `GpuInferenceEngine::new` rejects `expert_count != 0` — **2 of 3 models are
+  MoE** (DeepSeek-V2-Lite and Qwen3.6-35B-A3B), so GPU decode needs expert
+  routing + batched expert GEMV/DP4A.
 - It also rejects `kv_lora_rank != 0` — **DeepSeek-V2 uses MLA** (compressed
   latent KV), so the KV cache and attention kernels need an MLA path.
-- Qwen3 27B does not fit one T4; tensor parallelism must shard weights by
+- Neither 27B nor 35B fits one T4; tensor parallelism must shard weights by
   output rows and reduce results (no NVLink on T4 — check P2P first; if off,
   stage all-reduce through the host).
 
@@ -63,8 +66,8 @@ tensor-core target.
 ## Harness
 
 `kaggle/benchmark.ipynb` checks topology, builds the fatbin + CLI, then runs:
-1. baseline vecopt on one T4 (DeepSeek-V2-Lite-Coder),
-2. tensor/DP4A path on one T4,
-3. tensor-parallel Qwen3 27B on both cards.
+1. baseline vecopt on one T4 (DeepSeek-Coder-V2-Lite-Instruct),
+2. tensor/DP4A path on one T4 (same model),
+3. tensor-parallel Qwen3.8-27B and Qwen3.6-35B-A3B on both cards.
 
 Greedy parity is gated before any timing is accepted.
