@@ -94,25 +94,22 @@ runtime, so no build-time GPU dependency exists.
 Validated on Linux with a GTX 960M (CC 5.0, driver 580): all embedded PTX
 kernels pass on-device checks, and the Qwen3-0.6B IQ4_NL, Q5_K_S and BF16 GGUFs
 all generate the same greedy prefix on the GPU (`Paris. The capital of ...`).
-Prefill uses a hardware-specific split: resident f16 weights are expanded one
-matrix at a time into a reusable ~12.6 MB f32 scratch on the GPU, then multiplied
-with cuBLAS FP32 SGEMM; the larger vocabulary head and decode use the f16 warp
-GEMV/GEMM path. `NVE_PREFILL_GEMM=custom` restores the pure custom path. A
-105-token prefill takes ~0.31 s on the GTX 960M; logits match the sequential
-path at lengths up to 128 with non-identity RoPE positions.
+Prefill expands GPU-resident f16 weights one matrix at a time into a reusable
+~12.6 MB f32 scratch and uses cuBLAS FP32 SGEMM (`NVE_PREFILL_GEMM=custom`
+restores the pure custom path); batched RoPE and causal attention are one launch
+per layer. A 105-token prefill is ~521 tok/s.
 
-The GPU path caches JIT modules, launches asynchronously with one sync per
-forward, uses device-to-device KV writes, an embedded sm_50 cubin for paged
-attention with four warps per head, and an f16 warp GEMV for decode.
-The GGUF weights are dequantized to f16 on the host at load (~12 s startup) and
-stay resident in VRAM; the 4-bit cubin in this directory is an experiment and
-is **not** used by the current engine. Measured steady-state decode on this
-2 GB Maxwell card is ~35 tok/s. IQ4_NL repacking and expanded-INT8 GEMV
-experiments were slower than f16 (see `cxx/cuda/README.md`), so f16 remains the
-projection format.
-`crates/novium-virt-llm/examples/gpu_debug.rs` prints GPU top-5 logits for a
-prompt if you need to compare against the CPU path. Measured hardware limits,
-llama.cpp comparison and reproduction commands are in
+Decode uses **original `vecopt` kernels** (`cxx/cuda/vecopt.cu`) written from the
+requirements in `REVERSE_ENGINEERING.md`, not ported source: IQ4_NL body weights
+are repacked once at load into fp16 block scales + int8 codebook values (register
+PRMT lookup, no `__constant__` traffic), the tied Q6K head stays quantized in a
+planar int8 layout, and QKV / gate-up plus SwiGLU are fused into single launches.
+An 8-warp attention variant handles longer contexts and `--gpu-spec` verifies a
+window of drafted tokens in one batched pass. Device argmax avoids the 608 KB
+logit copy per token. Measured steady-state decode is **~80 tok/s** at 1.2 GHz,
+~1.27× llama.cpp CUDA on the same model. `crates/novium-virt-llm/examples/gpu_debug.rs`
+prints GPU top-5 logits for parity checks. Full numbers, hardware limits and
+reproduction commands are in [docs/BENCHMARK.md](docs/BENCHMARK.md) and
 [docs/GPU_HARDWARE_LIMITS.md](docs/GPU_HARDWARE_LIMITS.md).
 
 ## LLM inference and HTTP serving
@@ -157,9 +154,11 @@ nve overlap --model model.gguf --prefill-tokens 256 --decode-tokens 8
 
 ### CPU performance and validation
 
-On Qwen3-0.6B GGUFs the CPU path reaches ~110 tok/s prefill and ~8–13 tok/s
-decode (dual-channel DDR4-2666, 6 cores). See [docs/BENCHMARK.md](docs/BENCHMARK.md)
-for measurements, the memory-bandwidth analysis, and the structural experiments.
+On Qwen3-0.6B GGUFs the CPU path reaches ~110+ tok/s prefill and ~13 tok/s
+decode (idle host). Decode parity with llama.cpp is exact on tested prompts, but
+throughput is below the llama.cpp reference (~31.7 t/s on this box); the isolated
+dot A/B harness and the honest gap analysis are in [docs/BENCHMARK.md](docs/BENCHMARK.md)
+and [docs/SPEED_ROADMAP.md](docs/SPEED_ROADMAP.md).
 
 `nve feature-check` exercises every feature against a real model: sampling,
 guided decoding, LoRA, fusion, KV quantization, tensor parallelism, tiered

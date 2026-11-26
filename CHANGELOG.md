@@ -6,6 +6,38 @@ in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](docs/SEMVER.md).
 
+## [1.1] - 2026-11-25
+
+### Added
+
+- `cxx/cuda/vecopt.cu`: original IQ4_NL planar GEMV (fp16 block scales + int8
+  codebook values, register PRMT lookup), Q6K planar head GEMV, fused QKV and
+  gate/up + SwiGLU kernels, small-M verification GEMMs, device argmax, and an
+  8-warp long-context attention variant — all written from the requirements in
+  `REVERSE_ENGINEERING.md`, no source copied from other engines.
+- GPU speculative decode: n-gram suffix drafting with acceptance-EMA gate,
+  greedy-exact verification in one batched pass, ~90 tok/s on repetitive text.
+- `docs/BENCHMARK.md`: full GPU/CPU benchmark table, isolated CPU dot A/B
+  harness results, and the measured rejected-alternatives ledger.
+- `RENAMES.md` dictionary applied to engine symbols (`dot_nonlinear4_*`,
+  `super6_fused*`, `byte8_*`, `unpack_super_scale_min`, `CODEBOOK_*` / `GRID_*`);
+  `vecopt` and external GGUF/cubin names preserved.
+
+### Changed
+
+- GPU decode 36.7 → ~80 tok/s (~1.27× llama.cpp CUDA); prefill ~521 tok/s.
+- CPU + GPU engines are now distinct: GPU uses vecopt low-bit kernels, CPU keeps
+  the parity-exact i16 dot (honest 47% of llama.cpp CPU on the i5-8500 box).
+- Head stays quantized on GPU (Q6K planar) instead of f16; unused device embed
+  buffer removed.
+
+### Fixed
+
+- Nibble ordering in the IQ4_NL planar repack (GGUF byte `j` holds values `j`
+  and `j+16`), Q6K block offsets, PRMT selector mod-8 behavior, and byte-vs-
+  element KV view strides.
+- Device argmax parameter order (was causing illegal-address on decode).
+
 ## [Unreleased]
 
 ### Added
@@ -147,5 +179,6 @@ All commits below are GPG-signed (`git log --show-signature`).
 - `a9391c2` Add multi-link transport and weight router to Device Fusion
 - `954385f` Broaden architectures, multimodal, memory tiering, parallelism, batching, and serving
 
-[Unreleased]: https://github.com/Invarisum/novium-virtualization-engine/compare/v1.0.0...HEAD
+[Unreleased]: https://github.com/Invarisum/novium-virtualization-engine/compare/v1.1...HEAD
+[1.1]: https://github.com/Invarisum/novium-virtualization-engine/compare/v1.0.0...v1.1
 [1.0.0]: https://github.com/Invarisum/novium-virtualization-engine/releases/tag/v1.0.0

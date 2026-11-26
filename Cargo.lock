@@ -522,7 +522,7 @@ dependencies = [
 
 [[package]]
 name = "novium-context-fabric"
-version = "0.1.0"
+version = "1.1.0"
 dependencies = [
  "anyhow",
  "novium-virt-kvcache",
@@ -533,7 +533,7 @@ dependencies = [
 
 [[package]]
 name = "novium-device-fusion"
-version = "0.1.0"
+version = "1.1.0"
 dependencies = [
  "anyhow",
  "novium-transport",
@@ -544,7 +544,7 @@ dependencies = [
 
 [[package]]
 name = "novium-errors"
-version = "0.1.0"
+version = "1.1.0"
 dependencies = [
  "anyhow",
  "serde",
@@ -553,7 +553,7 @@ dependencies = [
 
 [[package]]
 name = "novium-fuzz"
-version = "0.1.0"
+version = "1.1.0"
 dependencies = [
  "anyhow",
  "novium-transport",
@@ -564,7 +564,7 @@ dependencies = [
 
 [[package]]
 name = "novium-gguf-tools"
-version = "0.1.0"
+version = "1.1.0"
 dependencies = [
  "anyhow",
  "novium-virt-llm",
@@ -572,7 +572,7 @@ dependencies = [
 
 [[package]]
 name = "novium-governor"
-version = "0.1.0"
+version = "1.1.0"
 dependencies = [
  "anyhow",
  "novium-errors",
@@ -582,11 +582,11 @@ dependencies = [
 
 [[package]]
 name = "novium-model-registry"
-version = "0.1.0"
+version = "1.1.0"
 
 [[package]]
 name = "novium-multimodal"
-version = "0.1.0"
+version = "1.1.0"
 dependencies = [
  "anyhow",
  "novium-virt-kernels",
@@ -595,11 +595,11 @@ dependencies = [
 
 [[package]]
 name = "novium-nano"
-version = "0.1.0"
+version = "1.1.0"
 
 [[package]]
 name = "novium-nano-host"
-version = "0.1.0"
+version = "1.1.0"
 dependencies = [
  "anyhow",
  "novium-nano",
@@ -607,11 +607,11 @@ dependencies = [
 
 [[package]]
 name = "novium-observe"
-version = "0.1.0"
+version = "1.1.0"
 
 [[package]]
 name = "novium-parallel"
-version = "0.1.0"
+version = "1.1.0"
 dependencies = [
  "anyhow",
  "novium-virt-core",
@@ -620,7 +620,7 @@ dependencies = [
 
 [[package]]
 name = "novium-slice-compiler"
-version = "0.1.0"
+version = "1.1.0"
 dependencies = [
  "anyhow",
  "novium-virt-core",
@@ -628,7 +628,7 @@ dependencies = [
 
 [[package]]
 name = "novium-swap"
-version = "0.1.0"
+version = "1.1.0"
 dependencies = [
  "anyhow",
  "novium-virt-core",
@@ -637,7 +637,7 @@ dependencies = [
 
 [[package]]
 name = "novium-transport"
-version = "0.1.0"
+version = "1.1.0"
 dependencies = [
  "anyhow",
  "serde",
@@ -646,14 +646,14 @@ dependencies = [
 
 [[package]]
 name = "novium-virt-build-info"
-version = "0.1.0"
+version = "1.1.0"
 dependencies = [
  "serde",
 ]
 
 [[package]]
 name = "novium-virt-cli"
-version = "0.1.0"
+version = "1.1.0"
 dependencies = [
  "anyhow",
  "novium-context-fabric",
@@ -681,7 +681,7 @@ dependencies = [
 
 [[package]]
 name = "novium-virt-compress"
-version = "0.1.0"
+version = "1.1.0"
 dependencies = [
  "anyhow",
  "half",
@@ -693,7 +693,7 @@ dependencies = [
 
 [[package]]
 name = "novium-virt-core"
-version = "0.1.0"
+version = "1.1.0"
 dependencies = [
  "anyhow",
  "serde",
@@ -703,7 +703,7 @@ dependencies = [
 
 [[package]]
 name = "novium-virt-dma"
-version = "0.1.0"
+version = "1.1.0"
 dependencies = [
  "anyhow",
  "cc",
@@ -717,7 +717,7 @@ dependencies = [
 
 [[package]]
 name = "novium-virt-execution"
-version = "0.1.0"
+version = "1.1.0"
 dependencies = [
  "anyhow",
  "novium-virt-core",
@@ -729,7 +729,7 @@ dependencies = [
 
 [[package]]
 name = "novium-virt-gpu"
-version = "0.1.0"
+version = "1.1.0"
 dependencies = [
  "anyhow",
  "libloading",
@@ -742,7 +742,7 @@ dependencies = [
 
 [[package]]
 name = "novium-virt-kernel"
-version = "0.1.0"
+version = "1.1.0"
 dependencies = [
  "anyhow",
  "libc",
@@ -751,7 +751,7 @@ dependencies = [
 
 [[package]]
 name = "novium-virt-kernels"
-version = "0.1.0"
+version = "1.1.0"
 dependencies = [
  "anyhow",
  "criterion",
@@ -761,7 +761,7 @@ dependencies = [
 
 [[package]]
 name = "novium-virt-kvcache"
-version = "0.1.0"
+version = "1.1.0"
 dependencies = [
  "anyhow",
  "metrics",
@@ -774,7 +774,7 @@ dependencies = [
 
 [[package]]
 name = "novium-virt-llm"
-version = "0.1.0"
+version = "1.1.0"
 dependencies = [
  "anyhow",
  "novium-device-fusion",
@@ -798,7 +798,7 @@ dependencies = [
 
 [[package]]
 name = "novium-virt-rdma"
-version = "0.1.0"
+version = "1.1.0"
 dependencies = [
  "anyhow",
  "libloading",
@@ -808,11 +808,11 @@ dependencies = [
 
 [[package]]
 name = "novium-virt-router"
-version = "0.1.0"
+version = "1.1.0"
 
 [[package]]
 name = "novium-virt-runtime"
-version = "0.1.0"
+version = "1.1.0"
 dependencies = [
  "anyhow",
  "libloading",
@@ -830,7 +830,7 @@ dependencies = [
 
 [[package]]
 name = "novium-virt-serve"
-version = "0.1.0"
+version = "1.1.0"
 dependencies = [
  "anyhow",
  "novium-errors",
