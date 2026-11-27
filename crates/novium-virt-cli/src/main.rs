@@ -165,22 +165,25 @@ fn run_gpu_inference(path: &str, prompt: &str, max_tokens: usize, spec: bool, co
             1,
         ),
     };
-    // --context-tokens synthesizes a long prompt with the model's own
-    // tokenizer, avoiding shell ARG_MAX limits on 32k+ token prompts.
-    let prompt = if context_tokens > 0 {
+    // --context-tokens builds the prompt as token IDs with the model's own
+    // tokenizer. Repeating text and re-encoding loses tokens to cross-unit
+    // merges, so build ids directly and truncate to the exact length.
+    let tokens = if context_tokens > 0 {
         let unit = "The capital of France is Paris.\n";
-        let per = tokenizer.encode(unit).len().max(1);
-        let reps = (context_tokens + per - 1) / per;
-        let mut text = String::with_capacity(unit.len() * reps);
-        for _ in 0..reps {
-            text.push_str(unit);
+        let unit_ids = tokenizer.encode(unit);
+        anyhow::ensure!(!unit_ids.is_empty(), "tokenizer produced no tokens for unit");
+        let mut ids = Vec::with_capacity(context_tokens);
+        while ids.len() < context_tokens {
+            ids.extend_from_slice(&unit_ids);
         }
-        text
+        ids.truncate(context_tokens);
+        println!("prompt_tokens={} (synthesized)", ids.len());
+        ids
     } else {
-        prompt.to_string()
+        let ids = tokenizer.encode(prompt);
+        println!("prompt_tokens={} prompt_bytes={}", ids.len(), prompt.len());
+        ids
     };
-    let tokens = tokenizer.encode(&prompt);
-    println!("prompt_tokens={} prompt_bytes={}", tokens.len(), prompt.len());
     let mut gpu = GpuInferenceEngine::new(&model)?;
     let out = if spec {
         let gamma: usize = std::env::var("NVE_GPU_SPEC_GAMMA")
