@@ -152,7 +152,7 @@ fn load_engine(
 }
 
 /// Run the full transformer on an NVIDIA GPU (no CPU fallback).
-fn run_gpu_inference(path: &str, prompt: &str, max_tokens: usize, spec: bool) -> Result<()> {
+fn run_gpu_inference(path: &str, prompt: &str, max_tokens: usize, spec: bool, context_tokens: usize) -> Result<()> {
     let model = Model::load(path)?;
     let tokenizer = match TokenizerSpec::from_metadata(model.metadata()) {
         Ok(spec) => Tokenizer::from_spec(&spec)?,
@@ -165,8 +165,23 @@ fn run_gpu_inference(path: &str, prompt: &str, max_tokens: usize, spec: bool) ->
             1,
         ),
     };
+    // --context-tokens synthesizes a long prompt with the model's own
+    // tokenizer, avoiding shell ARG_MAX limits on 32k+ token prompts.
+    let prompt = if context_tokens > 0 {
+        let unit = "The capital of France is Paris.\n";
+        let per = tokenizer.encode(unit).len().max(1);
+        let reps = (context_tokens + per - 1) / per;
+        let mut text = String::with_capacity(unit.len() * reps);
+        for _ in 0..reps {
+            text.push_str(unit);
+        }
+        text
+    } else {
+        prompt.to_string()
+    };
+    let tokens = tokenizer.encode(&prompt);
+    println!("prompt_tokens={} prompt_bytes={}", tokens.len(), prompt.len());
     let mut gpu = GpuInferenceEngine::new(&model)?;
-    let tokens = tokenizer.encode(prompt);
     let out = if spec {
         let gamma: usize = std::env::var("NVE_GPU_SPEC_GAMMA")
             .ok()
@@ -678,7 +693,8 @@ async fn main() -> Result<()> {
             if args.iter().any(|a| a == "--gpu-inference") {
                 let spec = args.iter().any(|a| a == "--gpu-spec")
                     || std::env::var_os("NVE_GPU_SPEC").is_some();
-                return run_gpu_inference(&model_path, &prompt, max_tokens, spec);
+                let context_tokens: usize = arg(&args, "--context-tokens", "0").parse()?;
+                return run_gpu_inference(&model_path, &prompt, max_tokens, spec, context_tokens);
             }
             let temperature: f32 = arg(&args, "--temperature", "0.8").parse()?;
             let edge = if args.iter().any(|a| a == "--edge") {
