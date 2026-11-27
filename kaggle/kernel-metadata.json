@@ -9,5 +9,8 @@
   "machine_shape": "NvidiaTeslaT4",
   "enable_internet": true,
   "dataset_sources": [],
-  "kernel_sources": []
+  "kernel_sources": [],
+  "model_sources": [
+    "molordavaa/models/Gguf/default/1"
+  ]
 }

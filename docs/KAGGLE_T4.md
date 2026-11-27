@@ -29,9 +29,19 @@ session when idle.
 | Tensor parallel, MoE | `Qwen3.6-35B-A3B-UD-Q4_K_M` (35B total, 3B active) | 2× T4 16 GB | ~20 GB+ | row-split → ~10 GB+/card |
 
 `UD` = Unsloth Dynamic: sensitive tensors are promoted above Q4_K_M, so actual
-files are larger than a nominal Q4 estimate. The notebook reports real sizes.
-Attach the three GGUFs as Kaggle Datasets under user `molordavaa` with **Add
-Input**, or download them with `huggingface_hub`.
+files are larger than a nominal Q4 estimate. All three were uploaded as **one
+Kaggle Model** (one version), so the notebook shows a single attachment:
+
+```
+molordavaa/models/Gguf/default/1     # versionId 1070951, 45.7 GiB total, READY
+  DeepSeek-Coder-V2-Lite-Instruct-Q4_K_M.gguf   9.65 GiB
+  Qwen3.6-35B-A3B-UD-Q4_K_M.gguf               20.62 GiB
+  Qwen3.8-27B-UD-Q4_K_M.gguf                   15.43 GiB
+```
+
+`kaggle/kernel-metadata.json` carries `model_sources` for this handle; the
+notebook finds the files with a recursive `/kaggle/input/**/*.gguf` glob.
+API setup: `~/.kaggle/access_token` (chmod 600); current quota is 30 GPU-h/week.
 
 **Engine gaps exposed by these models** (hard blockers today):
 - `GpuInferenceEngine::new` rejects `expert_count != 0` — **2 of 3 models are
