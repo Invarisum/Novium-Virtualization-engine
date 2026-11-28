@@ -285,13 +285,6 @@ impl<'a> GpuV2Engine<'a> {
             let backend = CudaBackend::new(d as i32)
                 .map_err(|e| anyhow!("CUDA device {d} unavailable: {e}"))?;
             backend.set_sync_each(false);
-            // Force the v2 module to load while VRAM is still empty. On some
-            // driver versions cuModuleLoadData fails once the card is full.
-            {
-                let a = backend.alloc(16)?;
-                let b = backend.alloc(16)?;
-                backend.v2_silu_f32(&a, &b, 4)?;
-            }
             devs.push(Dev::new(backend));
         }
         let mut eng = Self {
