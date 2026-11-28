@@ -32,5 +32,12 @@ fn main() {
         let al2: Symbol<unsafe extern "C" fn(*mut u64, usize) -> i32> =
             lib.get(b"cuMemAlloc").unwrap();
         println!("alloc {}", al2(&mut p, 8192));
+        if let Ok(ptx) = std::fs::read_to_string("/content/nve/kernels.ptx") {
+            let ld: Symbol<unsafe extern "C" fn(*mut u64, *const std::ffi::c_void) -> i32> =
+                lib.get(b"cuModuleLoadData").unwrap();
+            let cs = std::ffi::CString::new(ptx).unwrap();
+            let mut m = 0u64;
+            println!("ptx_load {}", ld(&mut m, cs.as_ptr() as *const std::ffi::c_void));
+        }
     }
 }
