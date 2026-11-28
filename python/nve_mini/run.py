@@ -13,8 +13,8 @@ import cupy as cp
 
 MODELS = {
     "qwen": (
-        "Qwen/Qwen3-0.6B-GGUF",
-        "Qwen3-0.6B-Q4_K_M.gguf",
+        "bartowski/Qwen_Qwen3-0.6B-GGUF",
+        "Qwen_Qwen3-0.6B-Q4_K_M.gguf",
         "The capital of France is",
     ),
     "olmoe": (
