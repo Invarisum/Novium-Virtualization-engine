@@ -3405,6 +3405,12 @@ impl CudaBackend {
         } else {
             "unknown".to_string()
         };
+        if std::env::var_os("NVE_CUDA_DEBUG").is_some() {
+            eprintln!(
+                "CUDA new debug: init={result} dev={device_id} ctx={ctx} arch={arch}",
+                result = 0
+            );
+        }
         tracing::info!(device = device_id, name = %device_name, arch = %arch, "CUDA backend initialized");
         Ok(Self {
             lib,
@@ -5010,6 +5016,13 @@ impl ComputeBackend for CudaBackend {
             unsafe { self.lib.get(b"cuMemAlloc_v2") }?;
         let result = unsafe { cu_mem_alloc(&mut ptr, bytes) };
         if result != 0 {
+            if std::env::var_os("NVE_CUDA_DEBUG").is_some() {
+                eprintln!(
+                    "CUDA alloc debug: bytes={bytes} integrated={} ctx={} result={result}",
+                    crate::dispatch::is_integrated(&self.device_name),
+                    self.ctx()
+                );
+            }
             anyhow::bail!("cuMemAlloc failed with error {}", result);
         }
         Ok(DmaBuf::new(ptr as *mut u8, bytes, self.device_id))
