@@ -157,6 +157,18 @@ class Model:
         self.head_w = self._mat("output.weight" if "output.weight" in self.g.tensors else "token_embd.weight")
         self.embed = self.g.tensor("token_embd.weight").reshape(self.vocab, self.dim)
 
+    def _rope(self, vec, pos, heads):
+        half = self.head_dim // 2
+        v = vec.reshape(heads, self.head_dim)
+        i = cp.arange(half, dtype=cp.float32)
+        a = pos * cp.power(float(self.theta), -2.0 * i / self.head_dim)
+        c = cp.cos(a)
+        s = cp.sin(a)
+        v0 = v[:, :half].copy()
+        v1 = v[:, half:].copy()
+        v[:, :half] = v0 * c - v1 * s
+        v[:, half:] = v0 * s + v1 * c
+
     def step(self, token: int, pos: int) -> int:
         k = self.k
         buf = cp.empty(self.dim, dtype=cp.float32)
@@ -189,8 +201,8 @@ class Model:
                     v *= 1.0 / cp.sqrt(ss / self.head_dim + self.eps) * w[None, :]
             if os.environ.get("NVE_DEBUG") and l == 0:
                 print("[dbg] stage", "before-rope", "qnan", int(cp.isnan(q).sum()), "knan", int(cp.isnan(kv).sum()), flush=True)
-            k.rope(q, pos, self.n_heads, self.head_dim, self.theta)
-            k.rope(kv, pos, self.n_kv, self.head_dim, self.theta)
+            self._rope(q, pos, self.n_heads)
+            self._rope(kv, pos, self.n_kv)
             if os.environ.get("NVE_DEBUG") and l == 0:
                 print("[dbg] kv nan", int(cp.isnan(kv).sum()), "vv nan", int(cp.isnan(vv).sum()), flush=True)
             self.kv_k[pos] = kv.reshape(self.n_kv, self.head_dim)
