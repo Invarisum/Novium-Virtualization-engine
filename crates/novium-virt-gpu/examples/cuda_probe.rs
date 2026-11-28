@@ -20,6 +20,11 @@ fn main() {
             lib.get(b"cuCtxCreate_v2").unwrap();
         let mut c = 0u64;
         println!("ctx {}", cc(&mut c, 0, d));
+        if let Ok(rt) = Library::new("libcudart.so") {
+            let sd: Symbol<unsafe extern "C" fn(i32) -> i32> =
+                rt.get(b"cudaSetDevice").unwrap();
+            println!("cudaSetDevice {}", sd(0));
+        }
         let al: Symbol<unsafe extern "C" fn(*mut u64, usize) -> i32> =
             lib.get(b"cuMemAlloc_v2").unwrap();
         let mut p = 0u64;
