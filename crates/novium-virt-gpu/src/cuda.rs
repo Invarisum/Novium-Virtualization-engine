@@ -5024,20 +5024,20 @@ impl ComputeBackend for CudaBackend {
 
         let cu_mem_alloc: Symbol<unsafe extern "C" fn(*mut u64, usize) -> i32> =
             unsafe { self.lib.get(b"cuMemAlloc_v2") }?;
-        let mut result = unsafe { cu_mem_alloc(&mut ptr, bytes) };
-        // Some drivers return CUDA_ERROR_ILLEGAL_ADDRESS from cuMemAlloc_v2
-        // when it is resolved dynamically; the legacy alias works there.
-        if result == 700 {
-            if let Ok(legacy) = unsafe {
-                self.lib.get::<Symbol<unsafe extern "C" fn(*mut u64, usize) -> i32>>(b"cuMemAlloc")
-            } {
-                ptr = 0;
-                let r = unsafe { legacy(&mut ptr, bytes) };
-                if std::env::var_os("NVE_CUDA_DEBUG").is_some() {
-                    eprintln!("CUDA legacy alloc result={r}");
-                }
-                result = r;
-            }
+        // cuMemAlloc_v2 resolves to a broken alias on some dynamically loaded
+        // driver tables (error 700); prefer the legacy entry point.
+        let legacy = unsafe {
+            self.lib.get::<Symbol<unsafe extern "C" fn(*mut u64, usize) -> i32>>(b"cuMemAlloc")
+        }
+        .ok();
+        let mut result = if let Some(f) = legacy.as_ref() {
+            unsafe { f(&mut ptr, bytes) }
+        } else {
+            unsafe { cu_mem_alloc(&mut ptr, bytes) }
+        };
+        if result != 0 && legacy.is_some() {
+            ptr = 0;
+            result = unsafe { cu_mem_alloc(&mut ptr, bytes) };
         }
         if result != 0 {
             if std::env::var_os("NVE_CUDA_DEBUG").is_some() {
