@@ -5014,7 +5014,21 @@ impl ComputeBackend for CudaBackend {
 
         let cu_mem_alloc: Symbol<unsafe extern "C" fn(*mut u64, usize) -> i32> =
             unsafe { self.lib.get(b"cuMemAlloc_v2") }?;
-        let result = unsafe { cu_mem_alloc(&mut ptr, bytes) };
+        let mut result = unsafe { cu_mem_alloc(&mut ptr, bytes) };
+        // Some drivers return CUDA_ERROR_ILLEGAL_ADDRESS from cuMemAlloc_v2
+        // when it is resolved dynamically; the legacy alias works there.
+        if result == 700 {
+            if let Ok(legacy) = unsafe {
+                self.lib.get::<Symbol<unsafe extern "C" fn(*mut u64, usize) -> i32>>(b"cuMemAlloc")
+            } {
+                ptr = 0;
+                let r = unsafe { legacy(&mut ptr, bytes) };
+                if std::env::var_os("NVE_CUDA_DEBUG").is_some() {
+                    eprintln!("CUDA legacy alloc result={r}");
+                }
+                result = r;
+            }
+        }
         if result != 0 {
             if std::env::var_os("NVE_CUDA_DEBUG").is_some() {
                 eprintln!(
