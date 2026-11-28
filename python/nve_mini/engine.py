@@ -1,6 +1,7 @@
 """Tiny GGUF transformer runner: CuPy scalar CUDA-core kernels + cuBLAS attention."""
 from __future__ import annotations
 
+import os
 import re
 from pathlib import Path
 
@@ -173,6 +174,8 @@ class Model:
             b = f"blk.{l}."
             k.rms(x, self.w[b + "attn_norm.weight"], xn, self.eps)
             k.matvec(self.w[b + "attn_q.weight"], xn, q, self.n_heads * self.head_dim, self.dim)
+            if os.environ.get("NVE_DEBUG") and l == 0:
+                print("[dbg] q0", float(cp.max(cp.abs(q))), "xn", float(cp.max(cp.abs(xn))), flush=True)
             k.matvec(self.w[b + "attn_k.weight"], xn, kv, self.n_kv * self.head_dim, self.dim)
             k.matvec(self.w[b + "attn_v.weight"], xn, vv, self.n_kv * self.head_dim, self.dim)
             for role, vec, heads in [("attn_q_norm", q, self.n_heads), ("attn_k_norm", kv, self.n_kv)]:
@@ -213,6 +216,10 @@ class Model:
         k.rms(x, self.w[nname], xn, self.eps)
         logits = cp.empty(self.vocab, dtype=cp.float32)
         k.matvec(self.head_w, xn, logits, self.vocab, self.dim)
+        if os.environ.get("NVE_DEBUG"):
+            top = cp.argsort(logits)[-5:][::-1]
+            print("[dbg] logits max", float(cp.max(logits)), "min", float(cp.min(logits)),
+                  "nan", int(cp.isnan(logits).sum()), "top", top.get().tolist(), flush=True)
         return k.argmax(logits)
 
     def _moe(self, b, xn, out, gate, up, hid):
