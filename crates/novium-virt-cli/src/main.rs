@@ -333,6 +333,12 @@ async fn main() -> Result<()> {
             let decode: usize = arg(&args, "--decode-tokens", "32").parse()?;
             let runs: usize = arg(&args, "--runs", "3").parse()?;
             let compare = args.iter().any(|a| a == "--compare");
+            if args.iter().any(|a| a == "--gpu-inference") {
+                let context: usize = arg(&args, "--context-tokens", "0").parse()?;
+                let context = if context > 0 { context } else { prefill };
+                let gpus: usize = arg(&args, "--gpus", "1").parse()?;
+                return bench::gpu_run(&model_path, &prompt, context, decode, runs, gpus);
+            }
             bench::run(&model_path, &prompt, prefill, decode, runs, compare)?;
         }
         "speed-check" => {

@@ -11,6 +11,10 @@ use novium_virt_llm::InferenceEngine;
 use std::time::Instant;
 
 use crate::load_engine;
+use novium_virt_llm::engine::gpu_inference::GpuInferenceEngine;
+use novium_virt_llm::model::gguf::TokenizerSpec;
+use novium_virt_llm::model::Model;
+use novium_virt_llm::tokenize::Tokenizer;
 
 /// Compare plain greedy decoding with speculative decoding using a draft model.
 /// Reports wall-clock tok/s for both and the draft acceptance rate.
@@ -704,6 +708,68 @@ pub fn run(
         println!(
             "{:<12} {:>12.1} {:>12.1} {:>14.1} {:>14.2}",
             name, prefill, ttft, decode, rate
+        );
+    }
+    Ok(())
+}
+
+/// GPU benchmark path. `context_tokens` synthesises exact token IDs so a
+/// 32k-context run does not have to pass a megabyte-long prompt on the shell.
+/// Timings are reported from inside `generate_greedy` (`NVE_GPU_TIMING`).
+pub fn gpu_run(
+    model_path: &str,
+    prompt: &str,
+    context_tokens: usize,
+    decode_tokens: usize,
+    runs: usize,
+    gpus: usize,
+) -> Result<()> {
+    anyhow::ensure!(gpus <= 1, "--gpus > 1 requires the tensor-parallel GPU engine (not wired yet)");
+    let model = Model::load(model_path)?;
+    let tokenizer = match TokenizerSpec::from_metadata(model.metadata()) {
+        Ok(spec) => Tokenizer::from_spec(&spec)?,
+        Err(_) => Tokenizer::new(
+            (0..model.config().vocab_size)
+                .map(|i| format!("<{}>", i))
+                .collect(),
+            vec![0.0; model.config().vocab_size],
+            0,
+            1,
+        ),
+    };
+    let unit = "The capital of France is Paris.\n";
+    let unit_ids = tokenizer.encode(unit);
+    anyhow::ensure!(!unit_ids.is_empty(), "tokenizer produced no tokens");
+    let tokens = if context_tokens > 0 {
+        let mut ids = Vec::with_capacity(context_tokens);
+        while ids.len() < context_tokens {
+            ids.extend_from_slice(&unit_ids);
+        }
+        ids.truncate(context_tokens);
+        ids
+    } else {
+        let mut ids = tokenizer.encode(prompt);
+        if ids.len() < context_tokens.max(1) {
+            let n = context_tokens.max(1);
+            while ids.len() < n {
+                ids.extend_from_slice(&unit_ids);
+            }
+            ids.truncate(n);
+        }
+        ids
+    };
+    println!("gpu-bench: model={model_path} prompt_tokens={} decode_tokens={decode_tokens} runs={runs} gpus={gpus}", tokens.len());
+    let mut gpu = GpuInferenceEngine::new(&model)?;
+    println!("gpu-bench: device={}", gpu.device_name());
+    for run in 0..runs {
+        let t0 = Instant::now();
+        let out = gpu.generate_greedy(&tokens, decode_tokens)?;
+        let secs = t0.elapsed().as_secs_f64();
+        println!(
+            "gpu-bench run={run} generated={} wall={:.3}s e2e_tok_s={:.2}",
+            out.len(),
+            secs,
+            out.len() as f64 / secs.max(1e-9)
         );
     }
     Ok(())

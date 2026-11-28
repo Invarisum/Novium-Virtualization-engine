@@ -16,8 +16,19 @@ use crate::model::gguf::GgufTensorType;
 use crate::model::quant::{dequantize, f32_to_f16};
 use crate::model::{Model, ModelConfig};
 
-/// Bound the device KV cache so a 2 GB Maxwell card has room for weights.
-const KV_TOKENS: usize = 1024;
+/// Default device KV bound: a 2 GB Maxwell card needs room for weights.
+/// Override with `NVE_GPU_KV_TOKENS` for long-context cards (e.g. 32768 on a
+/// T4 with MLA, whose compressed KV is ~576 f32/token/layer).
+const DEFAULT_KV_TOKENS: usize = 1024;
+const MAX_KV_TOKENS: usize = 1 << 20;
+
+fn kv_tokens_from_env() -> usize {
+    let n = std::env::var("NVE_GPU_KV_TOKENS")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(DEFAULT_KV_TOKENS);
+    n.clamp(16, MAX_KV_TOKENS)
+}
 
 const IQ4NL_CODEBOOK: [i8; 16] = [
     -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113,
@@ -167,6 +178,7 @@ pub struct GpuInferenceEngine<'a> {
     dim: usize,
     q_dim: usize,
     kv_dim: usize,
+    kv_tokens: usize,
     head_dim: usize,
     intermediate: usize,
     vocab: usize,
@@ -199,6 +211,7 @@ impl<'a> GpuInferenceEngine<'a> {
         // One sync per forward instead of one per kernel launch.
         // NVE_GPU_SYNC_EACH is a profiling aid that restores per-launch syncs.
         backend.set_sync_each(std::env::var_os("NVE_GPU_SYNC_EACH").is_some());
+        let kv_tokens = kv_tokens_from_env();
         let dim = cfg.embedding_dim;
         let q_dim = cfg.num_heads * cfg.head_dim;
         let kv_dim = cfg.num_kv_heads * cfg.head_dim;
@@ -354,13 +367,13 @@ impl<'a> GpuInferenceEngine<'a> {
 
         // Identity page table: one token per block, so the paged-attention
         // kernel indexes a contiguous per-token KV layout.
-        let table_bytes: Vec<u8> = (0..KV_TOKENS as u32)
+        let table_bytes: Vec<u8> = (0..kv_tokens as u32)
             .flat_map(|i| i.to_le_bytes())
             .collect();
         let table = backend.alloc(table_bytes.len())?;
         backend.copy_h2d(&table_bytes, &table)?;
 
-        let kv_bytes = KV_TOKENS * kv_dim * 4;
+        let kv_bytes = kv_tokens * kv_dim * 4;
         let mut kv = Vec::with_capacity(cfg.num_layers);
         for layer in 0..cfg.num_layers {
             let k = backend.alloc(kv_bytes)?;
@@ -420,6 +433,7 @@ impl<'a> GpuInferenceEngine<'a> {
             dim,
             q_dim,
             kv_dim,
+            kv_tokens,
             head_dim,
             intermediate,
             vocab,
@@ -504,10 +518,10 @@ impl<'a> GpuInferenceEngine<'a> {
 
     fn forward_inner(&mut self, token: u32, pos: usize, want_argmax: bool) -> Result<Vec<f32>> {
         ensure!(
-            pos < KV_TOKENS,
+            pos < self.kv_tokens,
             "GPU KV cache exhausted ({} >= {})",
             pos,
-            KV_TOKENS
+            self.kv_tokens
         );
         ensure!((token as usize) < self.vocab, "token id out of range");
         let prof = std::env::var_os("NVE_PROFILE").is_some();
@@ -954,7 +968,7 @@ impl<'a> GpuInferenceEngine<'a> {
         ) = (
             0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64,
         );
-        ensure!(start_pos + m <= KV_TOKENS, "GPU KV cache exhausted");
+        ensure!(start_pos + m <= self.kv_tokens, "GPU KV cache exhausted");
         let dim = self.dim;
         let q_dim = self.q_dim;
         let kv_dim = self.kv_dim;
@@ -1142,8 +1156,8 @@ impl<'a> GpuInferenceEngine<'a> {
                 m,
                 q_dim,
                 q_dim,
-                KV_TOKENS,
-                KV_TOKENS * kv_dim,
+                self.kv_tokens,
+                self.kv_tokens * kv_dim,
                 1.0 / (self.head_dim as f32).sqrt(),
             )?;
             t_attn += __tt_attn.elapsed().as_secs_f64();
