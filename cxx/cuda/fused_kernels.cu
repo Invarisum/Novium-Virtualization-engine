@@ -131,3 +131,6 @@ __global__ void paged_attention_f32(
 }
 
 }  // extern "C"
+
+// v2 kernels (Q4_K dequant, MLA, GDN, conv) share this fatbin.
+#include "v2_kernels.cu"

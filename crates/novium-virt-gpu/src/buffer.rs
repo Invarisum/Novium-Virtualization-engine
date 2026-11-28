@@ -17,6 +17,9 @@ pub enum DmaMemKind {
     HipManaged,
     /// oneAPI / OpenCL shared virtual memory allocated through the shim.
     OneApiShared,
+    /// Non-owning view of another allocation (e.g. one expert slice).
+    /// Never freed by `Drop`.
+    View,
 }
 
 impl DmaMemKind {
@@ -115,6 +118,37 @@ impl DmaBuf {
     }
 }
 
+/// A clone is a non-owning view onto the same allocation. This lets the v2
+/// engine hand buffers to device calls without fighting the borrow checker;
+/// the original `DmaBuf` remains the sole owner and frees the allocation.
+impl Clone for DmaBuf {
+    fn clone(&self) -> Self {
+        Self {
+            ptr: self.ptr,
+            len: self.len,
+            device_id: self.device_id,
+            kind: DmaMemKind::View,
+            owner_ctx: self.owner_ctx,
+        }
+    }
+}
+
+impl DmaBuf {
+    /// Non-owning view starting at `offset` bytes into this allocation.
+    pub fn view(&self, offset: usize, len: usize) -> Result<Self, &'static str> {
+        if offset + len > self.len {
+            return Err("DmaBuf view out of range");
+        }
+        Ok(Self {
+            ptr: unsafe { self.ptr.add(offset) },
+            len,
+            device_id: self.device_id,
+            kind: DmaMemKind::View,
+            owner_ctx: self.owner_ctx,
+        })
+    }
+}
+
 impl Drop for DmaBuf {
     fn drop(&mut self) {
         if self.ptr.is_null() {
@@ -146,6 +180,7 @@ impl Drop for DmaBuf {
                 }
                 // SVM must be released by the shim that allocated it. Never
                 // fall back to cuMemFree_v2 for a pointer we do not own.
+                DmaMemKind::View => {}
                 DmaMemKind::OneApiShared => {
                     if let Ok(lib) = libloading::Library::new(oneapi_lib_name()) {
                         // Only SVM-specific symbols are tried: calling a

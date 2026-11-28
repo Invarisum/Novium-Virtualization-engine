@@ -13,6 +13,7 @@ pub mod intel;
 pub mod kv_pool;
 pub mod metal;
 pub mod rocm;
+pub mod v2;
 pub mod virtual_memory;
 
 pub use backend::{BackendType, ComputeBackend};

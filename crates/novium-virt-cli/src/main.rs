@@ -198,6 +198,36 @@ fn run_gpu_inference(path: &str, prompt: &str, max_tokens: usize, spec: bool, co
     Ok(())
 }
 
+/// v2 path: DeepSeek MLA/MoE and Qwen3.5 hybrid GDN, optional 2-GPU model
+/// parallel. Enabled with `--gpu-v2` on `generate`.
+fn run_gpu_v2(path: &str, prompt: &str, max_tokens: usize, context_tokens: usize, gpus: usize) -> Result<()> {
+    use novium_virt_llm::engine::gpu_v2::GpuV2Engine;
+    let model = Model::load(path)?;
+    let tokenizer = match TokenizerSpec::from_metadata(model.metadata()) {
+        Ok(spec) => Tokenizer::from_spec(&spec)?,
+        Err(_) => Tokenizer::new(
+            (0..model.config().vocab_size).map(|i| format!("<{}>", i)).collect(),
+            vec![0.0; model.config().vocab_size], 0, 1,
+        ),
+    };
+    let tokens = if context_tokens > 0 {
+        let unit_ids = tokenizer.encode("The capital of France is Paris.\n");
+        anyhow::ensure!(!unit_ids.is_empty(), "empty tokenizer unit");
+        let mut ids = Vec::with_capacity(context_tokens);
+        while ids.len() < context_tokens { ids.extend_from_slice(&unit_ids); }
+        ids.truncate(context_tokens);
+        ids
+    } else {
+        tokenizer.encode(prompt)
+    };
+    println!("prompt_tokens={} gpus={gpus}", tokens.len());
+    let mut gpu = GpuV2Engine::new(&model, gpus)?;
+    println!("v2 device={} layers={}", gpu.device_name(), gpu.config().num_layers);
+    let out = gpu.generate(&tokens, max_tokens)?;
+    println!("{}", tokenizer.decode(&out));
+    Ok(())
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     tracing_subscriber::fmt::init();
@@ -703,6 +733,10 @@ async fn main() -> Result<()> {
                 let spec = args.iter().any(|a| a == "--gpu-spec")
                     || std::env::var_os("NVE_GPU_SPEC").is_some();
                 let context_tokens: usize = arg(&args, "--context-tokens", "0").parse()?;
+                if args.iter().any(|a| a == "--gpu-v2") {
+                    let gpus: usize = arg(&args, "--gpus", "1").parse()?;
+                    return run_gpu_v2(&model_path, &prompt, max_tokens, context_tokens, gpus);
+                }
                 return run_gpu_inference(&model_path, &prompt, max_tokens, spec, context_tokens);
             }
             let temperature: f32 = arg(&args, "--temperature", "0.8").parse()?;

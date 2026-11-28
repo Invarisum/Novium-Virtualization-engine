@@ -5497,3 +5497,21 @@ mod tests {
         assert!((got[1] - 16.5).abs() <= 1e-5, "got {}", got[1]);
     }
 }
+
+/// v2 kernel launcher. The v2 kernels live in `v2_kernels.cu` and are part of
+/// the multi-arch fatbin built with `make -C cxx/cuda`. Build with
+/// `--features cuda-fatbin`; default builds have no fatbin and these calls
+/// return a clear load error instead of silently falling back to host math.
+impl CudaBackend {
+    pub unsafe fn launch_v2_kernel(
+        &self,
+        name: &str,
+        grid: (u32, u32, u32),
+        block: (u32, u32, u32),
+        params: &[*const c_void],
+        shared_bytes: usize,
+    ) -> Result<()> {
+        let _ = shared_bytes; // v2 kernels use no dynamic shared memory
+        self.launch_ptx_kernel("", name, grid, block, params)
+    }
+}
