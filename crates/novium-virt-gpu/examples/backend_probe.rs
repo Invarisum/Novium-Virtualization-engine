@@ -41,11 +41,17 @@ fn main() {
     println!("STEP 3 alloc2 OK");
     if max < 4 { return; }
 
-    if let Err(e) = b.v2_silu_f32(&a, &out, 4) {
-        println!("STEP 4 v2_silu_f32 FAILED: {e}");
+    let kernel = std::env::var("NVE_PROBE_KERNEL").unwrap_or_else(|_| "v2".to_string());
+    let step4 = if kernel == "matvec" {
+        b.matvec_f16_f32(&a, &a, &out, 1, 4)
+    } else {
+        b.v2_silu_f32(&a, &out, 4)
+    };
+    if let Err(e) = step4 {
+        println!("STEP 4 {kernel} FAILED: {e}");
         return;
     }
-    println!("STEP 4 v2_silu_f32 OK");
+    println!("STEP 4 {kernel} OK");
     if max < 5 { return; }
 
     if let Err(e) = b.copy_h2d(&[2u8; 16], &a) {
