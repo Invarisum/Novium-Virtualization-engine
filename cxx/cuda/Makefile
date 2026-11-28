@@ -18,12 +18,16 @@ GENCODE := $(foreach a,$(ARCHES),-gencode=arch=compute_$(a),code=sm_$(a)) \
 NVCCFLAGS ?= -O3 -Wno-deprecated-gpu-targets $(GENCODE)
 
 .PHONY: all fatbin cubin clean
-all: kernels.fatbin
+all: kernels.fatbin kernels.cubin
 
 # kernels.fatbin is consumed by include_bytes! when the cuda-fatbin feature is on.
 fatbin: kernels.fatbin
 kernels.fatbin: fused_kernels.cu
 	$(NVCC) -fatbin $(NVCCFLAGS) -o $@ $<
+
+# A single-arch cubin for v2 kernels; cuModuleLoadData accepts it directly.
+kernels.cubin: fused_kernels.cu
+	$(NVCC) -O3 -Wno-deprecated-gpu-targets -arch=sm_75 -cubin -o $@ $<
 
 # Optional single-arch cubin for direct cuModuleLoadData on a GTX 960M.
 cubin: fused_kernels.cubin

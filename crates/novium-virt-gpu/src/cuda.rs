@@ -39,6 +39,14 @@ const CUDA_FATBIN: &[u8] = include_bytes!(concat!(
     "/../../cxx/cuda/kernels.fatbin"
 ));
 
+/// Single sm_75 cubin used by the v2 launch path (`cuModuleLoadData` accepts
+/// it directly, unlike the multi-arch fatbin on some driver versions).
+#[cfg(feature = "cuda-fatbin")]
+const CUDA_CUBIN: &[u8] = include_bytes!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../cxx/cuda/kernels.cubin"
+));
+
 // ---------------------------------------------------------------------------
 // Embedded PTX (compiled by the CUDA driver at load time; no nvcc required).
 // sm_50 targets the Maxwell GTX 960M (compute capability 5.0). Maxwell is
@@ -5511,7 +5519,14 @@ impl CudaBackend {
         params: &[*const c_void],
         shared_bytes: usize,
     ) -> Result<()> {
-        let _ = shared_bytes; // v2 kernels use no dynamic shared memory
-        self.launch_ptx_kernel("", name, grid, block, params)
+        #[cfg(feature = "cuda-fatbin")]
+        {
+            self.launch_cubin_kernel(CUDA_CUBIN, name, grid, block, params, shared_bytes)
+        }
+        #[cfg(not(feature = "cuda-fatbin"))]
+        {
+            let _ = shared_bytes;
+            self.launch_ptx_kernel("", name, grid, block, params)
+        }
     }
 }
