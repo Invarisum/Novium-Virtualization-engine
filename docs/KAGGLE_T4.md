@@ -81,3 +81,29 @@ tensor-core target.
 3. tensor-parallel Qwen3.8-27B and Qwen3.6-35B-A3B on both cards.
 
 Greedy parity is gated before any timing is accepted.
+
+## Measured session (2026-11-28, notebook `notebookad97835440`)
+
+- Accelerator `GPU T4 x2` is selectable in the notebook editor's Session options.
+  Two Tesla T4 (`sm_75`, 15360 MiB each), **PHB** topology between GPU0/GPU1
+  (same PCIe host bridge, **no NVLink/P2P**) — any tensor-parallel all-reduce
+  must stage through host memory.
+- The GitHub remote is private, so `git clone` inside Kaggle fails
+  (`could not read Username`). Source is supplied as a private Kaggle Dataset
+  (`molordavaa/nve-v12-src`, created from a zip of the tracked source files);
+  Kaggle auto-extracts it to
+  `/kaggle/input/datasets/molordavaa/nve-v12-src/`. Changing an input requires
+  restarting the session for the mount to refresh.
+- `nve bench` now accepts `--gpu-inference`, `--gpus` and `--context-tokens`;
+  GPU KV capacity is set by `NVE_GPU_KV_TOKENS` (default 1024).
+- Confirmed engine blockers on the real GGUFs: `GpuInferenceEngine::new`
+  rejects DeepSeek (`expert_count=64`, `kv_lora_rank=512`) and the two Qwen MoE
+  models; `--gpus 2` is still a no-op in `generate`. `nve bench --gpu-inference`
+  with `--gpus > 1` now fails explicitly instead of silently using GPU 0.
+- DeepSeek GGUF facts: 27 layers, dim 2048, 16 heads / 16 KV heads, 64 experts
+  (6 active, 2 shared), expert FFN 1408, `attn_kv_a_mqa.weight` [2048,576],
+  `attn_kv_b.weight` [512,4096], `attn_q.weight` [2048,3072],
+  `ffn_gate_exps/up_exps/down_exps`, `ffn_gate_inp` router, YaRN factor 40.
+  These names are not in the model registry's resolved role map, so MoE/MLA
+  support needs explicit DeepSeek-V2 tensor-name handling in addition to the
+  device kernels.
