@@ -62,6 +62,7 @@ struct Dev {
     f16: HashMap<String, DmaBuf>,
     f32: HashMap<String, DmaBuf>,
     q4: HashMap<String, DmaBuf>,
+    qtype: HashMap<String, GgufTensorType>,
     scratch: HashMap<String, DmaBuf>,
     /// compressed KV cache: [tokens, kv_lora + rope] (MLA) or
     /// [tokens, n_kv * head_dim] (full attention), in f32.
@@ -79,6 +80,7 @@ impl Dev {
             f16: HashMap::new(),
             f32: HashMap::new(),
             q4: HashMap::new(),
+            qtype: HashMap::new(),
             scratch: HashMap::new(),
             kv: Vec::new(),
             table: None,
@@ -135,6 +137,14 @@ impl Dev {
         let o = self.buf(out)?.clone();
         self.backend.add_f32(&a, &b, &o, n)
     }
+    fn dequant_raw(&self, name: &str, src: &DmaBuf, dst: &DmaBuf, elements: usize) -> Result<()> {
+        match self.qtype.get(name) {
+            Some(GgufTensorType::Q4K) => self.backend.v2_dequant_q4k_f16(src, dst, elements),
+            Some(GgufTensorType::Q8_0) => self.backend.v2_dequant_q8_0_f16(src, dst, elements),
+            other => bail!("unsupported resident quant {:?} for {name}", other),
+        }
+    }
+
     /// Resolve a weight into an f16 device buffer. Q4_K is dequantized on
     /// device into the shared `w_f16` scratch (one tensor at a time).
     fn w16(&mut self, name: &str, elements: usize) -> Result<DmaBuf> {
@@ -144,7 +154,7 @@ impl Dev {
         if let Some(src) = self.q4.get(name).cloned() {
             self.ensure("w_f16", elements)?;
             let dst = self.buf("w_f16")?.clone();
-            self.backend.v2_dequant_q4k_f16(&src, &dst, elements)?;
+            self.dequant_raw(name, &src, &dst, elements)?;
             return Ok(dst);
         }
         bail!("missing weight {name}")
@@ -502,10 +512,12 @@ impl<'a> GpuV2Engine<'a> {
             None => return Ok(()),
         };
         let elements = info.num_elements() as usize;
-        if info.tensor_type == GgufTensorType::Q4K {
+        let resident = info.tensor_type == GgufTensorType::Q4K || name.contains("_exps");
+        if resident {
             let b = dev.backend.alloc(raw.len().max(4))?;
             dev.backend.copy_h2d(&raw, &b)?;
             dev.q4.insert(name.to_string(), b);
+            dev.qtype.insert(name.to_string(), info.tensor_type);
             return Ok(());
         }
         let vals = dequantize(info.tensor_type, &raw, elements)?;

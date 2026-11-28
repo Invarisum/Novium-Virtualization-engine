@@ -43,6 +43,19 @@ __global__ void v2_dequant_q4k_f16(
   }
 }
 
+/* ---- Q8_0: 32 weights / 34 bytes: f16 d + 32 int8 values. ---- */
+__global__ void v2_dequant_q8_0_f16(
+    const uint8_t* __restrict__ src, __half* __restrict__ dst, int blocks) {
+  int b = blockIdx.x * blockDim.x + threadIdx.x;
+  if (b >= blocks) return;
+  const uint8_t* p = src + (size_t)b * 34;
+  float d = __half2float(*(const __half*)p);
+  __half* out = dst + (size_t)b * 32;
+  for (int i = 0; i < 32; ++i) {
+    out[i] = __float2half_rn(d * (float)(int8_t)p[2 + i]);
+  }
+}
+
 /* ---- RoPE on the tail `rope` dims of each `stride`-sized head (NeoX). ---- */
 __global__ void v2_rope_tail_f32(
     float* __restrict__ x, int stride, int rope, int heads, int pos, float theta,

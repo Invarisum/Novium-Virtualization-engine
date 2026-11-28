@@ -45,6 +45,24 @@ impl CudaBackend {
         }
     }
 
+    /// Q8_0 bytes -> f16 (32 weights per 34-byte block).
+    pub fn v2_dequant_q8_0_f16(&self, src: &DmaBuf, dst: &DmaBuf, elements: usize) -> Result<()> {
+        if elements == 0 { return Ok(()); }
+        let blocks = elements / 32;
+        let sp = p(src);
+        let dp = p(dst);
+        let nb = blocks as u32;
+        unsafe {
+            self.launch_v2_kernel(
+                "v2_dequant_q8_0_f16",
+                grid(blocks, BLK),
+                (BLK, 1, 1),
+                &[vp(sp), vp(dp), vu(&nb)],
+                0,
+            )
+        }
+    }
+
     /// NeoX RoPE on the tail `rope` dims of every head, for `rows` token rows.
     pub fn v2_rope_tail_f32(
         &self,
