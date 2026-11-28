@@ -35,8 +35,8 @@ __global__ void k_rope(float* __restrict__ x, int head_dim, int pos,
   int h = idx / half;
   int pair = idx % half;
   float* b = x + (size_t)h * head_dim;
-  int i = pair << 1;
-  float a = (float)pos * powf(theta, -(float)i / (float)head_dim);
+  int i = pair;
+  float a = (float)pos * powf(theta, -(float)(2 * i) / (float)head_dim);
   float c = cosf(a), s = sinf(a);
   float v0 = b[i], v1 = b[i + half];
   b[i] = fmaf(v0, c, -v1 * s);
