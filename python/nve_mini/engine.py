@@ -189,6 +189,8 @@ class Model:
                 print("[dbg] stage", "before-rope", "nan", int(cp.isnan(q).sum()), "max", float(cp.max(cp.abs(q))), flush=True)
             k.rope(q, pos, self.n_heads, self.head_dim, self.theta)
             k.rope(kv, pos, self.n_kv, self.head_dim, self.theta)
+            if os.environ.get("NVE_DEBUG") and l == 0:
+                print("[dbg] kv nan", int(cp.isnan(kv).sum()), "vv nan", int(cp.isnan(vv).sum()), flush=True)
             self.kv_k[pos] = kv.reshape(self.n_kv, self.head_dim)
             self.kv_v[pos] = vv.reshape(self.n_kv, self.head_dim)
             qh = q.reshape(self.n_heads, self.head_dim)
@@ -197,6 +199,8 @@ class Model:
             group = self.n_heads // self.n_kv
             qg = qh.reshape(self.n_kv, group, self.head_dim)
             scores = cp.matmul(qg, kh.transpose(0, 2, 1)) / np.sqrt(self.head_dim)
+            if os.environ.get("NVE_DEBUG") and l == 0:
+                print("[dbg] scores nan", int(cp.isnan(scores).sum()), "max", float(cp.max(scores)), flush=True)
             probs = cp.exp(scores - cp.max(scores, axis=-1, keepdims=True))
             probs /= cp.sum(probs, axis=-1, keepdims=True)
             out = cp.matmul(probs, vh).reshape(self.n_heads, self.head_dim)
