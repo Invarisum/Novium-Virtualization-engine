@@ -181,7 +181,7 @@ class Model:
                     w = self.w[n]
                     v = vec.reshape(heads, self.head_dim)
                     ss = cp.sum(v * v, axis=1, keepdims=True)
-                    v *= cp.rsqrt(ss / self.head_dim + self.eps) * w[None, :]
+                    v *= 1.0 / cp.sqrt(ss / self.head_dim + self.eps) * w[None, :]
             k.rope(q, pos, self.n_heads, self.head_dim, self.theta)
             k.rope(kv, pos, self.n_kv, self.head_dim, self.theta)
             self.kv_k[pos] = kv.reshape(self.n_kv, self.head_dim)
