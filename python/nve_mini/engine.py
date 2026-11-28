@@ -185,6 +185,8 @@ class Model:
                     v = vec.reshape(heads, self.head_dim)
                     ss = cp.sum(v * v, axis=1, keepdims=True)
                     v *= 1.0 / cp.sqrt(ss / self.head_dim + self.eps) * w[None, :]
+            if os.environ.get("NVE_DEBUG") and l == 0:
+                print("[dbg] stage", "before-rope", "nan", int(cp.isnan(q).sum()), "max", float(cp.max(cp.abs(q))), flush=True)
             k.rope(q, pos, self.n_heads, self.head_dim, self.theta)
             k.rope(kv, pos, self.n_kv, self.head_dim, self.theta)
             self.kv_k[pos] = kv.reshape(self.n_kv, self.head_dim)
@@ -199,15 +201,21 @@ class Model:
             probs /= cp.sum(probs, axis=-1, keepdims=True)
             out = cp.matmul(probs, vh).reshape(self.n_heads, self.head_dim)
             attn[:] = out.reshape(-1)
+            if os.environ.get("NVE_DEBUG") and l == 0:
+                print("[dbg] stage", "attn", "nan", int(cp.isnan(attn).sum()), "max", float(cp.max(cp.abs(attn))), flush=True)
             k.matvec(self.w[b + "attn_output.weight"], attn, proj, self.dim, self.n_heads * self.head_dim)
             k.add(x, proj, buf)
             x, buf = buf, x
+            if os.environ.get("NVE_DEBUG") and l == 0:
+                print("[dbg] stage", "post-attn-x", "nan", int(cp.isnan(x).sum()), "max", float(cp.max(cp.abs(x))), flush=True)
             k.rms(x, self.w[b + "ffn_norm.weight"], xn, self.eps)
             if self.experts:
                 self._moe(b, xn, buf, gate, up, hid)
             else:
                 k.matvec(self.w[b + "ffn_gate.weight"], xn, gate, self.ffn, self.dim)
                 k.matvec(self.w[b + "ffn_up.weight"], xn, up, self.ffn, self.dim)
+                if os.environ.get("NVE_DEBUG") and l == 0:
+                print("[dbg] stage", "hidden", "nan", int(cp.isnan(hid).sum()), "max", float(cp.max(cp.abs(hid))), flush=True)
                 k.silu_mul(gate, up, hid)
                 k.matvec(self.w[b + "ffn_down.weight"], hid, proj, self.dim, self.ffn)
                 k.add(x, proj, buf)
