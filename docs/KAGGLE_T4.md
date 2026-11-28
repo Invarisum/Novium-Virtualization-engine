@@ -117,3 +117,11 @@ Greedy parity is gated before any timing is accepted.
   `GPU inference does not support MoE models`; NVE Qwen3.8-27B exits with
   `missing GGUF tensor blk.0.ffn_norm.weight` (uses `post_attention_norm`).
   The T4s report `PHB` (no P2P), so host-staged collectives are required.
+- llama.cpp reference (`b12774` prebuilt, DeepSeek Q4_K_M, Kaggle CPU, 6
+  threads): `pp128 = 18.3 ± 0.1 tok/s`, `tg32 = 6.47 ± 0.00 tok/s`.
+  The CUDA build did **not** load its CUDA backend on Kaggle (only RPC + CPU
+  backends were registered: `libggml-cuda.so` wants `libcudart.so.12` /
+  `libcublas.so.12`, which are not on the image; supplying the cudart 12.8
+  runtime package still did not register the CUDA device). A 32k prefill run
+  made no progress after ~25 min and was stopped. Treat the numbers above as
+  CPU-only reference, not a T4 comparison.
