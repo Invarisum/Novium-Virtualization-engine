@@ -201,16 +201,12 @@ class GGUF:
         return bool(v) if t == 7 else v
 
     def tensor(self, name: str) -> np.ndarray:
-        if name in self.cache:
-            return self.cache[name]
         ti = self.tensors.get(name)
         if ti is None:
             raise KeyError(name)
         start = self.data_start + ti.offset
         raw = memoryview(self.mm)[start : start + self._byte_size(ti)]
-        arr = dequant(ti.dtype, raw, ti.elements)
-        self.cache[name] = arr
-        return arr
+        return dequant(ti.dtype, raw, ti.elements)
 
     @staticmethod
     def _byte_size(ti: TensorInfo) -> int:
