@@ -198,7 +198,8 @@ class Model:
                     w = self.w[n]
                     v = vec.reshape(heads, self.head_dim)
                     ss = cp.sum(v * v, axis=1, keepdims=True)
-                    v *= 1.0 / cp.sqrt(ss / self.head_dim + self.eps) * w[None, :]
+                    wv = w.reshape(heads, self.head_dim) if w.size == heads * self.head_dim else w[None, :]
+                    v *= 1.0 / cp.sqrt(ss / self.head_dim + self.eps) * wv
             if os.environ.get("NVE_DEBUG") and l == 0:
                 print("[dbg] stage", "before-rope", "qnan", int(cp.isnan(q).sum()), "knan", int(cp.isnan(kv).sum()), flush=True)
             self._rope(q, pos, self.n_heads)
