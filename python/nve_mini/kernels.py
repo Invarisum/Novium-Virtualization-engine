@@ -98,7 +98,7 @@ class Kernels:
     def __init__(self):
         self.mode = None
         self.mod = None
-        use_ptx = os.environ.get("NVE_USE_PTX", "1") != "0"
+        use_ptx = os.environ.get("NVE_USE_PTX", "0") == "1"
         if use_ptx:
             try:
                 self._load_ptx()
