@@ -8,6 +8,7 @@ No fatbin, no hard-coded sm target, no driver-specific entry points.
 from __future__ import annotations
 
 import os
+import shutil
 import subprocess
 import tempfile
 from pathlib import Path
@@ -15,6 +16,7 @@ from pathlib import Path
 import cupy as cp
 
 SOURCE = r"""
+#include <cuda_fp16.h>
 extern "C" {
 
 __global__ void k_rms(const float* __restrict__ x, const float* __restrict__ w,
@@ -119,9 +121,9 @@ class Kernels:
         with tempfile.TemporaryDirectory() as d:
             src = Path(d) / "nve.cu"
             ptx = Path(d) / "nve.ptx"
-            src.write_text("#include <cuda_fp16.h>\n" + SOURCE)
+            src.write_text(SOURCE)
             subprocess.run(
-                ["nvcc", "-ptx", f"-arch=sm_{arch}", "-O3", "-o", str(ptx), str(src)],
+                [shutil.which("nvcc") or "/usr/local/cuda/bin/nvcc", "-ptx", f"-arch=sm_{arch}", "-O3", "-o", str(ptx), str(src)],
                 check=True, capture_output=True, text=True,
             )
             text = ptx.read_text()
