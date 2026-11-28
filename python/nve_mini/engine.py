@@ -182,6 +182,7 @@ class Model:
         gate = cp.empty(self.ffn, dtype=cp.float32)
         up = cp.empty_like(gate)
         hid = cp.empty_like(gate)
+        down = cp.empty(self.dim, dtype=cp.float32)
         for l in range(self.n_layers):
             b = f"blk.{l}."
             k.rms(x, self.w[b + "attn_norm.weight"], xn, self.eps)
@@ -229,7 +230,7 @@ class Model:
                 print("[dbg] stage", "post-attn-x", "nan", int(cp.isnan(x).sum()), "max", float(cp.max(cp.abs(x))), flush=True)
             k.rms(x, self.w[b + "ffn_norm.weight"], xn, self.eps)
             if self.experts:
-                self._moe(b, xn, buf, gate, up, hid)
+                self._moe(b, xn, buf, gate, up, hid, down)
             else:
                 k.matvec(self.w[b + "ffn_gate.weight"], xn, gate, self.ffn, self.dim)
                 k.matvec(self.w[b + "ffn_up.weight"], xn, up, self.ffn, self.dim)
@@ -251,7 +252,7 @@ class Model:
                   "nan", int(cp.isnan(logits).sum()), "top", top.get().tolist(), flush=True)
         return int(cp.argmax(logits))
 
-    def _moe(self, b, xn, out, gate, up, hid):
+    def _moe(self, b, xn, out, gate, up, hid, down):
         k = self.k
         router = cp.empty(self.experts, dtype=cp.float32)
         k.matvec(self.w[b + "ffn_gate_inp.weight"], xn, router, self.experts, self.dim)
@@ -265,8 +266,8 @@ class Model:
             k.matvec(wg, xn, gate, self.ffn, self.dim)
             k.matvec(wu, xn, up, self.ffn, self.dim)
             k.silu_mul(gate, up, hid)
-            k.matvec(wd, hid, gate, self.dim, self.ffn)
-            out += gate * float(router[e]) / max(float(cp.sum(cp.exp(router - cp.max(router)))), 1e-9)
+            k.matvec(wd, hid, down, self.dim, self.ffn)
+            out += down * float(router[e]) / max(float(cp.sum(cp.exp(router - cp.max(router)))), 1e-9)
         k.add(out, cp.zeros_like(out), out)
 
     def _expert(self, name, e):
