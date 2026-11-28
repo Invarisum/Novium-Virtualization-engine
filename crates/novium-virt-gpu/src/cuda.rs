@@ -3632,10 +3632,13 @@ impl CudaBackend {
         > = unsafe { self.lib.get(b"cuLaunchKernel") }?;
         let cu_ctx_synchronize: Symbol<unsafe extern "C" fn(u64) -> i32> =
             unsafe { self.lib.get(b"cuCtxSynchronize") }?;
-        // JIT once per kernel name, then reuse the module/function handles.
-        let (module, function) = {
+        // With a runtime PTX override all kernels live in one module; load
+        // it once and resolve each function from that module. Without the
+        // override the historical per-name cache is retained.
+        let cache_key = if ptx_override().is_some() { "__ptx_override__" } else { name };
+        let (module, _) = {
             let mut cache = self.modules.lock().unwrap();
-            if let Some(&handles) = cache.get(name) {
+            if let Some(&handles) = cache.get(cache_key) {
                 handles
             } else {
                 let ptx_c =
@@ -3673,16 +3676,19 @@ impl CudaBackend {
                     }
                 }
 
-                let mut function = 0u64;
-                let r = unsafe { cu_module_get_function(&mut function, module, name_c.as_ptr()) };
-                if r != 0 {
-                    anyhow::bail!("cuModuleGetFunction({}) failed with error {}", name, r);
-                }
-                cache.insert(name.to_string(), (module, function));
-                (module, function)
+                cache.insert(cache_key.to_string(), (module, 0));
+                (module, 0u64)
             }
         };
-        let _ = module; // kept alive in the cache until Drop
+        let function = {
+            let mut f = 0u64;
+            let name_c = std::ffi::CString::new(name)?;
+            let r = unsafe { cu_module_get_function(&mut f, module, name_c.as_ptr()) };
+            if r != 0 {
+                anyhow::bail!("cuModuleGetFunction({}) failed with error {}", name, r);
+            }
+            f
+        };
 
         let r = unsafe {
             cu_launch_kernel(
@@ -5021,20 +5027,14 @@ impl ComputeBackend for CudaBackend {
 
         let cu_mem_alloc: Symbol<unsafe extern "C" fn(*mut u64, usize) -> i32> =
             unsafe { self.lib.get(b"cuMemAlloc_v2") }?;
-        // cuMemAlloc_v2 resolves to a broken alias on some dynamically loaded
-        // driver tables (error 700); prefer the legacy entry point.
-        let legacy = unsafe {
-            self.lib.get::<Symbol<unsafe extern "C" fn(*mut u64, usize) -> i32>>(b"cuMemAlloc")
-        }
-        .ok();
-        let mut result = if let Some(f) = legacy.as_ref() {
-            unsafe { f(&mut ptr, bytes) }
-        } else {
-            unsafe { cu_mem_alloc(&mut ptr, bytes) }
-        };
-        if result != 0 && legacy.is_some() {
-            ptr = 0;
-            result = unsafe { cu_mem_alloc(&mut ptr, bytes) };
+        let mut result = unsafe { cu_mem_alloc(&mut ptr, bytes) };
+        if result != 0 {
+            if let Ok(legacy) = unsafe {
+                self.lib.get::<Symbol<unsafe extern "C" fn(*mut u64, usize) -> i32>>(b"cuMemAlloc")
+            } {
+                ptr = 0;
+                result = unsafe { legacy(&mut ptr, bytes) };
+            }
         }
         if result != 0 {
             if std::env::var_os("NVE_CUDA_DEBUG").is_some() {
