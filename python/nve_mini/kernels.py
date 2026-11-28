@@ -116,7 +116,7 @@ class Kernels:
         self.k_argmax = self.mod.get_function("k_argmax")
 
     def _load_ptx(self):
-        cc = cp.cuda.runtime.getDeviceComputeCapability(0)
+        cc = cp.cuda.Device(0).compute_capability
         arch = cc[0] * 10 + cc[1]
         with tempfile.TemporaryDirectory() as d:
             src = Path(d) / "nve.cu"
