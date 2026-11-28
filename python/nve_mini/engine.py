@@ -214,9 +214,9 @@ class Model:
             else:
                 k.matvec(self.w[b + "ffn_gate.weight"], xn, gate, self.ffn, self.dim)
                 k.matvec(self.w[b + "ffn_up.weight"], xn, up, self.ffn, self.dim)
-                if os.environ.get("NVE_DEBUG") and l == 0:
-                print("[dbg] stage", "hidden", "nan", int(cp.isnan(hid).sum()), "max", float(cp.max(cp.abs(hid))), flush=True)
                 k.silu_mul(gate, up, hid)
+                if os.environ.get("NVE_DEBUG") and l == 0:
+                    print("[dbg] stage", "hidden", "nan", int(cp.isnan(hid).sum()), "max", float(cp.max(cp.abs(hid))), flush=True)
                 k.matvec(self.w[b + "ffn_down.weight"], hid, proj, self.dim, self.ffn)
                 k.add(x, proj, buf)
             x, buf = buf, x
