@@ -3400,14 +3400,18 @@ impl CudaBackend {
             anyhow::bail!("cuCtxCreate failed with error {}", result);
         }
 
-        // Some drivers do not leave a freshly created context current for
-        // dynamically loaded symbol tables. Set it explicitly.
-        if let Ok(set_current) =
-            unsafe { lib.get::<Symbol<unsafe extern "C" fn(u64) -> i32>>(b"cuCtxSetCurrent") }
-        {
-            let r = unsafe { set_current(ctx) };
-            if std::env::var_os("NVE_CUDA_DEBUG").is_some() {
-                eprintln!("CUDA cuCtxSetCurrent result={r}");
+        // Prefer the runtime's primary context: on some Colab images a
+        // cuCtxCreate context cannot allocate through dynamically loaded
+        // symbols, while the primary context works.
+        if let Ok(rt) = unsafe { Library::new("libcudart.so") } {
+            if let Ok(set_device) =
+                unsafe { rt.get::<Symbol<unsafe extern "C" fn(i32) -> i32>>(b"cudaSetDevice") }
+            {
+                let r = unsafe { set_device(device_id) };
+                if std::env::var_os("NVE_CUDA_DEBUG").is_some() {
+                    eprintln!("CUDA cudaSetDevice result={r}");
+                }
+                let _ = rt;
             }
         }
         let arch = if cc_major_ok && cc_minor_ok {
