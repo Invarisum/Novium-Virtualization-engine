@@ -11,6 +11,50 @@
 
 extern "C" {
 
+/* ---- f16 GEMV: one thread per output row. ---- */
+__global__ void v2_matvec_f16_f32(
+    const __half* __restrict__ w, const float* __restrict__ x,
+    float* __restrict__ y, int rows, int k) {
+  int r = blockIdx.x * blockDim.x + threadIdx.x;
+  if (r >= rows) return;
+  const __half* wr = w + (size_t)r * k;
+  float acc = 0.0f;
+  for (int i = 0; i < k; ++i) acc = fmaf(__half2float(wr[i]), x[i], acc);
+  y[r] = acc;
+}
+
+__global__ void v2_add_f32(
+    const float* __restrict__ a, const float* __restrict__ b,
+    float* __restrict__ y, int n) {
+  int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i < n) y[i] = a[i] + b[i];
+}
+
+__global__ void v2_argmax_f32(
+    const float* __restrict__ x, int* __restrict__ idx,
+    float* __restrict__ val, int n) {
+  int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= n) return;
+  float best = x[i];
+  int bi = i;
+  for (int j = i + blockDim.x; j < n; j += blockDim.x) {
+    if (x[j] >= best) { best = x[j]; bi = j; }
+  }
+  idx[i] = bi;
+  val[i] = best;
+  __syncthreads();
+  // one extra pass across the partial winners in this block
+  if (i == 0) {
+    float b = val[0]; int k = idx[0];
+    int stride = blockDim.x;
+    // partials live in val[0..min(n,blockDim.x)); reduce serially (small count)
+    for (int p = 1; p < stride && p < n; ++p) {
+      if (val[p] >= b) { b = val[p]; k = idx[p]; }
+    }
+    val[0] = b; idx[0] = k;
+  }
+}
+
 /* ---- Q4_K: 256 weights / 144 bytes. One thread per block. ---- */
 __global__ void v2_dequant_q4k_f16(
     const uint8_t* __restrict__ src, __half* __restrict__ dst, int blocks) {

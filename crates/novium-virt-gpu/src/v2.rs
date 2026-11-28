@@ -25,6 +25,109 @@ fn grid(n: usize, block: u32) -> (u32, u32, u32) {
 const BLK: u32 = 256;
 
 impl CudaBackend {
+    /// f16 GEMV, one thread per output row (fatbin-resident).
+    pub fn v2_matvec_f16_f32(
+        &self, w: &DmaBuf, x: &DmaBuf, y: &DmaBuf, rows: usize, k: usize,
+    ) -> Result<()> {
+        if rows == 0 || k == 0 { return Ok(()); }
+        let wp = p(w);
+        let xp = p(x);
+        let yp = p(y);
+        let r = rows as u32;
+        let kk = k as u32;
+        unsafe {
+            self.launch_v2_kernel(
+                "v2_matvec_f16_f32",
+                (((rows as u32 + 127) / 128), 1, 1),
+                (128, 1, 1),
+                &[vp(wp), vp(xp), vp(yp), vu(&r), vu(&kk)],
+                0,
+            )
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn v2_rms_norm_f32(
+        &self, x: &DmaBuf, w: &DmaBuf, y: &DmaBuf, n: u32, weight_len: u32,
+        rows: u32, total: u32, eps: f32,
+    ) -> Result<()> {
+        let xp = p(x);
+        let wp = p(w);
+        let yp = p(y);
+        unsafe {
+            self.launch_v2_kernel(
+                "rms_norm_f32",
+                (((rows + 127) / 128), 1, 1), (128, 1, 1),
+                &[
+                    vp(xp), vp(wp), vp(yp), vu(&n), vu(&weight_len),
+                    vu(&rows), vu(&total), vf(&eps),
+                ], 0,
+            )
+        }
+    }
+
+    pub fn v2_silu_mul_f32(
+        &self, g: &DmaBuf, u: &DmaBuf, y: &DmaBuf, n: usize,
+    ) -> Result<()> {
+        let gp = p(g);
+        let up = p(u);
+        let yp = p(y);
+        let n = n as u32;
+        unsafe {
+            self.launch_v2_kernel(
+                "silu_mul_f32", grid(n as usize, BLK), (BLK, 1, 1),
+                &[vp(gp), vp(up), vp(yp), vu(&n)], 0,
+            )
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn v2_paged_attention_f32(
+        &self, q: &DmaBuf, k: &DmaBuf, v: &DmaBuf, table: &DmaBuf, out: &DmaBuf,
+        tpb: u32, kv_dim: u32, head_dim: u32, heads: u32, kv_heads: u32, pos: u32,
+    ) -> Result<()> {
+        let qp = p(q);
+        let kp = p(k);
+        let vp2 = p(v);
+        let tp = p(table);
+        let op = p(out);
+        unsafe {
+            self.launch_v2_kernel(
+                "paged_attention_f32", (heads, 1, 1), (32, 1, 1),
+                &[
+                    vp(qp), vp(kp), vp(vp2), vp(tp), vp(op), vu(&tpb),
+                    vu(&kv_dim), vu(&head_dim), vu(&heads), vu(&kv_heads), vu(&pos),
+                ], 0,
+            )
+        }
+    }
+
+    pub fn v2_add_f32(&self, a: &DmaBuf, b: &DmaBuf, y: &DmaBuf, n: usize) -> Result<()> {
+        let ap = p(a);
+        let bp = p(b);
+        let yp = p(y);
+        let n = n as u32;
+        unsafe {
+            self.launch_v2_kernel(
+                "v2_add_f32", grid(n as usize, BLK), (BLK, 1, 1),
+                &[vp(ap), vp(bp), vp(yp), vu(&n)], 0,
+            )
+        }
+    }
+
+    pub fn v2_argmax_f32(&self, x: &DmaBuf, idx: &DmaBuf, val: &DmaBuf, n: usize) -> Result<()> {
+        let xp = p(x);
+        let ip = p(idx);
+        let vp2 = p(val);
+        let n = n as u32;
+        unsafe {
+            self.launch_v2_kernel(
+                "v2_argmax_f32", grid(n as usize, BLK), (BLK, 1, 1),
+                &[vp(xp), vp(ip), vp(vp2), vu(&n)], 0,
+            )
+        }
+    }
+
     /// Q4_K bytes -> f16 (256 weights per 144-byte block).
     pub fn v2_dequant_q4k_f16(&self, src: &DmaBuf, dst: &DmaBuf, elements: usize) -> Result<()> {
         if elements == 0 {

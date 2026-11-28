@@ -129,13 +129,13 @@ impl Dev {
         let w = self.dev_f32(w)?.clone();
         let x = self.buf(x)?.clone();
         let y = self.buf(y)?.clone();
-        self.backend.rms_norm_f32(&x, &w, &y, len, eps)
+        self.backend.v2_rms_norm_f32(&x, &w, &y, len as u32, 1 << 30, 1, len as u32, eps)
     }
     fn add(&mut self, a: &str, b: &str, out: &str, n: usize) -> Result<()> {
         let a = self.buf(a)?.clone();
         let b = self.buf(b)?.clone();
         let o = self.buf(out)?.clone();
-        self.backend.add_f32(&a, &b, &o, n)
+        self.backend.v2_add_f32(&a, &b, &o, n)
     }
     fn dequant_raw(&self, name: &str, src: &DmaBuf, dst: &DmaBuf, elements: usize) -> Result<()> {
         match self.qtype.get(name) {
@@ -163,7 +163,7 @@ impl Dev {
         let w = self.w16(name, elements)?;
         let x = self.buf(input)?.clone();
         let y = self.buf(output)?.clone();
-        self.backend.matvec_f16_f32(&w, &x, &y, rows, k)
+        self.backend.v2_matvec_f16_f32(&w, &x, &y, rows, k)
     }
     fn copy_to(&self, src: &str, dst: &str, bytes: usize) -> Result<()> {
         let s = self.buf(src)?.clone();
@@ -693,8 +693,8 @@ impl<'a> GpuV2Engine<'a> {
         let out = dev.buf("logits")?.clone();
         let ai = dev.buf("argidx")?.clone();
         let av = dev.buf("argval")?.clone();
-        dev.backend.matvec_f16_f32(&w, &x, &out, self.vocab, self.dim)?;
-        dev.backend.argmax_f32(&out, &ai, &av, self.vocab)
+        dev.backend.v2_matvec_f16_f32(&w, &x, &out, self.vocab, self.dim)?;
+        dev.backend.v2_argmax_f32(&out, &ai, &av, self.vocab)
     }
 
     fn swap(&mut self, dev: &mut Dev) -> Result<()> {
@@ -713,7 +713,7 @@ impl<'a> GpuV2Engine<'a> {
         let gb = dev.buf("gate")?.clone();
         let ub = dev.buf("up")?.clone();
         let hb = dev.buf("hidden")?.clone();
-        dev.backend.silu_mul_f32(&gb, &ub, &hb, self.inter)?;
+        dev.backend.v2_silu_mul_f32(&gb, &ub, &hb, self.inter)?;
         dev.matvec(&d, de, "hidden", "proj", self.dim, self.inter)?;
         dev.add("x", "proj", "x2", self.dim)?;
         self.swap(dev)
@@ -736,7 +736,7 @@ impl<'a> GpuV2Engine<'a> {
         let norm_w = self.ln(l, "attn_kv_a_norm.weight");
         let kw = dev.dev_f32(&norm_w)?.clone();
         let kv = dev.buf("kv_a")?.clone();
-        dev.backend.rms_norm_f32(&kv, &kw, &kv, self.kv_lora, self.eps)?;
+        dev.backend.v2_rms_norm_f32(&kv, &kw, &kv, self.kv_lora as u32, 1 << 30, 1, self.kv_lora as u32, self.eps)?;
         dev.backend.v2_rope_tail_f32(&kv, pos as u32, (self.kv_lora + self.rope_dim) as u32, self.rope_dim as u32, 1, self.theta, 1)?;
         let cache = dev.kv[l].0.clone();
         dev.backend.copy_d2d_offset(&kv, 0, &cache, pos * (self.kv_lora + self.rope_dim) * 4, (self.kv_lora + self.rope_dim) * 4)?;
@@ -859,7 +859,7 @@ impl<'a> GpuV2Engine<'a> {
             dev.backend.v2_dequant_q4k_f16(&down.0, &wd, down.1)?;
             dev.backend.matvec_f16_f32(&wg, &xn, &gb, inter, self.dim)?;
             dev.backend.matvec_f16_f32(&wu, &xn, &ub, inter, self.dim)?;
-            dev.backend.silu_mul_f32(&gb, &ub, &hb, inter)?;
+            dev.backend.v2_silu_mul_f32(&gb, &ub, &hb, inter)?;
             dev.backend.matvec_f16_f32(&wd, &hb, &pb, self.dim, inter)?;
             let y = dev.to_host(&pb, self.dim)?;
             for i in 0..self.dim {
