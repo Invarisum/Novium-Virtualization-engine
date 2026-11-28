@@ -149,3 +149,23 @@ resident, but the first v2 kernel launch cannot be made to work. 32k context
 also needs a chunked prefill path (the current v2 loop is token-by-token).
 
 `cargo check` and 216 local tests pass; the v2 path is compile-validated only.
+
+
+## Colab attempt (2026-11-29)
+
+Notebook `1lmDIPMpsvY_bADLC9nCd8CA-ULxKMjsL`, T4 runtime, no quota limit.
+Harness `scripts/colab_run.py`: clones the public repo, generates sm_75 PTX
+with `nvcc -ptx` and points `NVE_PTX_FILE` at it, builds the CLI without the
+fatbin feature, downloads DeepSeek Q4_K_M from HF, then runs `--gpu-v2`.
+
+Findings:
+- Runtime PTX override works in principle: the sm_75 PTX file loads fine via
+  Python ctypes (`cuModuleLoadData` -> 0), and the harness reaches full model
+  load on one T4 (`v2 device=Tesla T4 layers=27`).
+- The remaining blocker is driver-level error 700 from Rust's dynamic symbol
+  calls (`cuModuleLoadData` / `cuMemcpyHtoD_v2` / `cuMemAlloc_v2`) after the
+  first few operations. Isolated probes show: standalone libloading calls
+  work; calling `cudaSetDevice` after `cuCtxCreate_v2` makes them fail with
+  700; the engine no longer calls it. The failure moves between allocation,
+  module load and memcpy as fixes are applied, but does not disappear.
+- 32k prefill still needs a chunked path (v2 prefill is token-by-token).
