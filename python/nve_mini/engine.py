@@ -197,7 +197,7 @@ class Model:
             out = cp.matmul(probs, vh).reshape(self.n_heads, self.head_dim)
             attn[:] = out.reshape(-1)
             k.matvec(self.w[b + "attn_output.weight"], attn, proj, self.dim, self.n_heads * self.head_dim)
-            k.add(x, proj, buf, self.dim)
+            k.add(x, proj, buf)
             x, buf = buf, x
             k.rms(x, self.w[b + "ffn_norm.weight"], xn, self.eps)
             if self.experts:
@@ -207,7 +207,7 @@ class Model:
                 k.matvec(self.w[b + "ffn_up.weight"], xn, up, self.ffn, self.dim)
                 k.silu_mul(gate, up, hid)
                 k.matvec(self.w[b + "ffn_down.weight"], hid, proj, self.dim, self.ffn)
-                k.add(x, proj, buf, self.dim)
+                k.add(x, proj, buf)
             x, buf = buf, x
         nname = "output_norm.weight" if "output_norm.weight" in self.w else "final_norm.weight"
         k.rms(x, self.w[nname], xn, self.eps)
@@ -231,7 +231,7 @@ class Model:
             k.silu_mul(gate, up, hid)
             k.matvec(wd, hid, gate, self.dim, self.ffn)
             out += gate * float(router[e]) / max(float(cp.sum(cp.exp(router - cp.max(router)))), 1e-9)
-        k.add(out, cp.zeros_like(out), out, self.dim)
+        k.add(out, cp.zeros_like(out), out)
 
     def _expert(self, name, e):
         w = self.w[name]
