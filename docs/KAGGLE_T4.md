@@ -107,3 +107,13 @@ Greedy parity is gated before any timing is accepted.
   These names are not in the model registry's resolved role map, so MoE/MLA
   support needs explicit DeepSeek-V2 tensor-name handling in addition to the
   device kernels.
+- The two Qwen files are **not dense Qwen3**: `Qwen3.8-27B` is `qwen35` and
+  `Qwen3.6-35B-A3B` is `qwen35moe`, both hybrid SSM/attention graphs with
+  `ssm_a/ssm_conv1d/ssm_out/attn_qkv/attn_gate` tensors (the MoE file also has
+  `ffn_*_exps` + `ffn_gate_inp_shexp`). NVE has no SSM path at all, so these
+  models cannot exercise NVE tensor parallelism until that graph is added —
+  adding `--gpus`/row sharding alone is insufficient.
+- Baseline on the live session: NVE DeepSeek exits with
+  `GPU inference does not support MoE models`; NVE Qwen3.8-27B exits with
+  `missing GGUF tensor blk.0.ffn_norm.weight` (uses `post_attention_norm`).
+  The T4s report `PHB` (no P2P), so host-staged collectives are required.
