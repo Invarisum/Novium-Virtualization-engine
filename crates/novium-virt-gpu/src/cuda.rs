@@ -3724,7 +3724,12 @@ impl CudaBackend {
                 f
             } else {
                 let mut module = 0u64;
-                let r = unsafe { load(&mut module, image.as_ptr() as *const c_void) };
+                // cuModuleLoadData treats the image as NUL-terminated when it
+                // probes for PTX; pass a terminated copy (ctypes does the same).
+                let mut terminated = Vec::with_capacity(image.len() + 1);
+                terminated.extend_from_slice(image);
+                terminated.push(0);
+                let r = unsafe { load(&mut module, terminated.as_ptr() as *const c_void) };
                 if r != 0 {
                     anyhow::bail!("cuModuleLoadData(cubin {}) failed with error {}", name, r);
                 }
