@@ -3586,6 +3586,17 @@ impl CudaBackend {
         block: (u32, u32, u32),
         params: &[*const c_void],
     ) -> Result<()> {
+        // Runtime PTX override: `NVE_PTX_FILE` points to a single PTX file
+        // generated for the *current* GPU by nvcc. This keeps every kernel on
+        // plain CUDA cores and avoids fatbin/cubin loader differences between
+        // driver versions. The file is read once per process (cached below).
+        let owned;
+        let ptx = if let Some(text) = ptx_override() {
+            owned = text;
+            owned.as_str()
+        } else {
+            ptx
+        };
         let cu_module_load_data: Symbol<unsafe extern "C" fn(*mut u64, *const c_void) -> i32> =
             unsafe { self.lib.get(b"cuModuleLoadData") }?;
         let cu_module_get_function: Symbol<
@@ -3619,9 +3630,12 @@ impl CudaBackend {
                 let name_c = std::ffi::CString::new(name)?;
                 let mut module = 0u64;
 
-                // Prefer the native cubin for this GPU from the multi-arch fatbin.
+                // Prefer the native cubin for this GPU from the multi-arch
+                // fatbin, unless a runtime PTX override was requested.
                 #[cfg(feature = "cuda-fatbin")]
-                let fat_ok = {
+                let fat_ok = if ptx_override().is_some() {
+                    false
+                } else {
                     let load_fat: Symbol<unsafe extern "C" fn(*mut u64, *const c_void) -> i32> =
                         unsafe { self.lib.get(b"cuModuleLoadFatBinary") }?;
                     let r = unsafe { load_fat(&mut module, CUDA_FATBIN.as_ptr() as *const c_void) };
@@ -3695,6 +3709,10 @@ impl CudaBackend {
         params: &[*const c_void],
         shared_bytes: usize,
     ) -> Result<()> {
+        if let Some(text) = ptx_override() {
+            let _ = (image, shared_bytes);
+            return self.launch_ptx_kernel(&text, name, grid, block, params);
+        }
         let load: Symbol<unsafe extern "C" fn(*mut u64, *const c_void) -> i32> =
             unsafe { self.lib.get(b"cuModuleLoadData") }?;
         let get_fn: Symbol<
@@ -5280,6 +5298,16 @@ fn decode_paged_attention_host(
         pos,
         scale,
     )
+}
+
+fn ptx_override() -> Option<String> {
+    use std::sync::OnceLock;
+    static PTX: OnceLock<Option<String>> = OnceLock::new();
+    PTX.get_or_init(|| {
+        let path = std::env::var("NVE_PTX_FILE").ok()?;
+        std::fs::read_to_string(&path).ok()
+    })
+    .clone()
 }
 
 fn cuda_lib_name() -> &'static str {
