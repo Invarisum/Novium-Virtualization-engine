@@ -1,0 +1,25 @@
+//! Diagnostic: dynamic (libloading) CUDA alloc vs linked driver, used on Colab.
+use libloading::{Library, Symbol};
+
+fn main() {
+    unsafe {
+        let lib = Library::new("libcuda.so.1").unwrap();
+        let init: Symbol<unsafe extern "C" fn(u32) -> i32> = lib.get(b"cuInit").unwrap();
+        println!("init {}", init(0));
+        let dg: Symbol<unsafe extern "C" fn(*mut i32, i32) -> i32> =
+            lib.get(b"cuDeviceGet").unwrap();
+        let mut d = 0i32;
+        println!("dev {}", dg(&mut d, 0));
+        let cc: Symbol<unsafe extern "C" fn(*mut u64, u32, i32) -> i32> =
+            lib.get(b"cuCtxCreate_v2").unwrap();
+        let mut c = 0u64;
+        println!("ctx {}", cc(&mut c, 0, d));
+        let al: Symbol<unsafe extern "C" fn(*mut u64, usize) -> i32> =
+            lib.get(b"cuMemAlloc_v2").unwrap();
+        let mut p = 0u64;
+        println!("alloc_v2 {}", al(&mut p, 8192));
+        let al2: Symbol<unsafe extern "C" fn(*mut u64, usize) -> i32> =
+            lib.get(b"cuMemAlloc").unwrap();
+        println!("alloc {}", al2(&mut p, 8192));
+    }
+}
