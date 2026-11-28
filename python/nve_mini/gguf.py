@@ -56,9 +56,9 @@ def _dequant_q4_k(raw: memoryview, n: int) -> np.ndarray:
     for j in range(4):
         s1, m1 = _super(2 * j, sc)
         s2, m2 = _super(2 * j + 1, sc)
-        qb = q[:, j * 32 : (j + 1) * 32].astype(np.float32)
-        out[:, j * 64 : j * 64 + 32] = (d * s1[:, None]) * (qb & 15) - (dmin * m1[:, None])
-        out[:, j * 64 + 32 : j * 64 + 64] = (d * s2[:, None]) * (qb >> 4) - (dmin * m2[:, None])
+        qb = q[:, j * 32 : (j + 1) * 32]
+        out[:, j * 64 : j * 64 + 32] = (d * s1[:, None]) * (qb & 15).astype(np.float32) - (dmin * m1[:, None])
+        out[:, j * 64 + 32 : j * 64 + 64] = (d * s2[:, None]) * (qb >> 4).astype(np.float32) - (dmin * m2[:, None])
     return out.reshape(-1)[:n]
 
 
@@ -73,12 +73,12 @@ def _dequant_q5_k(raw: memoryview, n: int) -> np.ndarray:
     for j in range(4):
         s1, m1 = _super(2 * j, sc)
         s2, m2 = _super(2 * j + 1, sc)
-        qb = ql[:, j * 32 : (j + 1) * 32].astype(np.float32)
+        qb = ql[:, j * 32 : (j + 1) * 32]
         h = qh[:, j * 8 : (j + 1) * 8]
         u1 = 1 << (2 * j)
         u2 = 2 << (2 * j)
-        lo = (qb & 15) + (((h[:, :, None] >> int(np.log2(u1))) & 1) * 16).reshape(blk.shape[0], -1)[:, :32]
-        hi = (qb >> 4) + (((h[:, :, None] >> int(np.log2(u2))) & 1) * 16).reshape(blk.shape[0], -1)[:, :32]
+        lo = (qb & 15).astype(np.float32) + (((h[:, :, None] >> int(np.log2(u1))) & 1) * 16).reshape(blk.shape[0], -1)[:, :32]
+        hi = (qb >> 4).astype(np.float32) + (((h[:, :, None] >> int(np.log2(u2))) & 1) * 16).reshape(blk.shape[0], -1)[:, :32]
         out[:, j * 64 : j * 64 + 32] = (d * s1[:, None]) * lo - (dmin * m1[:, None])
         out[:, j * 64 + 32 : j * 64 + 64] = (d * s2[:, None]) * hi - (dmin * m2[:, None])
     return out.reshape(-1)[:n]
