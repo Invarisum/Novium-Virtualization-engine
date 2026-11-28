@@ -178,6 +178,8 @@ class Model:
                 print("[dbg] q0", float(cp.max(cp.abs(q))), "xn", float(cp.max(cp.abs(xn))), flush=True)
             k.matvec(self.w[b + "attn_k.weight"], xn, kv, self.n_kv * self.head_dim, self.dim)
             k.matvec(self.w[b + "attn_v.weight"], xn, vv, self.n_kv * self.head_dim, self.dim)
+            if os.environ.get("NVE_DEBUG") and l == 0:
+                print("[dbg] raw kv nan", int(cp.isnan(kv).sum()), "raw vv nan", int(cp.isnan(vv).sum()), flush=True)
             for role, vec, heads in [("attn_q_norm", q, self.n_heads), ("attn_k_norm", kv, self.n_kv)]:
                 n = b + role + ".weight"
                 if n in self.w:
@@ -186,7 +188,7 @@ class Model:
                     ss = cp.sum(v * v, axis=1, keepdims=True)
                     v *= 1.0 / cp.sqrt(ss / self.head_dim + self.eps) * w[None, :]
             if os.environ.get("NVE_DEBUG") and l == 0:
-                print("[dbg] stage", "before-rope", "nan", int(cp.isnan(q).sum()), "max", float(cp.max(cp.abs(q))), flush=True)
+                print("[dbg] stage", "before-rope", "qnan", int(cp.isnan(q).sum()), "knan", int(cp.isnan(kv).sum()), flush=True)
             k.rope(q, pos, self.n_heads, self.head_dim, self.theta)
             k.rope(kv, pos, self.n_kv, self.head_dim, self.theta)
             if os.environ.get("NVE_DEBUG") and l == 0:
