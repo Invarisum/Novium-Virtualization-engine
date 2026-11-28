@@ -116,16 +116,18 @@ class Kernels:
         self.k_argmax = self.mod.get_function("k_argmax")
 
     def _load_ptx(self):
-        cc = cp.cuda.Device(0).compute_capability
+        cc = cp.cuda.runtime.getDeviceProperties(0)["computeCapability"]
         arch = cc[0] * 10 + cc[1]
         with tempfile.TemporaryDirectory() as d:
             src = Path(d) / "nve.cu"
             ptx = Path(d) / "nve.ptx"
             src.write_text(SOURCE)
-            subprocess.run(
+            r = subprocess.run(
                 [shutil.which("nvcc") or "/usr/local/cuda/bin/nvcc", "-ptx", f"-arch=sm_{arch}", "-O3", "-o", str(ptx), str(src)],
-                check=True, capture_output=True, text=True,
+                capture_output=True, text=True,
             )
+            if r.returncode != 0:
+                raise RuntimeError(f"nvcc failed: {r.stderr[-500:]}")
             text = ptx.read_text()
             # Remove the fixed target so the driver JITs for the current GPU.
             lines = [ln for ln in text.splitlines() if not ln.strip().startswith(".target")]
