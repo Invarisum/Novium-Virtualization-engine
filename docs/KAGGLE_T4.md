@@ -125,3 +125,27 @@ Greedy parity is gated before any timing is accepted.
   runtime package still did not register the CUDA device). A 32k prefill run
   made no progress after ~25 min and was stopped. Treat the numbers above as
   CPU-only reference, not a T4 comparison.
+
+
+## v2 implementation status (2026-11-28)
+
+Implemented and pushed (`2a52ab5`):
+- `novium-virt-gpu/src/v2.rs` + `cxx/cuda/v2_kernels.cu`: Q4_K and Q8_0
+  device dequant, absorbed-MLA fused attention, depthwise SSM conv, gated
+  delta net, RoPE-at-offset, norms/gates.
+- `novium-virt-llm/src/engine/gpu_v2.rs`: DeepSeek-V2 MLA + top-k MoE with
+  resident quantized experts, Qwen3.5 hybrid GDN/full-attention graph,
+  Qwen3.5-MoE FFN, and 2-GPU model parallelism (layer split + host-staged
+  hidden transfer; T4 pair is PHB, no P2P).
+- `--gpu-v2` on `nve generate`, `--gpus 2`, `NVE_GPU_KV_TOKENS`.
+- `make -C cxx/cuda` now also builds `kernels.cubin` (sm_75).
+
+Validation **not completed**. On the Kaggle image, the embedded sm_50 PTX
+kernels are rejected by the CUDA 13 JIT, and module loading from both the
+fatbin and a fresh sm_75 cubin returns CUDA error 700 (`ILLEGAL_ADDRESS`)
+from Rust, while an equivalent Python ctypes call loads the same cubin
+successfully. DeepSeek weights load without OOM after keeping Q8_0 experts
+resident, but the first v2 kernel launch cannot be made to work. 32k context
+also needs a chunked prefill path (the current v2 loop is token-by-token).
+
+`cargo check` and 216 local tests pass; the v2 path is compile-validated only.
