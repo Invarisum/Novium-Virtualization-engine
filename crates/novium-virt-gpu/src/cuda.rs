@@ -3603,6 +3603,13 @@ impl CudaBackend {
         } else {
             ptx
         };
+        if std::env::var_os("NVE_CUDA_DEBUG").is_some() {
+            eprintln!(
+                "PTX debug: name={name} len={} head={:?}",
+                ptx.len(),
+                &ptx[..ptx.len().min(60)]
+            );
+        }
         let cu_module_load_data: Symbol<unsafe extern "C" fn(*mut u64, *const c_void) -> i32> =
             unsafe { self.lib.get(b"cuModuleLoadData") }?;
         let cu_module_get_function: Symbol<
