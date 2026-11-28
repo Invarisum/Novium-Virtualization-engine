@@ -29,11 +29,11 @@ __global__ void k_rms(const float* __restrict__ x, const float* __restrict__ w,
 
 __global__ void k_rope(float* __restrict__ x, int head_dim, int pos,
                        int heads, float theta) {
-  int h = blockIdx.x * blockDim.x + threadIdx.x;
-  if (h >= heads) return;
-  int pair = threadIdx.y;
+  int idx = blockIdx.x * blockDim.x + threadIdx.x;
   int half = head_dim >> 1;
-  if (pair >= half) return;
+  if (idx >= heads * half) return;
+  int h = idx / half;
+  int pair = idx % half;
   float* b = x + (size_t)h * head_dim;
   int i = pair << 1;
   float a = (float)pos * powf(theta, -(float)i / (float)head_dim);
@@ -140,8 +140,9 @@ class Kernels:
         self.k_rms((1, 1, 1), (1, 1, 1), (x, w, y, x.size, eps))
 
     def rope(self, x, pos, heads, head_dim, theta):
-        g = (heads + 31) // 32
-        self.k_rope((g, 1, 1), (32, head_dim // 2, 1), (x, head_dim, pos, heads, theta))
+        total = heads * (head_dim // 2)
+        g, b = self._grid(total)
+        self.k_rope(g, b, (x, head_dim, pos, heads, theta))
 
     def matvec(self, w, x, y, rows, k):
         g, b = self._grid(rows, 128)
