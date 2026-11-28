@@ -10,6 +10,12 @@ fn main() {
             lib.get(b"cuDeviceGet").unwrap();
         let mut d = 0i32;
         println!("dev {}", dg(&mut d, 0));
+        let ga: Symbol<unsafe extern "C" fn(*mut i32, i32, i32) -> i32> =
+            lib.get(b"cuDeviceGetAttribute").unwrap();
+        let mut v = 0i32;
+        println!("attr {} value {}", ga(&mut v, 75, d), v);
+        let mut v2 = 0i32;
+        println!("attr2 {} value {}", ga(&mut v2, 76, d), v2);
         let cc: Symbol<unsafe extern "C" fn(*mut u64, u32, i32) -> i32> =
             lib.get(b"cuCtxCreate_v2").unwrap();
         let mut c = 0u64;
