@@ -243,6 +243,8 @@ class Model:
         logits = cp.empty(self.vocab, dtype=cp.float32)
         k.matvec(self.head_w, xn, logits, self.vocab, self.dim)
         if os.environ.get("NVE_DEBUG"):
+            ref = cp.matmul(self.head_w, xn)
+            print("[dbg] head matvec diff", float(cp.max(cp.abs(logits - ref))), flush=True)
             top = cp.argsort(logits)[-5:][::-1]
             print("[dbg] logits max", float(cp.max(logits)), "min", float(cp.min(logits)),
                   "nan", int(cp.isnan(logits).sum()), "top", top.get().tolist(), flush=True)
