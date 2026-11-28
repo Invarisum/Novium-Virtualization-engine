@@ -246,7 +246,7 @@ class Model:
             top = cp.argsort(logits)[-5:][::-1]
             print("[dbg] logits max", float(cp.max(logits)), "min", float(cp.min(logits)),
                   "nan", int(cp.isnan(logits).sum()), "top", top.get().tolist(), flush=True)
-        return k.argmax(logits)
+        return int(cp.argmax(logits))
 
     def _moe(self, b, xn, out, gate, up, hid):
         k = self.k
