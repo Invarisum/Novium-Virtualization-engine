@@ -118,8 +118,8 @@ class Model:
         self.k = Kernels()
         self.w = {}
         self._load_weights()
-        self.kv_k = cp.zeros((max_ctx, self.n_kv, self.head_dim), dtype=cp.float32)
-        self.kv_v = cp.zeros((max_ctx, self.n_kv, self.head_dim), dtype=cp.float32)
+        self.kv_k = cp.zeros((self.n_layers, max_ctx, self.n_kv, self.head_dim), dtype=cp.float32)
+        self.kv_v = cp.zeros((self.n_layers, max_ctx, self.n_kv, self.head_dim), dtype=cp.float32)
 
     def _mat(self, name):
         arr = self.g.tensor(name)
@@ -207,11 +207,11 @@ class Model:
             self._rope(kv, pos, self.n_kv)
             if os.environ.get("NVE_DEBUG") and l == 0:
                 print("[dbg] kv nan", int(cp.isnan(kv).sum()), "vv nan", int(cp.isnan(vv).sum()), flush=True)
-            self.kv_k[pos] = kv.reshape(self.n_kv, self.head_dim)
-            self.kv_v[pos] = vv.reshape(self.n_kv, self.head_dim)
+            self.kv_k[l, pos] = kv.reshape(self.n_kv, self.head_dim)
+            self.kv_v[l, pos] = vv.reshape(self.n_kv, self.head_dim)
             qh = q.reshape(self.n_heads, self.head_dim)
-            kh = self.kv_k[: pos + 1].transpose(1, 0, 2)
-            vh = self.kv_v[: pos + 1].transpose(1, 0, 2)
+            kh = self.kv_k[l, : pos + 1].transpose(1, 0, 2)
+            vh = self.kv_v[l, : pos + 1].transpose(1, 0, 2)
             group = self.n_heads // self.n_kv
             qg = qh.reshape(self.n_kv, group, self.head_dim)
             scores = cp.matmul(qg, kh.transpose(0, 2, 1)) / np.sqrt(self.head_dim)
